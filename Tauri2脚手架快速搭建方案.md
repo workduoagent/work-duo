@@ -1,0 +1,574 @@
+# Tauri2 脚手架快速搭建方案
+
+> **本文定位**：一份自包含的技术说明书。任何 AI 或开发者读完本文，即可从零搭建一套可运行的 Tauri 2 桌面应用半成品——技术栈、目录骨架、分层约定、工程红线全部固化。
+>
+> **本文不含任何业务领域设计**，只解决「用什么技术、目录长什么样、代码放哪里、怎么验证」四个问题。
+
+---
+
+## 1. 架构总览
+
+```
+┌──────────────── 桌面应用（Tauri 2）────────────────┐
+│  系统 WebView（Windows WebView2 / macOS WKWebView） │
+│  ┌──────────── React 19 前端 ────────────┐          │
+│  │ pages/      页面（业务自建）          │          │
+│  │ components/ UI 封装 + 业务组件         │          │
+│  │ core/       路由 / 数据 / IPC / 配置  │          │
+│  │ store/      全局状态                  │          │
+│  │ types/      类型定义                  │          │
+│  └──────────────┬───────────────────────┘          │
+└─────────────────┼──────────────────────────────────┘
+      invoke ↓            ↑ event        ↓ invoke
+┌──────────────── Rust 后端 ────────────────────────┐
+│  lib.rs        命令注册入口 + 启动钩子              │
+│  <modules>/    业务模块（自建）                     │
+│  logging.rs    日志初始化                           │
+│  fs_helper.rs  文件读写                             │
+│  net.rs        网络请求                             │
+│  db.rs         数据访问（引擎侧）                    │
+└───────────────┬───────────────────────────────────┘
+                ↓
+        SQLite（本地单文件数据库）
+```
+
+**分层铁律**
+
+| 层 | 职责 | 禁止 |
+|---|---|---|
+| 页面 `pages/` | 业务编排与展示 | 禁止直接写 SQL、禁止裸 `invoke` |
+| 数据 `core/mapper/` | 全部 SQL 与数据读写 | 禁止写 UI 逻辑 |
+| 后端 `src-tauri/src/` | 计算、原生能力、长期任务 | 禁止做前端页面逻辑 |
+| 通信 | 仅经 Tauri command（请求-响应）/ event（单向推送） | 禁止绕过 IPC 直连 |
+
+---
+
+## 2. 技术栈
+
+### 2.1 前端
+
+| 维度 | 选型 | 版本 | 约束 |
+|---|---|---|---|
+| 框架 | React | 19.x | 函数组件 + Hooks |
+| 语言 | TypeScript | 5.x+ | `strict` + `noUnusedLocals` + `noUnusedParameters`；`typecheck` 必须 0 错 0 警 |
+| 构建 | Vite | 7.x | 端口固定 `1420` + `strictPort` |
+| 桌面壳 | Tauri | 2.x | 路由**必须** `HashRouter`（`tauri://` 协议无 SPA fallback） |
+| UI 库 | antd | v5 | **必须**经 `components/ui` 封装，业务代码禁裸用 antd |
+| 图标 | lucide-react | — | 统一图标库，禁混用多套 |
+| 路由 | react-router-dom | v7 | `createHashRouter`，路径常量集中在 `paths.ts` |
+| 状态 | Redux Toolkit + react-redux | 2.x | Redux **仅放跨页面全局状态**（如主题）；页面局部状态用 `useState` |
+| 样式 | SCSS，与 tsx 严格分离 | — | 颜色/尺寸只用 CSS 变量令牌；禁内联魔法数；用 `@use` 不用 `@import` |
+| 测试 | vitest | — | 与 vite 配置共用 |
+| 包管理 | pnpm | — | |
+
+### 2.2 后端（Rust）
+
+| 维度 | 选型 | 版本 | features |
+|---|---|---|---|
+| 框架 | tauri | 2.x | — |
+| 序列化 | serde / serde_json | 1.x | `derive` |
+| 异步 | tokio | 1.x | `sync` `rt` `time` `process` |
+| HTTP | reqwest | 0.12 | `json` `stream` |
+| 数据库 | tauri-plugin-sql | 2.x | `sqlite` |
+| 日志 | tracing / tracing-subscriber / tracing-appender | 0.1 / 0.3 / 0.2 | `env-filter` |
+| 时间 | chrono | 0.4 | — |
+| 工具 | regex | 1.x | 线性时间实现 |
+
+### 2.3 Tauri 插件（按需开启）
+
+```json5
+// package.json
+"dependencies": {
+  "@tauri-apps/api": "^2",
+  "@tauri-apps/plugin-sql": "^2",        // SQLite
+  "@tauri-apps/plugin-fs": "^2",          // 文件读写
+  "@tauri-apps/plugin-dialog": "^2",      // 系统对话框
+  "@tauri-apps/plugin-opener": "^2",      // 打开外部链接/路径
+  "@tauri-apps/plugin-http": "^2",        // 前端直发 HTTP
+  "@tauri-apps/plugin-notification": "^2",// 系统通知
+  "@tauri-apps/plugin-store": "^2"        // 键值存储
+}
+```
+
+每个插件都需在 `src-tauri/capabilities/default.json` 里声明权限，**最小权限原则**。
+
+---
+
+## 3. 目录骨架
+
+照此结构创建空目录即可：
+
+```text
+<project>/
+├─ src/                                # 前端
+│  ├─ main.tsx                         # 入口：挂 ThemeProvider + RouterProvider
+│  ├─ App.tsx                          # 应用壳（不含业务）
+│  ├─ styles/
+│  │  ├─ tokens.scss                   # 设计令牌（CSS 变量：颜色/圆角/间距/字号）
+│  │  └─ global.scss                   # 全局重置 + 基础排版
+│  ├─ pages/                           # 页面（按业务模块分目录）
+│  │  └─ home/
+│  │     ├─ index.tsx                  # 页面主文件
+│  │     ├─ index.scss                 # 页面样式（与 tsx 分离）
+│  │     └─ components/                # 页面私有组件（不放公共目录）
+│  ├─ components/
+│  │  ├─ ui/                           # UI 封装层（antd 之上）
+│  │  │  ├─ index.ts                   # 统一导出入口
+│  │  │  ├─ Button.tsx / Card.tsx / Modal.tsx / Input.tsx / Select.tsx
+│  │  │  ├─ notify.tsx                 # useNotify() 全局消息 hook
+│  │  │  └─ *.scss                     # 配套样式
+│  │  └─ icons/                        # 内联 SVG 图标
+│  ├─ core/
+│  │  ├─ router/
+│  │  │  ├─ index.tsx                  # createHashRouter + 路由表
+│  │  │  └─ paths.ts                   # 路径常量（唯一来源）
+│  │  ├─ ipc/                          # Tauri command 封装
+│  │  │  └─ index.ts                   # invoke 统一入口 + 命令名常量
+│  │  ├─ mapper/                       # 数据访问层（SQL 全部在此层）
+│  │  │  └─ *.ts                       # 一模块一文件
+│  │  ├─ file/                         # 本地文件持久化（可选）
+│  │  ├─ config/                       # 全局常量（APP_NAME / isTauri / API_BASE）
+│  │  ├─ db/                           # 数据库服务（建表执行 + 连接管理）
+│  │  └─ store/
+│  │     ├─ persistence.ts             # KV 读写封装
+│  │     └─ themeSlice.ts              # 主题状态
+│  ├─ types/
+│  │  ├─ core.d.ts                     # 全局类型与枚举
+│  │  ├─ database.d.ts                 # 数据库行类型（与建表语句同步）
+│  │  └─ shims.d.ts                    # 动态 import 库的类型补充
+│  ├─ hooks/                           # 自定义 hooks
+│  └─ utils/
+│     ├─ format.ts                     # 格式化函数
+│     └─ logger.ts                     # 日志封装（替代裸 console）
+│
+├─ src-tauri/                          # 后端
+│  ├─ Cargo.toml
+│  ├─ tauri.conf.json                  # 应用配置（窗口、构建、权限）
+│  ├─ capabilities/
+│  │  └─ default.json                  # 权限声明
+│  └─ src/
+│     ├─ main.rs                       # 入口
+│     ├─ lib.rs                        # 命令注册 + 启动钩子
+│     ├─ logging.rs                    # tracing 初始化（控制台 + 滚动文件）
+│     ├─ fs_helper.rs                  # 文件读写助手
+│     ├─ net.rs                        # HTTP 请求封装
+│     └─ db.rs                         # 数据库连接（后端侧）
+│
+├─ .workspace/                         # 工程规范（可选但推荐）
+│  └─ .norms/                          # 前后端开发规范
+├─ docs/                               # 设计文档
+├─ package.json
+├─ tsconfig.json
+├─ vite.config.ts
+├─ eslint.config.js
+└─ .gitignore
+```
+
+---
+
+## 4. 关键配置模板
+
+### 4.1 `tsconfig.json` 要点
+
+```jsonc
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noUnusedLocals": true,        // 强制
+    "noUnusedParameters": true,    // 强制
+    "noFallthroughCasesInSwitch": true,
+    "skipLibCheck": true,
+    "baseUrl": ".",
+    "paths": { "@/*": ["src/*"] }
+  },
+  "include": ["src"]
+}
+```
+
+### 4.2 `vite.config.ts` 要点
+
+```ts
+import { defineConfig } from 'vite'
+import react from '@vitejs/plugin-react'
+import path from 'node:path'
+
+export default defineConfig({
+  plugins: [react()],
+  resolve: { alias: { '@': path.resolve(__dirname, 'src') } },
+  server: {
+    port: 1420,       // 固定端口，与 tauri.conf.json 的 devUrl 对齐
+    strictPort: true  // 端口被占用直接报错，不静默漂移
+  }
+})
+```
+
+### 4.3 `package.json` scripts
+
+```json
+{
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "tauri": "tauri dev",
+    "tauri:build": "tauri build"
+  }
+}
+```
+
+### 4.4 `tauri.conf.json` 要点
+
+```jsonc
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "your-app",
+  "identifier": "com.yourcompany.yourapp",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "pnpm build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [{
+      "title": "Your App",
+      "width": 1280,
+      "height": 800,
+      "minWidth": 960,
+      "minHeight": 600
+    }],
+    "security": { "csp": null }
+  },
+  "bundle": { "active": true, "targets": "all" }
+}
+```
+
+---
+
+## 5. 基础代码模板
+
+### 5.1 前端入口 `main.tsx`
+
+```tsx
+import React from 'react'
+import ReactDOM from 'react-dom/client'
+import { RouterProvider } from 'react-router-dom'
+import { App as AntdApp, ConfigProvider, theme } from 'antd'
+import zhCN from 'antd/locale/zh_CN'
+import { router } from './core/router'
+import './styles/tokens.scss'
+import './styles/global.scss'
+
+const isDark = window.matchMedia('(prefers-color-scheme: dark)').matches
+
+ReactDOM.createRoot(document.getElementById('root')!).render(
+  <React.StrictMode>
+    <ConfigProvider
+      locale={zhCN}
+      theme={{ algorithm: isDark ? theme.darkAlgorithm : theme.defaultAlgorithm }}
+    >
+      <AntdApp>
+        <RouterProvider router={router} />
+      </AntdApp>
+    </ConfigProvider>
+  </React.StrictMode>
+)
+```
+
+### 5.2 路由 `core/router/index.tsx`
+
+```tsx
+import { createHashRouter } from 'react-router-dom'
+import HomePage from '@/pages/home'
+import { PATHS } from './paths'
+
+export const router = createHashRouter([
+  { path: '/', element: <HomePage /> },
+])
+```
+
+> ⚠️ 必须用 `createHashRouter`（而非 `createBrowserRouter`）——Tauri 走 `tauri://` 协议，没有 SPA fallback。
+
+### 5.3 IPC 封装 `core/ipc/index.ts`
+
+```ts
+import { invoke } from '@tauri-apps/api/core'
+
+/** 所有后端命令在此登记，避免散落字符串 */
+export const COMMANDS = {
+  // ping: 'ping',
+} as const
+
+export function invokeCommand<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  return invoke<T>(cmd, args)
+}
+
+/** 订阅后端事件，返回取消订阅函数 */
+export async function listenEvent<T>(
+  event: string,
+  handler: (payload: T) => void
+): Promise<() => void> {
+  const unlisten = await import('@tauri-apps/api/event').then((m) =>
+    m.listen<T>(event, (e) => handler(e.payload))
+  )
+  return unlisten
+}
+```
+
+**业务代码只从这里调用后端，禁止裸 `invoke`：**
+
+```ts
+// ✅ 正确
+import { invokeCommand } from '@/core/ipc'
+const data = await invokeCommand<MyType>('get_items', { id: 1 })
+
+// ❌ 禁止：业务代码裸调 invoke
+import { invoke } from '@tauri-apps/api/core'
+```
+
+### 5.4 全局消息 `components/ui/notify.tsx`
+
+```tsx
+import { App } from 'antd'
+
+/** 全局消息 hook——必须走此封装，禁静态 import { message } from 'antd' */
+export function useNotify() {
+  const { message, notification, modal } = App.useApp()
+  return { message, notification, modal }
+}
+```
+
+> 静态 `message` 会脱离 `<App>` 上下文，导致主题不跟随、位置被遮挡。
+
+### 5.5 数据层 mapper 范式
+
+```ts
+// core/mapper/item-mapper.ts
+import { invokeCommand } from '@/core/ipc'
+
+// SQL 全部封装在此层，页面不接触 SQL 细节
+export async function listItems(): Promise<Item[]> {
+  return invokeCommand<Item[]>('list_items')
+}
+```
+
+### 5.6 后端命令 `lib.rs`
+
+```rust
+mod logging;
+mod fs_helper;
+mod net;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize)]
+struct PingResult { pong: bool }
+
+#[tauri::command]
+fn ping() -> PingResult {
+    PingResult { pong: true }
+}
+
+pub fn run() {
+    logging::init();
+    tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![ping])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
+```
+
+### 5.7 日志 `logging.rs`
+
+```rust
+use tracing_subscriber::{fmt, EnvFilter};
+
+pub fn init() {
+    let filter = EnvFilter::try_from_env("APP_LOG")
+        .unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .init();
+}
+```
+
+### 5.8 设计令牌 `styles/tokens.scss`
+
+```scss
+:root {
+  --color-bg: #ffffff;
+  --color-bg-subtle: #fafafa;
+  --color-border: #e4e4e7;
+  --color-text: #18181b;
+  --color-text-muted: #71717a;
+  --color-primary: #0284c7;
+  --color-danger: #ef4444;
+  --color-success: #16a34a;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+}
+
+:root.dark {
+  --color-bg: #18181b;
+  --color-bg-subtle: #27272a;
+  --color-border: #3f3f46;
+  --color-text: #fafafa;
+  --color-text-muted: #a1a1aa;
+  /* 其余令牌同理覆盖 */
+}
+```
+
+> 组件样式一律引用变量：`color: var(--color-text);`，禁止硬编码色值。
+
+---
+
+## 6. 工程红线
+
+### 6.1 验证门禁
+
+```bash
+npm run typecheck   # tsc --noEmit，必须 0 error 0 warning
+cd src-tauri && cargo check   # 必须通过
+```
+
+- 🚫 **调试阶段禁止手动跑 `npm run build`**——会产出 `dist*` 目录污染 Tauri 的 `frontendDist` 解析
+- 🚫 **禁止提交时带 typecheck error**——编译器是唯一裁判
+- 禁止在代码里留 `console.log`，统一走 `utils/logger.ts`
+
+### 6.2 依赖管理
+
+- 新增依赖只登记进 `package.json` / `Cargo.toml`
+- AI/脚本 **不执行** `pnpm install` / `npm install`——由人确认后执行
+- 避免引入多个同类库（如同时用 3 个 UI 库、3 个图标库）
+
+### 6.3 代码组织
+
+| 内容 | 必须放哪 |
+|---|---|
+| 页面业务组件 | `pages/<module>/components/`（不放公共目录） |
+| 跨页面复用组件 | `components/<domain>/` |
+| SQL / 数据访问 | `core/mapper/` |
+| 后端调用 | `core/ipc/` |
+| 类型定义 | `types/` |
+| 常量 | `core/config/` |
+
+### 6.4 注释规范
+
+只写**为什么**（约束、陷阱、性能原因），不写**是什么**：
+
+```ts
+// ✅ 解释原因
+// offsetWidth 不含边框，用 getBoundingClientRect 避免 1px 误差
+const width = el.getBoundingClientRect().width
+
+// ❌ 叙述代码
+// 获取元素宽度
+const width = el.offsetWidth
+```
+
+### 6.5 提交规范
+
+- 一个语义一个提交，格式：`<type>(<scope>): <中文主题>`
+- type：`feat` `fix` `refactor` `chore` `docs` `test`
+- 提交前必须过验证门禁
+- 不提交密钥、`.env`、`node_modules`、构建产物
+
+---
+
+## 7. 搭建执行清单
+
+### Phase 1 · 工程初始化（30 分钟）
+
+- [ ] `pnpm init`，填入 §4.3 的 scripts
+- [ ] 安装依赖：`pnpm add react react-dom react-router-dom antd @reduxjs/toolkit react-redux lucide-react @tauri-apps/api` + 插件
+- [ ] `pnpm add -D typescript vite @vitejs/plugin-react sass @types/react @types/react-dom @tauri-apps/cli vitest`
+- [ ] 创建 §3 的完整目录结构
+- [ ] 配置 `tsconfig.json`（§4.1）、`vite.config.ts`（§4.2）
+- [ ] 初始化 Tauri：`pnpm tauri init`，按 §4.4 调整 `tauri.conf.json`
+- [ ] Rust 侧添加依赖（§2.2），`cargo check` 通过
+
+### Phase 2 · 前端基座（1 小时）
+
+- [ ] 写 `styles/tokens.scss` + `global.scss`
+- [ ] 写 `components/ui/`：`Button` `Card` `Modal` `Input` `Select` `Tag` + `notify.tsx` + `index.ts`
+- [ ] 写 `core/router/`（`paths.ts` + `index.tsx`）
+- [ ] 写 `core/ipc/index.ts`
+- [ ] 写 `core/config/index.ts`（APP_NAME / isTauri）
+- [ ] 写 `utils/logger.ts` + `utils/format.ts`
+- [ ] 创建占位页 `pages/home/`，跑通路由跳转
+- [ ] `npm run typecheck` EXIT 0
+
+### Phase 3 · 后端基座（1 小时）
+
+- [ ] 写 `logging.rs`（tracing 初始化）
+- [ ] 写 `lib.rs`（注册 `ping` 探活命令）
+- [ ] 写 `fs_helper.rs` + `net.rs`
+- [ ] `capabilities/default.json` 配置插件权限
+- [ ] `cargo check` 通过
+- [ ] `npm run tauri` 启动，窗口正常显示，devtools 无报错
+
+### Phase 4 · 数据层接入（1 小时，可选）
+
+- [ ] 前端 `core/db/`：建表执行 + 连接管理
+- [ ] 写第一个 mapper `core/mapper/example-mapper.ts`
+- [ ] 验证读写链路正常
+- [ ] 写 `types/database.d.ts`
+
+### Phase 5 · 交付前检查
+
+- [ ] `npm run typecheck` 0 error 0 warning
+- [ ] `cargo check` 通过
+- [ ] `npm run tauri` 启动无控制台报错
+- [ ] 目录结构与 §3 一致
+- [ ] 无 `console.log` 残留
+- [ ] 无硬编码色值（全部走 `var(--color-*)`）
+- [ ] `README.md` 写明启动方式
+
+---
+
+## 8. 常见坑位速查
+
+| 坑 | 症状 | 解法 |
+|---|---|---|
+| 用了 `createBrowserRouter` | 刷新页面 404 | 改用 `createHashRouter` |
+| 静态 `import { message } from 'antd'` | 提示不跟随主题 / 被遮挡 | 统一用 `useNotify()` |
+| antd 组件裸用 | 样式不统一，难以定制 | 经 `components/ui` 封装 |
+| vite 端口漂移 | Tauri 白屏连不上 | `strictPort: true` + 固定 1420 |
+| 调试时跑了 `npm run build` | `dist` 被锁定，tauri 启动失败 | 删除 `dist` 目录，让 tauri 自动构建 |
+| 组件直接调 `invoke` | 命令名散落难维护 | 统一走 `core/ipc` |
+| CSS 硬编码颜色 | 深色模式下配色错乱 | 全部走 `var(--color-*)` 令牌 |
+| `@import` 引入 scss | 控制台 deprecation 警告 | 改用 `@use` |
+| 建表语句写在 mapper | 多次启动重复建表报错 | 建表统一在 `core/db/` 执行 |
+
+---
+
+## 9. 后续演进方向
+
+半成品搭建完成后，按需扩展：
+
+| 方向 | 引入什么 |
+|---|---|
+| 数据同步 | 后端加 HTTP 服务端 + 冲突解决策略 |
+| 多窗口 | `tauri.conf.json` 配 `windows[]`，页面间用 event 通信 |
+| 自动更新 | `tauri-plugin-updater` |
+| 全局快捷键 | `tauri-plugin-global-shortcut` |
+| 托盘常驻 | `tauri-plugin-autostart` + `TrayIcon` |
+| CI/CD | GitHub Actions：`typecheck` + `cargo check` + `tauri build` |
+| 国际化 | `react-i18next`，文案抽离到 locale 文件 |
+
+---
+
+**文档版本**：v1.0
+**适用范围**：Tauri 2.x + React 19.x + TypeScript 5.x 桌面应用
