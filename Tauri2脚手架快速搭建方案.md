@@ -156,6 +156,10 @@
 │     ├─ net.rs                        # HTTP 请求封装
 │     └─ db.rs                         # 数据库连接（后端侧）
 │
+├─ .workbuddy/                         # AI 工作记忆（内容见附录 B）
+│  └─ memory/
+│     ├─ MEMORY.md                     #   项目长期约定（单一来源）
+│     └─ YYYY-MM-DD.md                 #   每日工作日志（追加式）
 ├─ .workspace/                         # 工程元数据
 │  └─ .norms/                          # 开发规范（事实源，完整内容见附录 A）
 │     ├─ README.md                     #   通用总则
@@ -584,6 +588,7 @@ pnpm create tauri-app
 - [ ] 安装开发依赖：`pnpm add -D typescript vite @vitejs/plugin-react sass @types/react @types/react-dom vitest`
 - [ ] 创建 §3 的完整目录结构（CLI 生成的骨架需要按本文档重组）
 - [ ] 落地 `.workspace/.norms/` 四份规范文件（内容见**附录 A**，可直接复制）并加入版本库
+- [ ] 初始化 `.workbuddy/memory/MEMORY.md`（内容见**附录 B**），填入本项目实际技术栈与命令
 - [ ] 配置 `tsconfig.json`（§4.1）、`vite.config.ts`（§4.2，注意端口必须 1420 + `strictPort`）
 - [ ] 按 §5.6 在 `lib.rs` 注册所有用到的插件（**漏注册必踩坑**）
 - [ ] 配置 `capabilities/default.json` 权限声明
@@ -670,6 +675,21 @@ pnpm create tauri-app
 | 托盘常驻 | `tauri-plugin-autostart` + `TrayIcon` |
 | CI/CD | GitHub Actions：`typecheck` + `cargo check` + `tauri build` |
 | 国际化 | `react-i18next`，文案抽离到 locale 文件 |
+
+---
+
+## 两套工程资产的关系（先看这个）
+
+| | `.workspace/.norms/` | `.workbuddy/memory/` |
+|---|---|---|
+| 性质 | **规范**（纪律） | **记忆**（现状） |
+| 回答 | 「代码该怎么写」 | 「这个项目实际长什么样」 |
+| 内容 | 通用规则、红线、自检清单 | 技术栈实况、目录差异、踩过的坑、命令 |
+| 面向 | 团队全体 + 所有 AI 会话 | AI 跨会话接手时的上下文 |
+| 是否入库 | ✅ **必须进版本库** | ⚪ 通常忽略（各人记忆不同） |
+| 冲突时 | 与代码冲突 → **先改规范再改代码** | 与规范冲突 → 以规范为准，同步更新记忆 |
+
+一句话：**规范管「必须怎么做」，记忆管「这里实际是什么」**。
 
 ---
 
@@ -904,5 +924,105 @@ pnpm create tauri-app
 
 ---
 
-**文档版本**：v1.3（补全 `.workspace/.norms` 工程规范模板）
+## 附录 B：AI 工作记忆模板（`.workbuddy/memory/`）
+
+§3 目录骨架里的 `.workbuddy/memory/` 是 **AI 的跨会话记忆**——让 AI 在新会话接手时不必重新摸索上下文。
+
+### B.1 两层结构与分工
+
+| 文件 | 性质 | 写什么 | 维护方式 |
+|---|---|---|---|
+| `MEMORY.md` | **长期约定**（单一来源） | 项目技术栈、目录约定、命令、踩过的坑、协作模式 | 原地更新，保持精简（≤6KB） |
+| `YYYY-MM-DD.md` | **每日日志**（追加式） | 当天做了什么、为什么这么做、验证结果 | 只追加，永不覆盖 |
+
+> 分工原则：**约定进 MEMORY，过程进日志**。日志写「今天重构了 mapper 分层，tsc 通过」；MEMORY 写「数据访问统一走 mapper，组件禁直写 SQL」。
+
+### B.2 `MEMORY.md` 模板
+
+```markdown
+# 项目记忆（长期约定）
+
+> 单一来源。此文件写「始终成立的约定」，与 .workspace/.norms/ 规范不重复——
+> 规范是纪律（该怎么做），记忆是现状（这个项目实际长什么样）。
+> 超过 6KB 说明写多了，把过程性内容挪到每日日志。
+
+## 技术栈
+（实际版本、与文档默认值不同的点）
+
+## 目录约定
+（本项目特有的模块划分，与 §3 骨架的差异）
+
+## 常用命令
+| 场景 | 命令 |
+|---|---|
+| 前端门禁 | `pnpm typecheck` |
+| 后端门禁 | `cd src-tauri && cargo check` |
+| 启动 | `pnpm tauri` |
+
+## 已踩过的坑
+- （只记「不写下来一定会再踩」的，且带上解决方案）
+
+## 协作约定
+- 提交规范、push 归属、验证门禁的例外情况
+```
+
+### B.3 `YYYY-MM-DD.md` 日志模板
+
+```markdown
+# YYYY-MM-DD
+
+## <任务主题>（commit hash）
+
+**做了什么**：一句话说清改动
+**为什么**：动机/背景（避免后来人重复调研）
+**验证**：过了哪些检查（typecheck / cargo check / 实测结果）
+**遗留**：未完成的部分与下一步
+```
+
+示例：
+
+```markdown
+# 2026-01-15
+
+## 脚手架落地（a1b2c3d）
+
+**做了什么**：按 Tauri2 脚手架方案建立目录骨架，补齐 UI 封装层与 IPC 封装
+**为什么**：新项目起步，需要先把分层立住再写业务
+**验证**：typecheck 0 error；cargo check 通过；tauri dev 窗口正常
+**遗留**：数据层 mapper 尚未接入，等第一个实体确定后补
+```
+
+### B.4 写入纪律（给 AI）
+
+| 时机 | 动作 |
+|---|---|
+| 完成任务后 | 向当日日志**追加**一段（带 commit hash） |
+| 发现新约定/新坑 | 更新 `MEMORY.md`（原地改，保持精简） |
+| 仅查资料、简单问答 | **不写**记忆 |
+| 超过 30 天的日志 | 提炼进 `MEMORY.md` 后删除，保持目录干净 |
+
+> 不记流水账：只记「有决策含量」的事。搜索结果、临时路径、工具报错不用记。
+
+### B.5 是否进版本库
+
+`.workbuddy/` 通常**加入 `.gitignore`**（各人 AI 的记忆内容互不相同，入库会产生冲突）：
+
+```gitignore
+# .gitignore
+.workbuddy/
+```
+
+如果团队希望**记忆随仓库共享**（需要沉淀的决策让所有人/所有会话都看到），则反向配置：
+
+```gitignore
+.workbuddy/*
+!.workbuddy/memory/
+!.workbuddy/memory/**
+```
+
+> 建议：先按个人模式（忽略）起步；等 `MEMORY.md` 里沉淀出真正的团队约定，再把那部分内容提升进 `.workspace/.norms/`（规范进库、记忆不入库）。
+
+---
+
+**文档版本**：v1.4（补全 `.workbuddy/memory` AI 工作记忆模板）
 **适用范围**：Tauri 2.x + React 19.x + TypeScript 5.x 桌面应用
