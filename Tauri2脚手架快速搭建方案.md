@@ -332,6 +332,20 @@ const data = await invokeCommand<MyType>('get_items', { id: 1 })
 import { invoke } from '@tauri-apps/api/core'
 ```
 
+> **类型契约铁律**：所有与 Rust 交互的接口类型，**必须与 Rust 侧 `struct` 字段严格对齐**（名称、类型、可选性一一对应），并统一维护在 `types/core.d.ts` / `types/database.d.ts`。
+>
+> 原因：Tauri 的前后端类型转换发生在运行时，TypeScript **无法在编译期发现**字段名拼写不一致——只能在运行时拿到 `undefined`。把契约集中到类型文件，改 Rust 时同步改类型，才能在 IDE 里立刻看到所有受影响调用点。
+>
+> ```ts
+> // types/core.d.ts —— 与 Rust struct ItemInfo 字段严格对齐
+> export interface ItemInfo {
+>   id: string
+>   name: string
+>   createdAt: number   // Rust: i64 epoch 毫秒
+>   extra: string | null // Rust: Option<String>
+> }
+> ```
+
 ### 5.4 全局消息 `components/ui/notify.tsx`
 
 ```tsx
@@ -358,15 +372,18 @@ export async function listItems(): Promise<Item[]> {
 }
 ```
 
-### 5.6 后端命令 `lib.rs`
+### 5.6 后端命令与插件注册 `lib.rs`
+
+> ⚠️ **Tauri 2 的每个插件必须在 `Builder` 链上显式注册**，漏注册会导致前端调用对应 API 时直接报错（如「sql not allowed」「plugin not found」）。
 
 ```rust
 mod logging;
 mod fs_helper;
 mod net;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
+// ---------- 探活命令 ----------
 #[derive(Serialize)]
 struct PingResult { pong: bool }
 
@@ -375,14 +392,33 @@ fn ping() -> PingResult {
     PingResult { pong: true }
 }
 
+// ---------- 主入口 ----------
 pub fn run() {
     logging::init();
     tauri::Builder::default()
+        // ⚠️ 插件必须在此注册——用了哪些就注册哪些，顺序不敏感
+        .plugin(tauri_plugin_fs::init())                          // 文件读写
+        .plugin(tauri_plugin_dialog::init())                      // 系统对话框
+        .plugin(tauri_plugin_opener::init())                      // 打开链接/路径
+        .plugin(tauri_plugin_notification::init())                // 系统通知
+        // ⚠️ 以下两个插件初始化方式与普通插件不同（Builder 模式）
+        .plugin(tauri_plugin_sql::Builder::default().build())     // 数据库
+        .plugin(tauri_plugin_store::Builder::new().build())       // 键值存储
         .invoke_handler(tauri::generate_handler![ping])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
 ```
+
+**插件注册速查**
+
+| 插件 | 注册写法 |
+|---|---|
+| `fs` / `dialog` / `opener` / `notification` / `shell` / `http` / `log` | `tauri_plugin_xxx::init()` |
+| `sql` | `tauri_plugin_sql::Builder::default().build()` |
+| `store` | `tauri_plugin_store::Builder::new().build()` |
+
+> 注册 ≠ 授权。前端能否调用还取决于 `src-tauri/capabilities/default.json` 的权限声明，**两者都要配**。
 
 ### 5.7 日志 `logging.rs`
 
@@ -496,7 +532,34 @@ const width = el.offsetWidth
 - [ ] `pnpm add -D typescript vite @vitejs/plugin-react sass @types/react @types/react-dom @tauri-apps/cli vitest`
 - [ ] 创建 §3 的完整目录结构
 - [ ] 配置 `tsconfig.json`（§4.1）、`vite.config.ts`（§4.2）
-- [ ] 初始化 Tauri：`pnpm tauri init`，按 §4.4 调整 `tauri.conf.json`
+- [ ] **初始化 Tauri（自动化，非交互）**：
+
+  ```bash
+  # ⚠️ Tauri 2 的 init 默认是交互式问答；自动化场景必须加 --ci 跳过全部提问
+  pnpm tauri init --ci \
+    --app-name your-app \
+    --window-title "Your App" \
+    --frontend-dist ../dist \
+    --dev-url http://localhost:1420
+  ```
+
+  常用参数（以 `pnpm tauri init --help` 实测为准）：
+
+  | 参数 | 作用 |
+  |---|---|
+  | `--ci` | **跳过所有交互提问**（自动化必加） |
+  | `-A, --app-name <NAME>` | 应用名 |
+  | `-W, --window-title <TITLE>` | 窗口标题 |
+  | `-D, --frontend-dist <PATH>` | 前端产物目录（相对 `src-tauri`） |
+  | `-P, --dev-url <URL>` | dev server 地址 |
+  | `-f, --force` | 覆盖已有 `src-tauri` |
+
+  > ⚠️ 注意：该命令**没有** `--manager` / `--template` 参数（那是 v1 的旧写法）。包管理器由 `packageManager` 字段或 `pnpm` 前缀决定。
+  >
+  > **更稳的替代方案**：跳过 CLI 初始化，直接按 §3 目录结构手工创建 `src-tauri/`（`Cargo.toml` + `tauri.conf.json` + `capabilities/default.json` + `src/`），再按 §5.6 写 `lib.rs`。这样完全可控，也不依赖 CLI 版本差异。
+
+- [ ] 按 §5.6 在 `lib.rs` 注册所有用到的插件（**漏注册必踩坑**）
+- [ ] 配置 `capabilities/default.json` 权限声明
 - [ ] Rust 侧添加依赖（§2.2），`cargo check` 通过
 
 ### Phase 2 · 前端基座（1 小时）
@@ -513,9 +576,9 @@ const width = el.offsetWidth
 ### Phase 3 · 后端基座（1 小时）
 
 - [ ] 写 `logging.rs`（tracing 初始化）
-- [ ] 写 `lib.rs`（注册 `ping` 探活命令）
+- [ ] 写 `lib.rs`：**注册 `ping` 探活命令 + 显式注册所有插件**（§5.6）
 - [ ] 写 `fs_helper.rs` + `net.rs`
-- [ ] `capabilities/default.json` 配置插件权限
+- [ ] `capabilities/default.json` 配置插件权限（注册 ≠ 授权，两处都要配）
 - [ ] `cargo check` 通过
 - [ ] `npm run tauri` 启动，窗口正常显示，devtools 无报错
 
@@ -523,6 +586,7 @@ const width = el.offsetWidth
 
 - [ ] 前端 `core/db/`：建表执行 + 连接管理
 - [ ] 写第一个 mapper `core/mapper/example-mapper.ts`
+- [ ] Rust 侧接口类型与 `types/core.d.ts` **逐字段核对一致**
 - [ ] 验证读写链路正常
 - [ ] 写 `types/database.d.ts`
 
@@ -532,6 +596,9 @@ const width = el.offsetWidth
 - [ ] `cargo check` 通过
 - [ ] `npm run tauri` 启动无控制台报错
 - [ ] 目录结构与 §3 一致
+- [ ] **`lib.rs` 中所有用到的插件均已注册**（对照 §2.3 逐个核对）
+- [ ] **`capabilities/default.json` 已声明对应权限**
+- [ ] 前端接口类型与 Rust `struct` 字段逐一对齐（改 Rust 时同步改类型）
 - [ ] 无 `console.log` 残留
 - [ ] 无硬编码色值（全部走 `var(--color-*)`）
 - [ ] `README.md` 写明启动方式
@@ -551,6 +618,11 @@ const width = el.offsetWidth
 | CSS 硬编码颜色 | 深色模式下配色错乱 | 全部走 `var(--color-*)` 令牌 |
 | `@import` 引入 scss | 控制台 deprecation 警告 | 改用 `@use` |
 | 建表语句写在 mapper | 多次启动重复建表报错 | 建表统一在 `core/db/` 执行 |
+| **插件未在 `lib.rs` 注册** | 前端调用插件 API 报 `plugin not found` | `Builder` 链上显式 `.plugin(...)`，§5.6 有完整写法 |
+| **只注册插件未配权限** | 报 `xxx not allowed` | `capabilities/default.json` 也要声明，两者缺一不可 |
+| **`sql` / `store` 用 `::init()`** | 编译不过 | 这两个是 Builder 模式（§5.6 速查表） |
+| **Rust struct 改了前端类型没改** | 运行时拿到 `undefined`，TS 不报错 | 契约类型集中在 `types/core.d.ts`，改 Rust 必同步改 |
+| `tauri init` 走交互问答 | AI 自动化脚本卡死 | 加 `--ci` 跳过，或手工创建 `src-tauri/`（§7 Phase 1） |
 
 ---
 
@@ -570,5 +642,5 @@ const width = el.offsetWidth
 
 ---
 
-**文档版本**：v1.0
+**文档版本**：v1.1（补充插件注册、类型契约铁律、无交互 init 参数）
 **适用范围**：Tauri 2.x + React 19.x + TypeScript 5.x 桌面应用
