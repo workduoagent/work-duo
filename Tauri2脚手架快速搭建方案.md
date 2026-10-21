@@ -1,6 +1,8 @@
 # Tauri2 脚手架快速搭建方案
 
-> **本文定位**：一份自包含的技术说明书。任何 AI 或开发者读完本文，即可从零搭建一套可运行的 Tauri 2 桌面应用半成品——技术栈、目录骨架、分层约定、工程红线全部固化。
+> **本文定位**：一份自包含的技术说明书。任何 AI 或开发者读完本文，即可搭建一套可运行的 Tauri 2 桌面应用半成品——技术栈、目录骨架、分层约定、工程红线全部固化。
+>
+> **前置假设**：项目已通过 `pnpm create tauri-app` 完成初始化（交互向导由人工执行，见 §7 Phase 0）。本文档负责的是**在此基础上快速对齐到目标架构**。
 >
 > **本文不含任何业务领域设计**，只解决「用什么技术、目录长什么样、代码放哪里、怎么验证」四个问题。
 
@@ -525,42 +527,63 @@ const width = el.offsetWidth
 
 ## 7. 搭建执行清单
 
-### Phase 1 · 工程初始化（30 分钟）
+> **前置约定**：本文档从「项目已存在」开始。工程初始化（`pnpm create tauri-app`）由**人工完成**——它是交互式向导，涉及项目名、标识符、语言、包管理器、UI 模板等取舍，需要人来判断。
 
-- [ ] `pnpm init`，填入 §4.3 的 scripts
-- [ ] 安装依赖：`pnpm add react react-dom react-router-dom antd @reduxjs/toolkit react-redux lucide-react @tauri-apps/api` + 插件
-- [ ] `pnpm add -D typescript vite @vitejs/plugin-react sass @types/react @types/react-dom @tauri-apps/cli vitest`
-- [ ] 创建 §3 的完整目录结构
-- [ ] 配置 `tsconfig.json`（§4.1）、`vite.config.ts`（§4.2）
-- [ ] **初始化 Tauri（自动化，非交互）**：
+### Phase 0 · 项目初始化（人工，一次性）
 
-  ```bash
-  # ⚠️ Tauri 2 的 init 默认是交互式问答；自动化场景必须加 --ci 跳过全部提问
-  pnpm tauri init --ci \
-    --app-name your-app \
-    --window-title "Your App" \
-    --frontend-dist ../dist \
-    --dev-url http://localhost:1420
-  ```
+由开发者执行：
 
-  常用参数（以 `pnpm tauri init --help` 实测为准）：
+```bash
+pnpm create tauri-app
+```
 
-  | 参数 | 作用 |
-  |---|---|
-  | `--ci` | **跳过所有交互提问**（自动化必加） |
-  | `-A, --app-name <NAME>` | 应用名 |
-  | `-W, --window-title <TITLE>` | 窗口标题 |
-  | `-D, --frontend-dist <PATH>` | 前端产物目录（相对 `src-tauri`） |
-  | `-P, --dev-url <URL>` | dev server 地址 |
-  | `-f, --force` | 覆盖已有 `src-tauri` |
+向导问答参考：
 
-  > ⚠️ 注意：该命令**没有** `--manager` / `--template` 参数（那是 v1 的旧写法）。包管理器由 `packageManager` 字段或 `pnpm` 前缀决定。
-  >
-  > **更稳的替代方案**：跳过 CLI 初始化，直接按 §3 目录结构手工创建 `src-tauri/`（`Cargo.toml` + `tauri.conf.json` + `capabilities/default.json` + `src/`），再按 §5.6 写 `lib.rs`。这样完全可控，也不依赖 CLI 版本差异。
+```text
+? Project name (tauri-app) ›            # 项目名（同时作为目录名）
+? Identifier (com.tauri-app.app) ›      # 应用唯一标识
+? Choose which language to use for your frontend ›
+    Rust (cargo)                        # ✅ 后端选 Rust
+    TypeScript / JavaScript (pnpm…)      # ← 后续选择具体包管理器
+    .NET (dotnet)                       # ❌ 不适用本文档
+? Choose your package manager ›
+    pnpm                                # ✅ 与本文档一致
+? Choose your UI template ›
+    React                               # ✅
+? Choose your UI flavor ›
+    TypeScript                          # ✅
+```
 
+**本文档适配的选择**：`Rust` + `pnpm` + `React` + `TypeScript`。
+
+> 完成后请确认目录结构与 §3 大致一致；若 CLI 生成的版本与本文档有出入（如 Vite 端口、TS 配置项），以 **§4 的配置要求**为准覆盖。
+>
+> AI 协作说明：若确需自动化，`create-tauri-app` 支持非交互参数（已实测）：
+>
+> ```bash
+> pnpm create tauri-app my-app \
+>   --manager pnpm \
+>   --template react-ts \
+>   --identifier com.mycompany.myapp \
+>   --tauri-version 2 \
+>   --yes
+> ```
+>
+> 但**不建议 AI 主动执行**——项目命名与标识符属于产品决策，且该命令会安装依赖、写入大量文件，应由人主导。
+
+### Phase 1 · 基线对齐（30 分钟）
+
+项目已就绪后，在此基础上补齐依赖与配置：
+
+- [ ] 核对 `package.json` 的 scripts（§4.3），缺失则补
+- [ ] 安装业务依赖：`pnpm add react react-dom react-router-dom antd @reduxjs/toolkit react-redux lucide-react @tauri-apps/api` + 所需插件
+- [ ] 安装开发依赖：`pnpm add -D typescript vite @vitejs/plugin-react sass @types/react @types/react-dom vitest`
+- [ ] 创建 §3 的完整目录结构（CLI 生成的骨架需要按本文档重组）
+- [ ] 配置 `tsconfig.json`（§4.1）、`vite.config.ts`（§4.2，注意端口必须 1420 + `strictPort`）
 - [ ] 按 §5.6 在 `lib.rs` 注册所有用到的插件（**漏注册必踩坑**）
 - [ ] 配置 `capabilities/default.json` 权限声明
 - [ ] Rust 侧添加依赖（§2.2），`cargo check` 通过
+- [ ] 跑一次 `npm run tauri`，确认 CLI 原始工程能正常启动（基线可用再开始改造）
 
 ### Phase 2 · 前端基座（1 小时）
 
@@ -622,7 +645,7 @@ const width = el.offsetWidth
 | **只注册插件未配权限** | 报 `xxx not allowed` | `capabilities/default.json` 也要声明，两者缺一不可 |
 | **`sql` / `store` 用 `::init()`** | 编译不过 | 这两个是 Builder 模式（§5.6 速查表） |
 | **Rust struct 改了前端类型没改** | 运行时拿到 `undefined`，TS 不报错 | 契约类型集中在 `types/core.d.ts`，改 Rust 必同步改 |
-| `tauri init` 走交互问答 | AI 自动化脚本卡死 | 加 `--ci` 跳过，或手工创建 `src-tauri/`（§7 Phase 1） |
+| `create-tauri-app` 走交互问答 | AI 自动化流程卡在向导 | 项目初始化交由人工执行（§7 Phase 0）；该命令虽支持 `--manager`/`--template`/`--yes`，但命名属产品决策 |
 
 ---
 
@@ -642,5 +665,5 @@ const width = el.offsetWidth
 
 ---
 
-**文档版本**：v1.1（补充插件注册、类型契约铁律、无交互 init 参数）
+**文档版本**：v1.2（项目初始化归人工；基线对齐独立成 Phase 1）
 **适用范围**：Tauri 2.x + React 19.x + TypeScript 5.x 桌面应用
