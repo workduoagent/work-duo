@@ -156,8 +156,12 @@
 │     ├─ net.rs                        # HTTP 请求封装
 │     └─ db.rs                         # 数据库连接（后端侧）
 │
-├─ .workspace/                         # 工程规范（可选但推荐）
-│  └─ .norms/                          # 前后端开发规范
+├─ .workspace/                         # 工程元数据
+│  └─ .norms/                          # 开发规范（事实源，完整内容见附录 A）
+│     ├─ README.md                     #   通用总则
+│     ├─ frontend.md                   #   前端规范
+│     ├─ backend.md                    #   后端规范
+│     └─ git-commit.md                 #   提交协作规范
 ├─ docs/                               # 设计文档
 ├─ package.json
 ├─ tsconfig.json
@@ -579,6 +583,7 @@ pnpm create tauri-app
 - [ ] 安装业务依赖：`pnpm add react react-dom react-router-dom antd @reduxjs/toolkit react-redux lucide-react @tauri-apps/api` + 所需插件
 - [ ] 安装开发依赖：`pnpm add -D typescript vite @vitejs/plugin-react sass @types/react @types/react-dom vitest`
 - [ ] 创建 §3 的完整目录结构（CLI 生成的骨架需要按本文档重组）
+- [ ] 落地 `.workspace/.norms/` 四份规范文件（内容见**附录 A**，可直接复制）并加入版本库
 - [ ] 配置 `tsconfig.json`（§4.1）、`vite.config.ts`（§4.2，注意端口必须 1420 + `strictPort`）
 - [ ] 按 §5.6 在 `lib.rs` 注册所有用到的插件（**漏注册必踩坑**）
 - [ ] 配置 `capabilities/default.json` 权限声明
@@ -646,6 +651,9 @@ pnpm create tauri-app
 | **`sql` / `store` 用 `::init()`** | 编译不过 | 这两个是 Builder 模式（§5.6 速查表） |
 | **Rust struct 改了前端类型没改** | 运行时拿到 `undefined`，TS 不报错 | 契约类型集中在 `types/core.d.ts`，改 Rust 必同步改 |
 | `create-tauri-app` 走交互问答 | AI 自动化流程卡在向导 | 项目初始化交由人工执行（§7 Phase 0）；该命令虽支持 `--manager`/`--template`/`--yes`，但命名属产品决策 |
+| 规范与代码冲突 | 后续改动各写各的，行为漂移 | **先改规范再改代码**，规范本身也走提交 |
+| Rust 改了前端类型没同步 | 运行时 `undefined`，TS 不报错 | 契约类型集中在 `types/`，改 Rust 必同步改（§5.3） |
+| 调试时跑了 `npm run build` | `dist` 被锁定，tauri 启动失败 | 删除 `dist`，让 tauri 自动构建 |
 
 ---
 
@@ -665,5 +673,236 @@ pnpm create tauri-app
 
 ---
 
-**文档版本**：v1.2（项目初始化归人工；基线对齐独立成 Phase 1）
+## 附录 A：工程规范模板（`.workspace/.norms/`）
+
+§3 目录骨架里的 `.workspace/.norms/` 是**规范事实源**——AI 或开发者在仓库内干活前必读。以下是四份可直接落地的规范模板。
+
+### A.0 为什么要有规范目录
+
+| 问题 | 规范的解法 |
+|---|---|
+| AI 每次生成风格不一致 | 布局、命名、依赖、验证命令全部写死成硬规则 |
+| 「改代码还是改规范」扯皮 | §A.0 总则第 0 条定死：先改规范再改代码 |
+| 反复犯同样的错 | 把踩过的坑写进规范（如 `--ci` 不存在、`dist` 锁定） |
+| 新人/新会话快速上手 | 只需读 `.norms/` 四份文件，不用读全部代码 |
+
+### A.1 `.norms/README.md` — 总则
+
+```markdown
+# .norms —— 开发与协作规范
+
+> 编码工具（AI / 人）在仓库内干活前必读本目录；
+> 规范与代码冲突时，先改规范再改代码（规范也要走提交）。
+
+| 文件 | 范围 |
+|---|---|
+| frontend.md | 前端开发规范 |
+| backend.md | 后端开发规范 |
+| git-commit.md | 提交协作规范 |
+
+## 通用总则（前后端共同）
+
+0. **先改规范再改代码**——规范冲突时以规范为准，规范过时则先更新规范。
+1. **事实源优先**：能力可用性以注册表/类型定义为准，禁止只靠 prompt「宣称能做」。
+2. **注释只写 WHY**：约束、反直觉、workaround；禁止叙述型注释（`// 获取用户`）。
+3. **契约先行**：接口/事件/命令变更先改契约文档与类型，再改实现；事件只增不改。
+4. **依赖入清单**：只在 `package.json` / `Cargo.toml` 增依赖；大依赖需说明理由。
+5. **密钥红线**：密钥不进代码、不进聊天记录、不进提交。
+6. **完成定义**：对应检查命令 0 error（前端 typecheck，后端 cargo check）。
+7. **死代码即删**：确认无用就删，不留兼容空壳。
+```
+
+### A.2 `.norms/frontend.md` — 前端规范
+
+```markdown
+# 前端开发规范（React + TS + Vite + Tauri2）
+
+> 事实源：本文件与仓库现状冲突时以仓库为准并回改本文件。
+
+## 1. 技术栈约束
+
+| 维度 | 选型 | 约束 |
+|---|---|---|
+| 框架 | React + TypeScript（strict + noUnusedLocals + noUnusedParameters） | typecheck 0 error 才算完成 |
+| 桌面壳 | Tauri 2 | 路由必须 HashRouter |
+| UI | antd v5 | 必须经 src/components/ui 封装，禁裸用 |
+| 样式 | .scss 与 tsx 严格分离 | 颜色/尺寸只用 var(--color-*)，禁内联魔法数 |
+| 图标 | lucide-react | 禁混用多套图标库 |
+| 状态 | Redux Toolkit（仅全局 slice）+ 页面级 useState | 局部状态不加 Redux |
+| 路由 | react-router-dom v7（createHashRouter） | 注册到 core/router |
+| 路径别名 | @/* → src/* | tsconfig 与 vite.config 同步 |
+
+## 2. 代码放哪里
+
+| 内容 | 位置 |
+|---|---|
+| 页面 | pages/<module>/index.tsx + 并列 index.scss；复杂页拆 components/ |
+| 通用 UI 组件 | components/ui/（从 index.ts 导出） |
+| 业务组件 | components/<domain>/；页面私有组件放页面目录内 |
+| 数据访问 | core/mapper/*.ts（SQL 全在 mapper 层） |
+| 后端调用 | core/ipc/（禁组件裸 invoke） |
+| 类型 | types/（枚举 core.d.ts，DB 行 database.d.ts） |
+| 常量 | core/config/ |
+| 工具函数 | utils/（禁 console.log 裸用） |
+
+## 3. 数据层
+
+- 建表语句唯一写在 core/db/（或 assets/sql/init.sql），mapper 内禁止 CREATE TABLE
+- 占位符用 ?，参数走数组绑定（防注入）
+- 时间统一 epoch 毫秒，ISO 在 mapper 层互转
+- **DDL 变更红线**：ALTER TABLE 后 tsc 查不出占位符错位，
+  必须人工核对每个 INSERT INTO 的三要素——
+  列清单 / VALUES 的 ? 数量 / 参数数组长度，三者相等且顺序一致
+
+## 4. 禁止（红线）
+
+1. 裸用 antd 底层组件、混用无关图标库。
+2. 在 components/ 写页面业务。
+3. 组件直连 DB / 散落 SQL / 裸 invoke。
+4. 内联样式魔法数颜色。
+5. typecheck 未过就交付。
+6. 静态 import { message } from 'antd'——必须走 useNotify()。
+7. 表单输入框不设 autoComplete="off"。
+8. 为根容器设 max-width + margin: 0 auto。
+9. 组件内嵌颜色/像素的样式——一律走 tokens.scss 变量。
+
+## 5. 交互与文案
+
+- 所有 Input 必须显式 autoComplete="off"（禁浏览器自动填充高亮）。
+- 全局消息统一 useNotify()（内部取 App.useApp() 的 message/notification/modal）。
+- 静态 message 脱离 <App> 上下文会导致主题错位、定位被顶栏遮挡。
+- 文案纯中文或纯英文缩写（ID/URL），禁「中文（English）」混排。
+- hover 效果无位移/缩放。
+
+## 6. 布局
+
+- 一级页面根容器 width: 100%，禁 max-width + margin: 0 auto 居中限制。
+- 卡片网格统一 repeat(auto-fill, minmax(260px, 1fr))。
+- 侧栏固定列宽（如 220px），主区 1fr 占满剩余。
+- 主题通过 html.light / html.dark 类切换，组件靠 CSS 变量自动适配。
+
+## 7. 依赖与构建
+
+- vite.config.ts 由维护者管理，业务代码不要改。
+- 重型库必须动态 import() 懒加载 + types/shims.d.ts 补类型。
+- AI 只负责把依赖登记进 package.json，绝不自行执行安装命令。
+
+## 8. 提交前自检清单
+
+- [ ] 新页面已在路由表注册；需进菜单已改菜单配置
+- [ ] 组件/页面均有并列 .scss，tsx 中已 import
+- [ ] 颜色全部走 var(--color-*)
+- [ ] 根容器 width: 100%，无 max-width 居中限制
+- [ ] UI 组件全部来自 components/ui，无裸 antd
+- [ ] 数据访问走 core/mapper，无组件直写 SQL
+- [ ] 类型分层正确
+- [ ] 消息提示走 useNotify()，无静态 import { message }
+- [ ] 表单输入框均设 autoComplete="off"
+- [ ] 文案无「中文（English）」混排
+- [ ] hover 无位移/缩放
+- [ ] 改表结构时已核对所有 INSERT 三要素
+- [ ] npm run typecheck EXIT 0，无错误无告警
+```
+
+### A.3 `.norms/backend.md` — 后端规范
+
+```markdown
+# 后端开发规范（Rust / Tauri2）
+
+## 模块分层（src-tauri/src/）
+
+| 位置 | 职责 |
+|---|---|
+| main.rs / lib.rs | 入口、命令注册（集中）、启动钩子 |
+| <modules>/ | 业务模块（自建） |
+| logging.rs | tracing 初始化 |
+| fs_helper.rs | 文件读写助手 |
+| net.rs | HTTP 封装 |
+| db.rs | 数据库连接（引擎侧） |
+
+## 架构纪律（不变量）
+
+1. **消息序列闭环**：每条调用 id 必有结果；事件契约只增不改，破坏性变更升版本。
+2. **终态铁律**：不挂死、不丢锁、不残留孤儿任务；长任务异步 + 可取消。
+3. **能力事实源**：能力可用性由注册表决定，prompt 不能替代注册。
+4. **插件必须注册**：Tauri 2 每个 .plugin() 都要在 Builder 链上显式注册，
+   且 capabilities/default.json 也要声明权限，两者缺一不可。
+5. **SQL 幂等**：所有 DDL 可重跑；SQL 集中在前端 mapper 层，
+   Rust 侧直读 DB 仅限引擎内部。
+6. **日志**：用 tracing，带关键 id 可排障；前端关键链路可经 log_frontend 透传到同一份日志。
+
+## 工具链与自检
+
+- 检查命令：cargo check（改动必过）；涉逻辑跑 cargo test。
+- 禁止插件拼任意 shell（子命令白名单 + shell=false）。
+- 异步任务必须有超时 + 兜底决策，禁止无限等待。
+
+- [ ] cargo check / test 通过
+- [ ] 命令与事件契约文档已同步
+- [ ] 新增插件已注册 + 权限已声明
+- [ ] 取消/超时路径有效、无孤儿任务
+- [ ] SQL 变更幂等可重跑
+```
+
+### A.4 `.norms/git-commit.md` — 提交协作规范
+
+```markdown
+# 提交协作规范（编码工具 × 用户）
+
+> 核心约定：编码工具（AI）负责改代码、写 commit 信息、执行 commit；
+> push 一律由用户本人完成。
+
+## 分工
+
+| 动作 | 谁 |
+|---|---|
+| 改代码 / 自检 | 编码工具（typecheck / cargo check 先过） |
+| 写 commit 信息 | 编码工具 |
+| git commit | 编码工具（只提交本次相关文件） |
+| git push | 用户本人（工具永不执行） |
+
+## 提交纪律
+
+1. **范围圈定**：只提交本次工作文件；用户自己的遗留改动不混入。
+2. **先自检后提交**：前端过 typecheck，后端过 cargo check。
+3. **不碰**：密钥/.env、二进制、node_modules、他人未提交改动。
+4. 未跟踪文件先 git add 再提交。
+
+## Commit 信息风格
+
+    <type>(<scope>): <中文主题——一句话说清做了什么>
+
+    - 要点 1（改了什么、为什么）
+    - 要点 2
+    - 验证：过了哪些检查
+
+- type：feat / fix / refactor / chore / docs / test
+- scope 用模块短名
+- 验证结论必须写（过了什么检查、实测结果）
+- 一个语义一个提交
+
+## 红线
+
+- 禁止 git reset --hard 到远端未同步状态、禁止改写已推送历史。
+- 提交后报告：commit hash + 主题 + 「可以推送了」；遗留未提交改动逐项列明归属。
+```
+
+### A.5 落地方式
+
+新建项目时把上面四份文件复制到 `.workspace/.norms/` 即可（内容可直接用，按项目实际调整技术栈行的版本号）。
+
+建议把 `.workspace/` 加入 `.gitignore` 的**例外**，让规范进版本库：
+
+```gitignore
+# .gitignore
+.workspace/*
+!.workspace/.norms/
+!.workspace/.norms/**
+```
+
+> 规范必须进仓库——它是团队和 AI 的共享契约，不进版本库等于不存在。
+
+---
+
+**文档版本**：v1.3（补全 `.workspace/.norms` 工程规范模板）
 **适用范围**：Tauri 2.x + React 19.x + TypeScript 5.x 桌面应用
