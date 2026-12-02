@@ -269,6 +269,28 @@ npm run squad:gate   # 同 gate
 6. 卡死/想中止 → `agent_cancel_task` `{agentId}`。
 > 说明：MCP 决策与前端弹窗**同源**（同一 Hub），UI 点「允许/跳过」和外部 Agent 调 `agent_submit_*` 效果一致、幂等。恢复门禁在 `get_status` 以 `recoveryWaiting=true` + `pending.kind='recovery'` 透出（2026-09-22 起支持）。
 
+#### 2026-12-02 起挂起语义有四处变化（外部驱动必读）
+
+1. **要不要点头改由 `runMode` 决定，不再由 `planAutoApproveMode` 决定。** 判据收在
+   `src-tauri/src/agent/hitl/gate.rs`，两步：`decide(模式 × 工具副作用档位)` 判**能力**，
+   `escalate(目标路径)` 判**现场位置**（越出 workspace 根，或命中受保护路径表
+   `.env` / CI 配置 / lockfile / 系统目录）。
+   `planAutoApproveMode` 如今只剩失败轴（`never`=步骤失败自动接管重试，其余=停下来等决策），
+   计划关键词词表已删除。**无人值守驱动请装配 `runMode:'workspace_auto'` 或 `'full_access'`，
+   不要再用 `planAutoApproveMode:'never'` 当免审批开关**——它已经不管这件事了。
+   `full_access` 恒不升档（连 `.env` 也不弹卡），代价是那档真的全放行。
+2. **两道挂起都有上限了**，`interrupted=true` 不再必然意味着"必须有人应答才能继续"：
+   审批卡 300s（单 Agent）/ 900s（成员）到点**按拒绝处理并终止本步骤**（不重试同一工具）；
+   恢复卡 900s 到点**按跳过处理**。两条都会在降级清单里写各自专属的原因。
+3. **终态多一档**：`status='partial'` + `ended_reason='completed_with_skips'`。
+   `agent_run.error` 是降级原因**清单**，可能同时含"未获人工决策（等待人工决策超时）"
+   与"步骤 N 失败后被跳过"两句话。只判 `done`/`error` 的旧脚本会把 partial 当成未知状态。
+4. **`agent_get_status` 的必填项是 `run_id`**（文档此前写 `agentId`，实际 schema 要求
+   `run_id`，传错直接参数校验失败）。另：`agent_get_run_trace` 在 2026-12-02 前**恒返回空桶**
+   ——内层 `tokio::spawn` 不继承 task_local，轨迹全落进 `run_id=""`；已修复并加了回归锚单测。
+   同期新增事件 `agent-run-started`（携带 `run_id`），以及落库表 `agent_run` /
+   `agent_run_asset_pin`（能力快照，digest 为 SHA-256 前 16 位）。
+
 ### 流程 1.2：多模态与附件类用例（上下文传递验证，2026-09-26 补）
 > `agent_run_task` 的 `attachments` 参数：`[{type, dataUrl, name, mime?, size?, content?}]`。
 > 三类路由的传递语义不同，验收断言也不同：
@@ -397,7 +419,7 @@ WorkDuo 的知识库等模块大量逻辑在**前端 TS** 完成（kbFs 落盘�
 | `l2_eval_harness.mjs` | **L2 生态测评编排**（并发+故障注入+三维评分）：`env` / `run --cases A-M1,B-M1 [--concurrency N]` / `inject --fault F-1` / `score`。案例目录 A/B×M/H 覆盖爬取/ETL/全栈/MCP聚合器。工作空间默认 `E:/Codes/ABC/work-duo/eval-workspace/`。**run 预算（2026-09-23 已修复）**：默认 1800s + 预算前 30s 软窗口（停止发起新步骤、在途收尾）；超时终态 `error` + `error=run_budget_exhausted` + reply 含已产出文件表；取消为独立终态 `cancelled`。超时判据看终态与产物，不用「慢=死」 |
 | **发布门禁** | `node l2_eval_harness.mjs gate [--out] [--faults-dir] [--faults F-1,F-4,...] [--min-done 90] [--min-artifacts 90] [--min-resolved 80] [--min-files 5]`——12+N 条断言、PASS/FAIL+退出码，挂 CI |
 
-驱动约定（详见 `scripts/README.md`）：驱动只做参数编排与断言，**能力缺口回流 SKILL+MCP 层**；`agent_get_run_trace` 用 `traceInner()` 剥 `{"trace":…}` 层；无人值守装配 Agent 用 `planAutoApproveMode:'never'` + `autoToolExecMode:true`；复合任务 `agent_run_task` 必须传 `workspace` 绝对路径。
+驱动约定（详见 `scripts/README.md`）：驱动只做参数编排与断言，**能力缺口回流 SKILL+MCP 层**；`agent_get_run_trace` 用 `traceInner()` 剥 `{"trace":…}` 层；无人值守装配 Agent 用 `runMode:'workspace_auto'`（放行命令与脚本，出网/远程仍要点）或 `runMode:'full_access'`（全放行只留痕）+ `planAutoApproveMode:'never'`（后者现在只管步骤失败自动接管重试）；`autoToolExecMode` 已无消费者，别再传；复合任务 `agent_run_task` 必须传 `workspace` 绝对路径。
 
 ### kb_driver 用法（在 skill 目录下执行）
 
