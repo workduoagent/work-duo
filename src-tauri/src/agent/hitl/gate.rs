@@ -18,10 +18,12 @@
 //! `plan_only` 用**拒绝**而不是问人：规划模式的意义就是"这一轮只许想和看"，
 //! 弹一张卡问"要不要写"等于允许它写。拒绝原因要回灌给模型，让它改去继续探查或收口计划。
 //!
-//! 参数级升档（删 `.git/`、写系统路径这类"档位不高但现场危险"的操作）在 M1-3 接入，
-//! 届时由本模块统一产出 `Escalate` 原因，不再各处加词表。
+//! 参数级升档见本模块 `escalate()`（M1-3③ 第 1 步）：矩阵只看能力，升档看现场落在哪。
+//! 两者都在这里产出原因，别处不再另立判据。
 
+use crate::agent::engine::policy::EdgeOp;
 use crate::agent::engine::tools::ToolEffect;
+use serde_json::Value;
 
 /// 运行模式（对应 `agent_info.run_mode`，默认 `controlled`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,9 +119,49 @@ pub fn decide(mode: RunMode, effect: ToolEffect, tool: &str) -> Gate {
     }
 }
 
+/// 升档结果。`grant_key` 只为过渡期保留：闸 1 的计划授权仍按信号粒度免打扰，
+/// 该机制在 M1-3③ 第 4 步撤销，届时本结构只剩 `reason`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Escalation {
+    pub reason: String,
+    pub grant_key: String,
+}
+
+/// 参数级升档：矩阵判成放行、但**现场**落在危险位置时，把 `Execute` 改判成要点头。
+///
+/// 判据是"路径归一化之后落在哪"，不是"文本里有没有危险词"：
+///  ① 目标越出 workspace 根；② 命中受保护路径集合（凭据 / CI 配置 / lockfile / 系统目录）。
+/// 取参与信号表都复用 `engine::policy`（`edge_targets` + `RISKY_SIGNALS`），
+/// 不另造第三套匹配；差别在于本函数**不看 grants、也不看「计划审批」三档开关**。
+///
+/// `full_access` 恒不升档：那一档对用户的承诺是「全放行、只逐条留痕」，在这里偷偷
+/// 弹卡等于说谎。要挡这类现场就去掉那一档，而不是给它加例外。
+pub fn escalate(
+    mode: RunMode,
+    tool: &str,
+    edge: Option<EdgeOp>,
+    args: &Value,
+    workspace: Option<&str>,
+) -> Option<Escalation> {
+    if mode == RunMode::FullAccess {
+        return None;
+    }
+    let edge = edge?;
+    let targets = crate::agent::engine::policy::edge_targets(edge, args);
+    let hit = crate::agent::engine::policy::evaluate_edge(edge, &targets, workspace)?;
+    Some(Escalation {
+        reason: format!(
+            "{tool} 的目标 {} 命中受保护信号 [{}:{}]；模式「{}」按能力本来放行这一步，但现场越界，需要你点头",
+            hit.target, hit.category, hit.pattern, mode.label()
+        ),
+        grant_key: hit.grant_key(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use ToolEffect as E;
 
     fn verdict(mode: RunMode, effect: E) -> &'static str {
@@ -181,5 +223,71 @@ mod tests {
         for bad in ["", "FULL_ACCESS", "yolo", "full"] {
             assert_eq!(RunMode::parse(bad), RunMode::Controlled, "{bad} 被解析成非默认档");
         }
+    }
+
+    const WS: &str = "E:\\proj";
+
+    fn esc(mode: RunMode, edge: Option<EdgeOp>, args: Value) -> Option<Escalation> {
+        escalate(mode, "native__write_file", edge, &args, Some(WS))
+    }
+
+    #[test]
+    fn escalation_is_the_only_thing_stopping_an_env_write_at_controlled() {
+        // 先证明矩阵放行：受控档下 write_file 的档位是 WorkspaceWrite ⇒ Execute。
+        // 也就是说一旦升档被删掉，这一下就是静默改凭据文件——本测试钉住这条依赖。
+        assert!(matches!(
+            decide(RunMode::Controlled, E::WorkspaceWrite, "native__write_file"),
+            Gate::Execute
+        ));
+        let e = esc(RunMode::Controlled, Some(EdgeOp::Wrote), json!({"path": ".env", "content": "A=1"}))
+            .expect("受控档写 .env 必须升档");
+        assert!(e.reason.contains(".env") && e.reason.contains("受控执行"), "{}", e.reason);
+        assert_eq!(e.grant_key, "credential:.env");
+    }
+
+    #[test]
+    fn escalation_leaves_ordinary_source_files_alone() {
+        // 误升档 = 每写一个文件弹一张卡，等于把 M1-2 的免审收益全部退回去。
+        for path in [
+            "src/a.ts",
+            "E:\\proj\\src\\components\\a.tsx",
+            "docs/README.md",
+            "E:\\proj\\.workspace\\notes.md",
+        ] {
+            assert!(
+                esc(RunMode::Controlled, Some(EdgeOp::Wrote), json!({"path": path})).is_none(),
+                "{path} 不该升档"
+            );
+        }
+    }
+
+    #[test]
+    fn escalation_covers_outside_workspace_and_exec_script_content() {
+        // 越出工作区根（无信号词，仅凭位置）
+        let e = esc(RunMode::Controlled, Some(EdgeOp::Wrote), json!({"path": "D:\\other\\a.txt"}))
+            .expect("越出 workspace 必须升档");
+        assert!(e.reason.contains("sys"), "{}", e.reason);
+        // 自治档放行命令本身，但脚本正文里点名 .env 仍要点头（与计划授权同源）
+        let cmd = escalate(
+            RunMode::WorkspaceAuto,
+            "native__execute_command",
+            Some(EdgeOp::Exec),
+            &json!({"command": "cat .env && rm -rf dist"}),
+            Some(WS),
+        )
+        .expect("自治档里命令命中受保护路径必须升档");
+        assert!(cmd.reason.contains(".env"), "{}", cmd.reason);
+    }
+
+    #[test]
+    fn full_access_keeps_its_promise_and_no_edge_means_no_opinion() {
+        // 完全权限：连 .env 也不弹卡——那一档的文案就是这么承诺的。
+        assert!(esc(RunMode::FullAccess, Some(EdgeOp::Wrote), json!({"path": ".env"})).is_none());
+        // 无边映射的工具（插件 custom__*）没有可评估的目标，不发表意见。
+        assert!(esc(RunMode::Controlled, None, json!({"path": ".env"})).is_none());
+        // 没有 workspace 时不猜边界：相对路径视为工作区内。
+        assert!(
+            escalate(RunMode::Controlled, "t", Some(EdgeOp::Wrote), &json!({"path": "src/a.ts"}), None).is_none()
+        );
     }
 }

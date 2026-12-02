@@ -227,75 +227,50 @@ pub(crate) async fn run_tool_calls_round(
             }
         }
 
-        // M1-2 主闸：运行模式 × 工具副作用档位（`hitl::gate::decide`，判据唯一收口点）。
-        // 取代 `check_permission`——那个签名收着 args 却从不看它，等于"声明与现场脱钩"。
+        // 判据唯一收口点（`hitl::gate`），两步串成一条链：
+        //  ① `decide`：运行模式 × 工具声明的副作用档位——只看**能力**；
+        //  ② `escalate`：现场目标落在哪——只看**位置**。
+        // 取代 `check_permission`（收着 args 却从不看它）与散在三处的关键词词表。
         // 三种裁决：Execute 直接干；Ask 走下面的审批挂起；Refuse 回灌原因给模型（只读规划档）。
-        let gate = crate::agent::hitl::gate::decide(cfg.run_mode, tool.effect(), &tool_name);
-        let static_sensitive = matches!(gate, crate::agent::hitl::gate::Gate::Ask(_));
+        let mut gate = crate::agent::hitl::gate::decide(cfg.run_mode, tool.effect(), &tool_name);
         if matches!(gate, crate::agent::hitl::gate::Gate::Refuse(_)) {
             tracing::info!("[agent] tool_round: 模式 {} 拒绝 {}（档位 {}）",
                 cfg.run_mode.as_str(), tool_name, tool.effect().as_str());
         }
-        // 15007 边审批策略：对一切可提取「操作 × 目标」的工具评估（含静态敏感工具）。
-        // 真机教训（2026-09-17 首轮验收）：write_file 属静态敏感工具，若仅「静态未拦」才评估，
-        // 纯 auto 模式（auto_exec=true）下写 .env / .github/workflows 仍会静默通过（盲区未堵），
-        // 且 never 留痕、计划批准写入的 grants 对静态敏感工具全部失效。
-        //  - grants 命中（计划内已授权 / 已「记住」）→ 放行（静态敏感也不再弹卡，闸 1 语义）；
-        //  - never（全自动）模式 → 不弹卡，仅状态栏留痕（方案 A，零打断）；
-        //  - 其余模式命中 → 硬门禁弹审批卡（无视 auto_tool_exec_mode，危险操作必须过目）。
-        // 插件 custom__* 无边映射，天然不受策略影响（恒审批语义保留）。
-        let mut sensitive = static_sensitive || host_sensitive;
+        // 真机教训（2026-09-17 首轮验收）：write_file 属静态敏感工具，若只在「静态未拦」时才
+        // 评估目标，受控档写 .env / .github/workflows 会静默通过。现在升档对**一切**有边映射的
+        // 工具评估，且不再要求存在授权集——小分队等 grants=None 的场景过去直接跳过整段，
+        // 正是那个盲区。
+        // 插件 custom__* 无边映射，天然不参与位置判定（恒审批语义保留）。
         let mut policy_approval: Option<(String, String)> = None; // (命中原因, grant_key)
-        let mut policy_granted = false; // grants 命中：本信号已授权，静态敏感亦放行
-        // host__* 已走 HostAuthz（上方分流），跳过本地策略评估与本地审批分支。
-        if host_denied.is_none() && host_approval_req.is_none() {
+        let mut policy_granted = false; // grants 命中：本信号已授权，执行期不再打扰
+        // host__* 已走 HostAuthz（上方分流），跳过本地位置判定与本地审批分支。
+        if host_denied.is_none()
+            && host_approval_req.is_none()
+            && matches!(gate, crate::agent::hitl::gate::Gate::Execute)
         {
-            if let Some(op_str) = beh.op {
-                if let Some(edge) = crate::agent::engine::policy::EdgeOp::from_op_str(op_str) {
-                    let targets = crate::agent::engine::policy::edge_targets(edge, &args);
-                    // grants=None（小分队等无授权集场景）→ 策略不适用，维持旧行为
-                    if let Some(grants) = grants {
-                        if let Some(hit) = crate::agent::engine::policy::evaluate_edge(
-                            edge,
-                            &targets,
-                            cfg.workspace.as_deref(),
-                        ) {
-                            let key = hit.grant_key();
-                            if grants.contains(&key) {
-                                // 计划批准 / 已「记住」→ 本信号已授权，执行期不再打扰（闸 1/闸 3）
-                                policy_granted = true;
-                            } else {
-                                let reason = format!(
-                                    "命中危险信号 [{}]：{}（目标：{}）",
-                                    hit.category, hit.pattern, hit.target
-                                );
-                                if cfg.plan_auto_approve_mode.as_str() == "never" {
-                                    // 只留痕，不置 sensitive——避免 never 模式经静态门禁弹卡，破坏零打断语义
-                                    tracing::info!(
-                                        "[agent] tool_round: 策略命中（never 模式不打断，留痕）：{}",
-                                        reason
-                                    );
-                                    events::emit_status(
-                                        app,
-                                        &format!(
-                                            "⚠ 敏感操作（全自动模式不打断，已留痕）：{}",
-                                            reason
-                                        ),
-                                    );
-                                } else {
-                                    tracing::info!(
-                                        "[agent] tool_round: 策略命中（弹审批）：{}", reason
-                                    );
-                                    sensitive = true;
-                                    policy_approval = Some((reason, key));
-                                }
-                            }
-                        }
-                    }
+            let edge = beh.op.and_then(crate::agent::engine::policy::EdgeOp::from_op_str);
+            if let Some(esc) = crate::agent::hitl::gate::escalate(
+                cfg.run_mode,
+                &tool_name,
+                edge,
+                &args,
+                cfg.workspace.as_deref(),
+            ) {
+                if grants
+                    .map(|g| g.contains(&esc.grant_key))
+                    .unwrap_or(false)
+                {
+                    // 闸 1：计划批准过的信号执行期不再打扰（旧语义，M1-3③ 第 4 步撤销）
+                    policy_granted = true;
+                } else {
+                    tracing::info!("[agent] tool_round: 现场升档（弹审批）：{}", esc.reason);
+                    gate = crate::agent::hitl::gate::Gate::Ask(esc.reason.clone());
+                    policy_approval = Some((esc.reason, esc.grant_key));
                 }
             }
         }
-        } // host 分流守卫闭合
+        let sensitive = matches!(gate, crate::agent::hitl::gate::Gate::Ask(_)) || host_sensitive;
         // 一行式工具行元数据：操作类型 + 目标路径（执行前即可确定；行数在执行后 diff 得出）。
         let op = beh.op;
         let path_arg = tool_path(&args);
