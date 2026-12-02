@@ -25,7 +25,6 @@ import type {
   AgentSkillRef,
   AgentUpsertInput,
   MemoryMode,
-  PlanApprovalMode,
   RunMode,
 } from '@/types/core'
 import type {
@@ -72,7 +71,9 @@ function rowToAgent(r: AgentInfoRow): AgentInfo {
     autoToolExecMode: r.auto_tool_exec_mode === 1,
     allowSandbox: r.allow_sandbox === 1,
     memoryMode: (r.memory_mode as MemoryMode) ?? 'off',
-    planAutoApproveMode: (r.plan_auto_approve_mode as PlanApprovalMode) ?? 'always',
+    // 这一列如今只剩"失败时要不要问我"一个区分（never＝自动接管，其余＝挂起等决策）。
+    // 历史值 'sensitive' 随计划关键词词表一起失效，读出来并入 'always'——两者在新判据下本就同义。
+    planAutoApproveMode: r.plan_auto_approve_mode === 'never' ? 'never' : 'always',
     runMode: (r.run_mode as RunMode) ?? 'controlled',
     createdAt: safeIso(r.created_at),
     updatedAt: safeIso(r.updated_at),

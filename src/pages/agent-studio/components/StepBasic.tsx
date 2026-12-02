@@ -8,7 +8,7 @@
  *  - 欢迎消息（welcome_message）；
  *  - 形象设计（Pixel Agent）：点击打开设计弹窗，保存时生成 PNG 快照写 logo
  *    （展示源）+ 结构化配置写 appearance（再编辑源）；未设计过时预览按场景预设渲染；
- *  - 行为策略卡片：启用 / 自动执行 / 沙箱 / 记忆模式 / 计划审批。
+ *  - 行为策略卡片：启用 / 运行模式（四档，审批判据唯一来源）/ 沙箱 / 记忆模式 / 步骤失败时。
  *
  * 必填项（名称、唯一标识）标 *，并提供内联校验错误（errors / clearError 由向导下发）。
  */
@@ -20,7 +20,7 @@ import type { MemoryMode, PlanApprovalMode, RunMode } from '@/types/core'
 import { ScenarioSelect } from '@/components/scenario'
 import { MarkdownEditor } from '@/components/markdown/MarkdownEditor'
 import { generateAgentIdentifier } from '@/core/mapper/agent-mapper'
-import type { AgentDraft } from '../draft'
+import { RUN_MODE_LABELS, type AgentDraft } from '../draft'
 
 export interface StepBasicProps {
   draft: AgentDraft
@@ -176,12 +176,10 @@ export function StepBasic({ draft, patch, errors, clearError }: StepBasicProps) 
             block
             value={draft.runMode}
             onChange={(v) => patch({ runMode: v as RunMode })}
-            options={[
-              { label: '只读规划', value: 'plan_only' },
-              { label: '受控执行', value: 'controlled' },
-              { label: '工作区自治', value: 'workspace_auto' },
-              { label: '完全权限', value: 'full_access' },
-            ]}
+            options={(Object.keys(RUN_MODE_LABELS) as RunMode[]).map((m) => ({
+              label: RUN_MODE_LABELS[m],
+              value: m,
+            }))}
           />
           <p className="agent-wizard__option-hint">
             判据只有一条：副作用越没越出工作区。只读规划＝只许查看与检索，写类动作一律拒绝；
@@ -227,7 +225,7 @@ export function StepBasic({ draft, patch, errors, clearError }: StepBasicProps) 
 
         <div className="agent-wizard__option-card agent-wizard__option-card--wide">
           <div className="agent-wizard__option-head">
-            <span className="agent-wizard__option-title">计划审批</span>
+            <span className="agent-wizard__option-title">步骤失败时</span>
           </div>
           <Segmented
             size="small"
@@ -235,13 +233,14 @@ export function StepBasic({ draft, patch, errors, clearError }: StepBasicProps) 
             value={draft.planAutoApproveMode}
             onChange={(v) => patch({ planAutoApproveMode: v as PlanApprovalMode })}
             options={[
-              { label: '总是审批', value: 'always' },
-              { label: '仅敏感任务', value: 'sensitive' },
-              { label: '从不审批', value: 'never' },
+              { label: '停下来问我', value: 'always' },
+              { label: '自动接管重试', value: 'never' },
             ]}
           />
           <p className="agent-wizard__option-hint">
-            总是审批＝复合任务规划后都需确认；仅敏感任务＝含命令执行 / 删除 / 部署等危险操作才审批，纯文件创建自动放行；从不审批＝规划后直接执行（默认总是审批）
+            这一档只管失败，不管危不危险——要不要点头由上面的「运行模式」决定。
+            停下来问我＝步骤失败后挂起，由你选重试／跳过／改计划；
+            自动接管重试＝失败不打断，带诊断回灌让智能体自己修，同因再失败或达上限才跳过（无人值守任务用这档）。
           </p>
         </div>
       </section>

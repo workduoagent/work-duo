@@ -23,6 +23,7 @@ import {
   History,
 } from 'lucide-react'
 import { Button, Card, Switch, Empty, Pagination, Popconfirm, Spin } from '@/components/ui'
+import { RUN_MODE_LABELS } from './draft'
 import { useNotify } from '@/components/ui/notify'
 import {
   listAgents,
@@ -236,9 +237,11 @@ export default function AgentStudioPage() {
                             {scenarioLabels[agent.scenario] ?? agent.scenario}
                           </span>
                         )}
-                        {agent.autoToolExecMode && (
+                        {/* 默认档（受控执行）不标——每张卡都挂同样的词等于没挂。
+                            只标偏离默认的那三档，因为"自动执行"这个旧标记早已无人消费。 */}
+                        {agent.runMode !== 'controlled' && (
                           <span className="agents__card-chip agents__card-chip--auto">
-                            自动执行
+                            {RUN_MODE_LABELS[agent.runMode]}
                           </span>
                         )}
                       </div>

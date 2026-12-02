@@ -28,6 +28,17 @@ export const MAX_SKILLS = 3
 /** 挂载本地插件数量上限（P2 新增） */
 export const MAX_PLUGINS = 10
 
+/**
+ * 运行模式的人读标签。审批判据只有一个来源（Rust 侧 hitl::gate），界面上凡是
+ * 要说"这个智能体现在算什么档"都得用这几个词，与 gate.rs::RunMode::label 逐字对齐。
+ */
+export const RUN_MODE_LABELS: Record<RunMode, string> = {
+  plan_only: '只读规划',
+  controlled: '受控执行',
+  workspace_auto: '工作区自治',
+  full_access: '完全权限',
+}
+
 export interface AgentDraft {
   name: string
   identifier: string

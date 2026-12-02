@@ -240,8 +240,12 @@ export interface AgentInfo {
 /** 智能体记忆模式（对应 agent_info.memory_mode）。 */
 export type MemoryMode = 'off' | 'active' | 'forced'
 
-/** 计划审批策略模式（对应 agent_info.plan_auto_approve_mode，Phase 2b-3 allow 规则层）。 */
-export type PlanApprovalMode = 'always' | 'sensitive' | 'never'
+/**
+ * 步骤失败后的处置（对应 agent_info.plan_auto_approve_mode）。
+ * 名字里的"计划审批"是历史包袱：计划要不要点头如今由 run_mode 决定，本列只剩失败轴。
+ * 库里可能仍有历史值 'sensitive'，读取时并入 'always'（见 agent-mapper.rowToAgent）。
+ */
+export type PlanApprovalMode = 'always' | 'never'
 
 /**
  * 运行模式（对应 agent_info.run_mode，M1-2）。判据只有一条：副作用越没越出工作区。

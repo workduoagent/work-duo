@@ -406,28 +406,18 @@ impl AgentRuntime {
         }
 
         // ── Phase 2b-3 计划审批门禁 + allow 规则层 ──
-        // 分支重跑（plan_override 已存在）视为用户已确认，跳过门禁；
-        // 否则根据 `plan_auto_approve_mode` 策略决定挂起还是自动放行：
-        //   - "always"（默认）：规划完成后挂起，等待用户「批准 / 拒绝 / 修改意见」；
-        //   - "sensitive"：仅含敏感操作的计划挂起，纯低风险计划自动放行；
-        //   - "never"：一律不审批，规划后直接执行。
-        // 手动模式（agent-studio 后台任务）下 "always"/"sensitive" 保持永久阻塞，直到用户决策。
-        let auto_approve_mode = cfg.plan_auto_approve_mode.clone();
-        let auto_skip = if is_branch_rerun {
-            false
-        } else {
-            match auto_approve_mode.as_str() {
-                "never" => true,
-                "sensitive" => !crate::agent::hitl::plan_approval::plan_requires_approval(&plan),
-                _ => false, // "always" 及其它未知值：保持最严格，走门禁
-            }
-        };
+        // 判据只有一条，来自运行模式，不再扫计划标题里的关键词：
+        //   - 只读规划：计划必须交用户点头——这一档的承诺是"本轮只许想和看"，
+        //     批准即把本次运行升到「受控执行」，否则批准后仍处处被拒（空转）；
+        //   - 其余三档：计划本身不设门禁，风险由执行期逐工具的
+        //     `gate::decide`（能力档位）× `gate::escalate`（现场位置）拦。
+        // 分支重跑（plan_override 已存在）视为用户已确认，跳过门禁。
+        let auto_skip = !is_branch_rerun && cfg.run_mode != crate::agent::hitl::gate::RunMode::PlanOnly;
         if auto_skip {
             tracing::info!(
-                "[agent] run_task: 计划审批策略={} 自动放行（无需人工确认），直接执行",
-                auto_approve_mode
+                "[agent] run_task: 模式 {} 不设计划门禁，规划后直接执行（风险由逐工具判定拦）",
+                cfg.run_mode.as_str()
             );
-            events::emit_status(app, "✅ 计划审批策略：自动放行（无需人工确认），直接执行");
         } else if !is_branch_rerun {
             loop {
                 if task.cancel_flag.load(Ordering::SeqCst) {
@@ -455,6 +445,14 @@ impl AgentRuntime {
                             task.approval_grants
                                 .grant(&format!("{}:{}", op.category, op.pattern));
                         }
+                        // 只读规划档的计划被点头，意思就是"照这个计划动手"。不升档的话
+                        // 下一步每个写都被 decide 拒掉，模型只会重试到熔断——拒绝原因里
+                        // 承诺的恰恰是"先把计划交用户确认"。升档只对**本次运行**生效。
+                        if cfg.run_mode == crate::agent::hitl::gate::RunMode::PlanOnly {
+                            cfg.run_mode = crate::agent::hitl::gate::RunMode::Controlled;
+                            tracing::info!("[agent] run_task: 只读规划档计划已批准 → 本次运行升为 controlled");
+                            events::emit_status(app, "✅ 计划已确认，本次运行按「受控执行」进行");
+                        }
                         break;
                     }
                     crate::agent::hitl::plan_approval::PlanApprovalDecision::Reject => {
@@ -469,6 +467,9 @@ impl AgentRuntime {
                         // 空指引等价于 Approve：直接放行，避免无意义死循环。
                         if guidance.trim().is_empty() {
                             tracing::info!("[agent] run_task: 计划审批收到空修改意见，按批准处理");
+                            if cfg.run_mode == crate::agent::hitl::gate::RunMode::PlanOnly {
+                                cfg.run_mode = crate::agent::hitl::gate::RunMode::Controlled;
+                            }
                             break;
                         }
                         tracing::info!("[agent] run_task: 计划审批收到修改意见，重新规划：{}", clip(&guidance, 200));
