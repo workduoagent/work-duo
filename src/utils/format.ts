@@ -45,14 +45,15 @@ export function formatBytes(bytes: number): string {  if (bytes < 0) return '-'
 }
 
 /**
- * 时长格式化（运行墙钟用）：`820ms` / `4.2s` / `3m12s` / `1h04m`。
- * 运行记录页要一眼看出"这轮跑了多久还卡着"，秒级以下保留一档即可。
+ * 时长格式化（运行墙钟用）：`820ms` / `2.0s` / `46s` / `3m12s` / `1h04m`。
+ * 运行记录页要一眼看出"这轮跑了多久还卡着"，10 秒内给一位小数，之后按整秒。
  */
 export function formatDuration(ms: number): string {
   if (!Number.isFinite(ms) || ms < 0) return '—'
   if (ms < 1000) return `${Math.round(ms)}ms`
+  if (ms < 10_000) return `${(ms / 1000).toFixed(1)}s`
   const s = Math.round(ms / 1000)
-  if (s < 60) return `${(s / 10).toFixed(1)}s`
+  if (s < 60) return `${s}s`
   const m = Math.floor(s / 60)
   if (m < 60) return `${m}m${String(s % 60).padStart(2, '0')}s`
   return `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}m`
