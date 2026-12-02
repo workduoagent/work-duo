@@ -21,6 +21,61 @@ pub enum PermissionLevel {
     RequireApproval,
 }
 
+/// 工具副作用档位（AgentStudio 升级 M1 · 支柱四）。
+///
+/// 判据只有一条：**副作用越没越出工作区**。立项时定的四档是
+/// 「只读 / 工作区内写 / 越界写 / 破坏性」，落地时发现"破坏性"和"外部系统写"是两个轴，
+/// 混在一档会让判据重新变成"看名字猜"，故拆成：
+///
+/// | 档 | 含义 | 例 |
+/// |---|---|---|
+/// | Read | 无副作用 | read_file / grep_files / kb_search |
+/// | WorkspaceWrite | 副作用可被 PathGuard **静态证明**限制在工作区内，或写平台自有存储 | write_file / edit_file / anchor_memory |
+/// | OutsideWrite | 本机内但边界不可静态证明：命令与脚本执行、删除、移动、解包 | execute_command / delete_path / move_path |
+/// | External | 离开本机：出网、远程服务器、调用第三方服务 | http_request / host__exec / generate_image |
+///
+/// "破坏性"不再单列档位，而是**参数级升档**（M1-3）：删工作区内文件 = WorkspaceWrite，
+/// 删 `.git/` 或系统路径 = 按参数升为需确认。档位看能力，参数看现场。
+///
+/// `Unknown` 只给**编译期无法声明**的来源（MCP 远程工具由服务器动态提供）。
+/// 判定按最严档处理并计入"待声明"清单——比"默认放行"安全，也比"拒绝注册"可行
+/// （拒绝会让任何标准 MCP 服务器直接不可用，那不是收紧边界，是关掉生态）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolEffect {
+    Read,
+    WorkspaceWrite,
+    OutsideWrite,
+    External,
+    Unknown,
+}
+
+impl ToolEffect {
+    /// 档位名（策略日志、恢复面板工具栈、外部驱动可读）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ToolEffect::Read => "read",
+            ToolEffect::WorkspaceWrite => "workspace_write",
+            ToolEffect::OutsideWrite => "outside_write",
+            ToolEffect::External => "external",
+            ToolEffect::Unknown => "unknown",
+        }
+    }
+
+    /// 当前（M1-1）审批闸的等价映射：只保留"要不要挂起"这一个维度。
+    ///
+    /// **这一步刻意不改变任何行为**——档位只是新落的声明面，判定仍在 `check_permission`。
+    /// 等 M1-2 的四档模式接上，判定改为按"模式 × 档位"矩阵，`check_permission` 与
+    /// `PermissionLevel` 一起删除。`Unknown` 按最严处理。
+    pub fn to_permission_level(self) -> PermissionLevel {
+        match self {
+            ToolEffect::Read | ToolEffect::WorkspaceWrite => PermissionLevel::ReadSafe,
+            ToolEffect::OutsideWrite | ToolEffect::External | ToolEffect::Unknown => {
+                PermissionLevel::RequireApproval
+            }
+        }
+    }
+}
+
 /// 工具执行上下文（运行时在每次调用时注入）。
 #[derive(Debug, Clone, Default)]
 pub struct ToolContext {
@@ -120,6 +175,11 @@ pub trait AgentTool: Send + Sync {
     /// 敏感度分级（决定是否需要审批）。
     fn check_permission(&self, _args: &serde_json::Value) -> PermissionLevel;
 
+    /// 副作用档位（M1 判据主输入）。**无默认实现**：新增工具不声明就编译不过，
+    /// 这是"编译器逼着补"的落点——旧的 5 份关键词词表之所以越长越多，
+    /// 就是因为漏声明的代价是静默放行而不是编译错误。
+    fn effect(&self) -> ToolEffect;
+
     /// 授权域（默认 Local=本地审批边界；`host__*` 工具返回 Host 走 HostAuthz）。
     fn authz_domain(&self) -> AuthzDomain {
         AuthzDomain::Local
@@ -134,6 +194,26 @@ pub trait AgentTool: Send + Sync {
     /// 执行工具（args 为 LLM 传入的 JSON 参数）。
     async fn execute(&self, args: serde_json::Value, ctx: &ToolContext)
         -> Result<String, ToolError>;
+}
+
+/// 副作用档位对账行（`ToolRegistry::effect_audit()` 产出）。
+///
+/// `declared != current` 就是 M1-2 换判据时**行为会变**的工具。做成代码而不是笔记：
+/// 旧的 5 份关键词词表正是靠"人记住还有哪些没迁"长出来的。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectAuditRow {
+    pub tool: String,
+    pub effect: ToolEffect,
+    /// 按声明档位应有的闸。
+    pub declared: PermissionLevel,
+    /// 现行 `check_permission` 给的闸。
+    pub current: PermissionLevel,
+}
+
+impl EffectAuditRow {
+    pub fn diverges(&self) -> bool {
+        self.declared != self.current
+    }
 }
 
 /// 工具注册表：name → 工具实例。
@@ -162,6 +242,23 @@ impl ToolRegistry {
     /// 列出已注册工具名（接管面板展示原生工具栈用，2b-2）。
     pub fn tool_names(&self) -> Vec<String> {
         self.tools.keys().cloned().collect()
+    }
+
+    /// 副作用档位对账行：声明的档位、按档位应有的闸、当前实际的闸。
+    pub fn effect_audit(&self) -> Vec<EffectAuditRow> {
+        let empty = serde_json::Value::Null;
+        let mut rows: Vec<EffectAuditRow> = self
+            .tools
+            .values()
+            .map(|t| EffectAuditRow {
+                tool: t.name(),
+                effect: t.effect(),
+                declared: t.effect().to_permission_level(),
+                current: t.check_permission(&empty),
+            })
+            .collect();
+        rows.sort_by(|a, b| a.tool.cmp(&b.tool));
+        rows
     }
 
     /// S2（§4.2）角色工具面：按谓词裁剪注册表（allowlist/denylist 的能力层落点）。

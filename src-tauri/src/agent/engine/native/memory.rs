@@ -30,7 +30,7 @@ use crate::agent::engine::graph::KnowledgeGraph;
 use crate::agent::engine::tools::AgentTool;
 use crate::agent::engine::tools::ToolBehavior;
 use crate::agent::engine::tools::PathGuard;
-use crate::agent::engine::tools::PermissionLevel;
+use crate::agent::engine::tools::{PermissionLevel, ToolEffect};
 use crate::agent::engine::tools::ToolContext;
 use crate::agent::engine::tools::ToolError;
 use crate::agent::types::ChoiceOption;
@@ -73,6 +73,10 @@ impl AgentTool for QueryGraphTool {
             &["keyword"],
         )
     }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Read
+    }
+
     fn check_permission(&self, _args: &Value) -> PermissionLevel {
         PermissionLevel::ReadSafe
     }
@@ -144,6 +148,11 @@ impl AgentTool for AskUserChoiceTool {
             &["question", "options"],
         )
     }
+    /// 副作用档位：只挂起等用户选，本身无副作用
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Read
+    }
+
     fn check_permission(&self, _args: &Value) -> PermissionLevel {
         PermissionLevel::ReadSafe
     }
@@ -287,6 +296,11 @@ impl AgentTool for AnchorMemoryTool {
             &["key", "content"],
         )
     }
+    /// 副作用档位：写平台自有记忆存储，非用户工作区
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::WorkspaceWrite
+    }
+
     fn check_permission(&self, _args: &Value) -> PermissionLevel {
         PermissionLevel::ReadSafe
     }
@@ -351,6 +365,11 @@ impl AgentTool for ArchiveArtifactTool {
             &["name", "content"],
         )
     }
+    /// 副作用档位：写平台自有产物归档
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::WorkspaceWrite
+    }
+
     fn check_permission(&self, _args: &Value) -> PermissionLevel {
         PermissionLevel::RequireApproval
     }

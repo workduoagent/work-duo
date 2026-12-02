@@ -833,6 +833,21 @@ pub fn build_full_registry(app: &AppHandle, cfg: &AgentRuntimeConfig) -> ToolReg
     }
     // 服务器托管（Host）：绑定非空时注册 host__* 工具族（12 个，HostAuthz 独立授权域）。
     crate::host::register_host_tools(&mut base, app, Arc::new(cfg.server_bindings.clone()));
+    // M1-1 副作用档位对账：逐工具比"声明的档位"与"现行审批闸的实际判定"。
+    // 二者不等 = M1-2 把判据换成"模式 × 档位"后行为会变的那批工具——迁移清单由代码生成，
+    // 不靠笔记（笔记会像旧词表一样越长越多且互相矛盾）。
+    let audit = base.effect_audit();
+    let diverging: Vec<String> = audit
+        .iter()
+        .filter(|r| r.diverges())
+        .map(|r| format!("{}({}→应为{:?})", r.tool, r.effect.as_str(), r.declared))
+        .collect();
+    tracing::debug!(
+        "[agent] 工具面档位对账：总数={} 待声明(按最严)={} 与现行审批闸不一致={:?}",
+        audit.len(),
+        audit.iter().filter(|r| r.effect == crate::agent::engine::tools::ToolEffect::Unknown).count(),
+        diverging,
+    );
     base
 }
 

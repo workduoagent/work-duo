@@ -27,7 +27,7 @@ use tokio::time::Duration;
 use crate::agent::engine::tools::AgentTool;
 use crate::agent::engine::tools::ToolBehavior;
 use crate::agent::engine::tools::PathGuard;
-use crate::agent::engine::tools::PermissionLevel;
+use crate::agent::engine::tools::{PermissionLevel, ToolEffect};
 use crate::agent::engine::tools::ToolContext;
 use crate::agent::engine::tools::ToolError;
 use crate::mamba_manager::MambaManager;
@@ -96,6 +96,11 @@ impl AgentTool for RunNodeSandboxTool {
             &[],
         )
     }
+    /// 副作用档位：命令与脚本的写落在哪个路径，静态判不出来
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::OutsideWrite
+    }
+
     fn check_permission(&self, _args: &Value) -> PermissionLevel {
         PermissionLevel::RequireApproval
     }
@@ -308,6 +313,11 @@ impl AgentTool for RunPythonSandboxTool {
             &[],
         )
     }
+    /// 副作用档位：命令与脚本的写落在哪个路径，静态判不出来
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::OutsideWrite
+    }
+
     fn check_permission(&self, _args: &Value) -> PermissionLevel {
         PermissionLevel::RequireApproval
     }
@@ -516,6 +526,11 @@ impl AgentTool for ExecuteCommandTool {
             &["command"],
         )
     }
+    /// 副作用档位：命令与脚本的写落在哪个路径，静态判不出来
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::OutsideWrite
+    }
+
     fn check_permission(&self, _args: &Value) -> PermissionLevel {
         PermissionLevel::RequireApproval
     }

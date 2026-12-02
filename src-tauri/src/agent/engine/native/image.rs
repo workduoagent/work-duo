@@ -20,7 +20,7 @@ use tauri::AppHandle;
 use tauri::Manager;
 
 use super::def;
-use crate::agent::engine::tools::{AgentTool, PathGuard, PermissionLevel, ToolBehavior, ToolContext, ToolError};
+use crate::agent::engine::tools::{AgentTool, PathGuard, PermissionLevel, ToolBehavior, ToolContext, ToolEffect, ToolError};
 
 /// 查询是否已配置启用的图片生成模型（注册条件 + 工具内报错文案共用）。
 pub async fn image_model_available(app: &AppHandle) -> bool {
@@ -175,6 +175,11 @@ impl AgentTool for GenerateImageTool {
             &["prompt"],
         )
     }
+    /// 副作用档位：出站调用第三方图像服务
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::External
+    }
+
     fn check_permission(&self, _args: &Value) -> PermissionLevel {
         PermissionLevel::RequireApproval
     }

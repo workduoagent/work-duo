@@ -14,7 +14,7 @@ use serde_json::{json, Value as JsonValue};
 use tauri::{AppHandle, Manager};
 
 use crate::agent::plugins::plugin_runner::{run_plugin, PluginExecSpec};
-use crate::agent::engine::tools::{AgentTool, PermissionLevel, ToolContext, ToolError, ToolRegistry};
+use crate::agent::engine::tools::{AgentTool, PermissionLevel, ToolContext, ToolEffect, ToolError, ToolRegistry};
 use crate::agent::types::MountedUserPlugin;
 use crate::bun_manager::BunManager;
 use crate::mamba_manager::MambaManager;
@@ -48,6 +48,11 @@ impl AgentTool for PluginTool {
                 "parameters": self.parameters_schema,
             }
         })
+    }
+
+    /// 副作用档位：执行用户脚本
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::OutsideWrite
     }
 
     fn check_permission(&self, _args: &JsonValue) -> PermissionLevel {

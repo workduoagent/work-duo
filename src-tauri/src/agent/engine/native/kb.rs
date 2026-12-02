@@ -20,7 +20,7 @@ use serde_json::json;
 use serde_json::Value;
 
 use crate::agent::engine::tools::AgentTool;
-use crate::agent::engine::tools::PermissionLevel;
+use crate::agent::engine::tools::{PermissionLevel, ToolEffect};
 use crate::agent::engine::tools::ToolContext;
 use crate::agent::engine::tools::ToolError;
 
@@ -57,6 +57,10 @@ impl AgentTool for KbSearchTool {
             &["query"],
         )
     }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Read
+    }
+
     fn check_permission(&self, _args: &Value) -> PermissionLevel {
         PermissionLevel::ReadSafe
     }

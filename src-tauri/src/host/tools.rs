@@ -17,7 +17,7 @@ use super::pool;
 use super::sftp as sftp_impl;
 use super::types::ServerBinding;
 use crate::agent::engine::tools::{
-    AuthzDomain, PermissionLevel, ToolContext, ToolError, ToolRegistry,
+    AuthzDomain, PermissionLevel, ToolContext, ToolEffect, ToolError, ToolRegistry,
 };
 
 type Bindings = Arc<Vec<ServerBinding>>;
@@ -170,6 +170,10 @@ impl crate::agent::engine::tools::AgentTool for HostListServersTool {
         )
     }
 
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Read
+    }
+
     fn check_permission(&self, _args: &serde_json::Value) -> PermissionLevel {
         PermissionLevel::ReadSafe
     }
@@ -216,6 +220,10 @@ impl crate::agent::engine::tools::AgentTool for HostConnectTool {
         )
     }
 
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::External
+    }
+
     fn check_permission(&self, _args: &serde_json::Value) -> PermissionLevel {
         PermissionLevel::ReadSafe
     }
@@ -250,6 +258,10 @@ impl crate::agent::engine::tools::AgentTool for HostStatusTool {
             json!({"server_id": {"type": "string"}}),
             &["server_id"],
         )
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Read
     }
 
     fn check_permission(&self, _args: &serde_json::Value) -> PermissionLevel {
@@ -294,6 +306,10 @@ impl crate::agent::engine::tools::AgentTool for HostExecTool {
             json!({"server_id": {"type": "string"}, "command": {"type": "string"}, "cwd": {"type": "string"}, "timeout_sec": {"type": "number"}, "as_user": {"type": "string", "description": "login（默认）| root | 其他用户；非 login 走 sudo 策略包装并强制 HostAuthz"}, "fail_on_nonzero": {"type": "boolean", "description": "默认 true"}}),
             &["server_id", "command"],
         )
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::External
     }
 
     fn check_permission(&self, _args: &serde_json::Value) -> PermissionLevel {
@@ -386,6 +402,10 @@ impl crate::agent::engine::tools::AgentTool for HostListTool {
         )
     }
 
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Read
+    }
+
     fn check_permission(&self, _args: &serde_json::Value) -> PermissionLevel {
         PermissionLevel::ReadSafe
     }
@@ -424,6 +444,10 @@ impl crate::agent::engine::tools::AgentTool for HostUploadTool {
             json!({"server_id": {"type": "string"}, "local_path": {"type": "string"}, "remote_path": {"type": "string"}, "recursive": {"type": "boolean"}}),
             &["server_id", "local_path", "remote_path"],
         )
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::External
     }
 
     fn check_permission(&self, _args: &serde_json::Value) -> PermissionLevel {
@@ -470,6 +494,10 @@ impl crate::agent::engine::tools::AgentTool for HostDownloadTool {
         )
     }
 
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::External
+    }
+
     fn check_permission(&self, _args: &serde_json::Value) -> PermissionLevel {
         PermissionLevel::RequireApproval
     }
@@ -512,6 +540,10 @@ impl crate::agent::engine::tools::AgentTool for HostSyncTool {
             json!({"server_id": {"type": "string"}, "local_dir": {"type": "string"}, "remote_dir": {"type": "string"}, "direction": {"type": "string", "enum": ["upload", "download", "both"]}, "delete_extraneous": {"type": "boolean"}, "exclude": {"type": "array", "items": {"type": "string"}}}),
             &["server_id", "local_dir", "remote_dir", "direction"],
         )
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::External
     }
 
     fn check_permission(&self, _args: &serde_json::Value) -> PermissionLevel {
@@ -666,6 +698,10 @@ impl crate::agent::engine::tools::AgentTool for HostMkdirTool {
         )
     }
 
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::External
+    }
+
     fn check_permission(&self, _args: &serde_json::Value) -> PermissionLevel {
         PermissionLevel::RequireApproval
     }
@@ -703,6 +739,10 @@ impl crate::agent::engine::tools::AgentTool for HostRemoveTool {
             json!({"server_id": {"type": "string"}, "path": {"type": "string"}, "recursive": {"type": "boolean"}}),
             &["server_id", "path"],
         )
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::External
     }
 
     fn check_permission(&self, _args: &serde_json::Value) -> PermissionLevel {
@@ -744,6 +784,10 @@ impl crate::agent::engine::tools::AgentTool for HostDisconnectTool {
         )
     }
 
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Read
+    }
+
     fn check_permission(&self, _args: &serde_json::Value) -> PermissionLevel {
         PermissionLevel::ReadSafe
     }
@@ -769,6 +813,10 @@ impl crate::agent::engine::tools::AgentTool for HostDisconnectAllTool {
             json!({}),
             &[],
         )
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Read
     }
 
     fn check_permission(&self, _args: &serde_json::Value) -> PermissionLevel {

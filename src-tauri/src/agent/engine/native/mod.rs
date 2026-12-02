@@ -749,4 +749,61 @@ mod behavior_tests {
             ToolBehavior { op: Some("unzip"), file_mutating: false, file_reading: false }
         );
     }
+
+    /// M1-1 副作用档位自检之一：档位 → 闸的映射本身。
+    ///
+    /// 这张映射表就是 M1-2 的四档模式矩阵的雏形，改它等于改判据，必须留痕。
+    #[test]
+    fn effect_maps_to_permission_level() {
+        use crate::agent::engine::tools::PermissionLevel as P;
+        use crate::agent::engine::tools::ToolEffect as E;
+        assert_eq!(E::Read.to_permission_level(), P::ReadSafe);
+        assert_eq!(E::WorkspaceWrite.to_permission_level(), P::ReadSafe);
+        assert_eq!(E::OutsideWrite.to_permission_level(), P::RequireApproval);
+        assert_eq!(E::External.to_permission_level(), P::RequireApproval);
+        // 未声明按最严——"默认放行"是旧词表时代的病根
+        assert_eq!(E::Unknown.to_permission_level(), P::RequireApproval);
+        assert_eq!(E::OutsideWrite.as_str(), "outside_write");
+    }
+
+    /// M1-1 副作用档位自检之二：可无参实例化的原生工具逐个断言档位，
+    /// 并断言它与**现行审批闸**的关系是否一致。
+    ///
+    /// 不一致必须是**故意**的（写在这里、点名说出来），不许静默发生——
+    /// 旧的 5 份关键词词表就是靠"没人记得还有哪些没迁"长出来的。
+    ///
+    /// 覆盖范围：可无参实例化的工具。持 `AppHandle` 的（write_file / edit_file /
+    /// anchor_memory / archive_artifact / run_*_sandbox / kb_search / ask_user_choice /
+    /// generate_image）与 MCP、插件、host 族由 `ToolRegistry::effect_audit()` 在每次建表时
+    /// 全量对账（debug 日志），M1-2 换判据前会以该清单逐条确认。
+    #[test]
+    fn effect_declarations_are_explicit_about_gate_deltas() {
+        use crate::agent::engine::tools::ToolEffect as E;
+        let null = serde_json::Value::Null;
+        // (工具名, 声明档位, 是否与现行闸不一致)
+        let cases: Vec<(&str, E, bool, Box<dyn AgentTool>)> = vec![
+            ("native__read_file", E::Read, false, Box::new(ReadFileTool)),
+            ("native__path_exists", E::Read, false, Box::new(PathExistsTool)),
+            ("native__list_directory", E::Read, false, Box::new(ListDirectoryTool)),
+            ("native__grep_files", E::Read, false, Box::new(GrepFilesTool)),
+            ("native__query_graph", E::Read, false, Box::new(QueryGraphTool)),
+            ("native__regex_replace", E::WorkspaceWrite, true, Box::new(RegexReplaceTool)),
+            ("native__zip_create", E::WorkspaceWrite, true, Box::new(ZipCreateTool)),
+            ("native__move_path", E::OutsideWrite, false, Box::new(MovePathTool)),
+            ("native__delete_path", E::OutsideWrite, false, Box::new(DeletePathTool)),
+            ("native__zip_extract", E::OutsideWrite, false, Box::new(ZipExtractTool)),
+            ("native__execute_command", E::OutsideWrite, false, Box::new(ExecuteCommandTool)),
+            ("native__http_request", E::External, false, Box::new(HttpRequestTool)),
+        ];
+        for (name, eff, diverges, t) in cases {
+            assert_eq!(t.effect(), eff, "{name} 的副作用档位被改了——档位是 M1 判据主输入，改它要连带改模式矩阵");
+            let now = t.check_permission(&null);
+            let would = t.effect().to_permission_level();
+            assert_eq!(
+                would != now, diverges,
+                "{name} 与现行审批闸的关系发生变化（档位 {} → 应有 {:?}，现行 {:?}）。若确属有意，请在此更新并写明理由。",
+                eff.as_str(), would, now
+            );
+        }
+    }
 }

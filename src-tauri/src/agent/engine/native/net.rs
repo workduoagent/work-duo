@@ -26,7 +26,7 @@ use tokio::time::Duration;
 use crate::agent::engine::tools::AgentTool;
 use crate::agent::engine::tools::ToolBehavior;
 use crate::agent::engine::tools::PathGuard;
-use crate::agent::engine::tools::PermissionLevel;
+use crate::agent::engine::tools::{PermissionLevel, ToolEffect};
 use crate::agent::engine::tools::ToolContext;
 use crate::agent::engine::tools::ToolError;
 
@@ -78,6 +78,10 @@ impl AgentTool for HttpRequestTool {
             &["method", "url"],
         )
     }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::External
+    }
+
     fn check_permission(&self, _args: &Value) -> PermissionLevel {
         PermissionLevel::RequireApproval
     }

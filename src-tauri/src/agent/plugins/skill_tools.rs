@@ -36,7 +36,7 @@ use serde_json::{json, Value};
 use tauri::AppHandle;
 use tauri::Manager;
 
-use crate::agent::engine::tools::{AgentTool, PermissionLevel, ToolBehavior, ToolContext, ToolError, ToolRegistry};
+use crate::agent::engine::tools::{AgentTool, PermissionLevel, ToolBehavior, ToolContext, ToolEffect, ToolError, ToolRegistry};
 use crate::agent::plugins::plugin_runner::{run_plugin, PluginExecSpec};
 use crate::agent::plugins::skill_adapter::SkillToolWrapper;
 use crate::bun_manager::BunManager;
@@ -214,6 +214,11 @@ impl AgentTool for SkillDeclaredTool {
                 "parameters": self.decl.parameters,
             }
         })
+    }
+
+    /// 副作用档位：技能声明的可执行步骤
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::OutsideWrite
     }
 
     fn check_permission(&self, _args: &Value) -> PermissionLevel {

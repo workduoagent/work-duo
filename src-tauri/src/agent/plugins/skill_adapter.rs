@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use serde_json::json;
 
 use crate::agent::engine::tools::AgentTool;
-use crate::agent::engine::tools::PermissionLevel;
+use crate::agent::engine::tools::{PermissionLevel, ToolEffect};
 use crate::agent::engine::tools::ToolContext;
 use crate::agent::engine::tools::ToolError;
 use crate::agent::engine::tools::ToolRegistry;
@@ -54,6 +54,11 @@ impl AgentTool for SkillToolWrapper {
                 }
             }
         })
+    }
+
+    /// 副作用档位：只把 SKILL.md 正文回给模型，不落地
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Read
     }
 
     fn check_permission(&self, _args: &serde_json::Value) -> PermissionLevel {

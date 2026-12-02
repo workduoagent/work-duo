@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use serde_json::json;
 
 use crate::agent::engine::tools::AgentTool;
-use crate::agent::engine::tools::PermissionLevel;
+use crate::agent::engine::tools::{PermissionLevel, ToolEffect};
 use crate::agent::engine::tools::ToolContext;
 use crate::agent::engine::tools::ToolError;
 use crate::agent::engine::tools::ToolRegistry;
@@ -86,6 +86,11 @@ impl AgentTool for McpRemoteTool {
                 }
             }
         })
+    }
+
+    /// 副作用档位：远程服务器动态提供，编译期无法声明；判定按最严档并计入待声明清单
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Unknown
     }
 
     fn check_permission(&self, _args: &serde_json::Value) -> PermissionLevel {

@@ -26,7 +26,7 @@ use serde_json::Value;
 use crate::agent::engine::tools::AgentTool;
 use crate::agent::engine::tools::ToolBehavior;
 use crate::agent::engine::tools::PathGuard;
-use crate::agent::engine::tools::PermissionLevel;
+use crate::agent::engine::tools::{PermissionLevel, ToolEffect};
 use crate::agent::engine::tools::ToolContext;
 use crate::agent::engine::tools::ToolError;
 
@@ -93,6 +93,10 @@ impl AgentTool for RegexReplaceTool {
             &["path", "pattern", "replacement"],
         )
     }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::WorkspaceWrite
+    }
+
     fn check_permission(&self, _args: &Value) -> PermissionLevel {
         PermissionLevel::RequireApproval
     }
@@ -229,6 +233,11 @@ impl AgentTool for ZipExtractTool {
             &["zip_path"],
         )
     }
+    /// 副作用档位：解包可写任意相对路径，zip-slip 需现场判
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::OutsideWrite
+    }
+
     fn check_permission(&self, _args: &Value) -> PermissionLevel {
         PermissionLevel::RequireApproval
     }
@@ -419,6 +428,10 @@ impl AgentTool for ZipCreateTool {
             &["source", "output"],
         )
     }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::WorkspaceWrite
+    }
+
     fn check_permission(&self, _args: &Value) -> PermissionLevel {
         PermissionLevel::RequireApproval
     }
@@ -573,6 +586,10 @@ impl AgentTool for GrepFilesTool {
             &["keyword"],
         )
     }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Read
+    }
+
     fn check_permission(&self, _args: &Value) -> PermissionLevel {
         PermissionLevel::ReadSafe
     }
@@ -735,6 +752,11 @@ impl AgentTool for MovePathTool {
             &["src", "dst"],
         )
     }
+    /// 副作用档位：移动可覆盖目标，不可逆
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::OutsideWrite
+    }
+
     fn check_permission(&self, _args: &Value) -> PermissionLevel {
         PermissionLevel::RequireApproval
     }
@@ -880,6 +902,11 @@ impl AgentTool for DeletePathTool {
             &["path"],
         )
     }
+    /// 副作用档位：删除不可逆
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::OutsideWrite
+    }
+
     fn check_permission(&self, _args: &Value) -> PermissionLevel {
         PermissionLevel::RequireApproval
     }
@@ -986,6 +1013,10 @@ impl AgentTool for PathExistsTool {
             &["path"],
         )
     }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Read
+    }
+
     fn check_permission(&self, _args: &Value) -> PermissionLevel {
         PermissionLevel::ReadSafe
     }
@@ -1065,6 +1096,10 @@ impl AgentTool for ListDirectoryTool {
             &[],
         )
     }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Read
+    }
+
     fn check_permission(&self, _args: &Value) -> PermissionLevel {
         PermissionLevel::ReadSafe
     }
@@ -1147,6 +1182,10 @@ impl AgentTool for EditFileTool {
             &["path", "old_str", "new_str"],
         )
     }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::WorkspaceWrite
+    }
+
     fn check_permission(&self, _args: &Value) -> PermissionLevel {
         PermissionLevel::RequireApproval
     }
@@ -1333,6 +1372,10 @@ impl AgentTool for WriteFileTool {
             &["path", "content"],
         )
     }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::WorkspaceWrite
+    }
+
     fn check_permission(&self, _args: &Value) -> PermissionLevel {
         PermissionLevel::RequireApproval
     }
@@ -1475,6 +1518,10 @@ impl AgentTool for ReadFileTool {
             &["path"],
         )
     }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Read
+    }
+
     fn check_permission(&self, _args: &Value) -> PermissionLevel {
         PermissionLevel::ReadSafe
     }
