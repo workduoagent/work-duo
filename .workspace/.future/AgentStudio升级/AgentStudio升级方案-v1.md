@@ -282,6 +282,45 @@ task_local 不跨 spawn 继承。后果是三条同时失效，且全是静默�
 "哪次运行用的是哪一版定义"，指纹若随会话上下文漂移，M2 的归因从第一天就是废的。
 新增单测 `role_digest_ignores_per_run_assembly_and_tracks_definition` 锁住该语义。
 
+### M1-1 落地实况（2026-12-02，副作用档位声明铺开）
+
+**改口一处**：立项时四档写的是「只读 / 工作区内写 / 越界写 / **破坏性**」。落地时发现
+"破坏性"和"外部系统写"是两个轴——删工作区内文件是可逆的（M4 有快照），
+发一个 HTTP 请求或 ssh 到别的机器是不可逆且不在本机。混在一档，判据就退化成"看名字猜"。
+所以档位定为 **Read / WorkspaceWrite / OutsideWrite / External**，"破坏性"降为
+**参数级升档**（M1-3：删 `.git/`、删系统路径才升档），档位看能力、参数看现场。
+
+**再改口一处**：原决定 #1 说"未声明 Effect 的工具拒绝注册"。对 Rust 编译期实现的 25 个工具
+这条成立（trait 方法无默认实现，漏写就编译不过）；但 **MCP 远程工具是服务器动态提供的，
+编译期无法声明**，拒绝注册等于关掉整个 MCP 生态。改为：这类走 `ToolEffect::Unknown`，
+判定按最严档，并计入"待声明清单"。
+
+**落地面**：37 个 `impl AgentTool` 全部加了 `fn effect()`；`check_permission` 与
+`PermissionLevel` 本轮**一字未动**，判定行为零变化（档位只是新落的声明面）。
+
+**M1-2 迁移清单由代码生成**（`ToolRegistry::effect_audit()`，每次建表时 debug 对账），
+真机实测输出：
+
+```
+档位对账：总数=19 待声明(按最严)=0 与现行审批闸不一致=[
+  native__archive_artifact(workspace_write→应为ReadSafe)
+  native__edit_file(workspace_write→应为ReadSafe)
+  native__regex_replace(workspace_write→应为ReadSafe)
+  native__write_file(workspace_write→应为ReadSafe)
+  native__zip_create(workspace_write→应为ReadSafe)
+]
+```
+
+即：换判据后行为会变的就是这 5 个"工作区内写"工具——**从每次弹审批变成直接干**，
+正是"审批摩擦过大反向诱导绕道"那条历史教训的解法。其余 14 个工具档位与现行闸一致。
+
+注：本轮 dev 库无角色绑定 MCP，故 `Unknown=0` 只覆盖本机现状；
+MCP 族接入档位声明后该计数会跳出来，届时按服务器逐个补声明。
+
+**自检**：`cargo check` 零告警｜`cargo test --lib` 277 项全过（新增 2 项：
+档位→闸映射表、14 个可无参构造工具的"档位与现行闸关系"逐个断言，
+不一致的必须是测试里点名承认的故意项）。
+
 ### M0 拆解（施工面）
 
 1. `init.sql` 建 `agent_run` / `agent_run_asset_pin`，`SCHEMA_VERSION` 41 → 42
