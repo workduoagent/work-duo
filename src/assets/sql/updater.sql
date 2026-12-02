@@ -736,3 +736,23 @@ CREATE TABLE IF NOT EXISTS agent_run_asset_pin
     PRIMARY KEY (run_id, kind, ref_id)
 );
 CREATE INDEX IF NOT EXISTS idx_agent_run_asset_pin_ref ON agent_run_asset_pin (kind, ref_id);
+
+-- ---------- v43：AgentStudio 升级 M1-2——运行模式 ----------
+-- 判据主输入：见 init.sql 的 agent_info.run_mode 注释与
+-- .workspace/.future/AgentStudio升级/AgentStudio升级方案-v1.md §3 支柱二。
+-- 注意：本段两条语句实际挪到文末 v44，原因见 v44 说明。
+-- 默认 controlled（受控执行）= 首次使用落在"工作区内写不打断、越界要点头"这一档。
+-- 存量库沿用旧 auto_tool_exec_mode 的语义回填：1=自动执行 → workspace_auto，
+-- 0 → controlled。这样升级前后对"写文件要不要弹审批"的行为不会突变。
+
+-- ---------- v44：补做 v43 的 ALTER ----------
+-- 为什么多出一版：v43 那次我把 init.sql 的 SCHEMA_VERSION 与 updater.sql 的语句
+-- 分两次保存。第一次保存触发前端整页重载，updateTables 看到 target=43、库=42，
+-- 于是重放当时还没有 v43 语句的 updater.sql 并封版 43；第二次保存才写进 ALTER，
+-- 但此时 current 已等于 target，直接早退，ALTER 永远不会再执行。
+-- 后果：库里 user_version=43 而 agent_info 没有 run_mode 列，角色保存语句报
+-- no such column。这是封版机制的真实缺口：版本号封的是「跑过 updater.sql」，
+-- 不是「这份内容的 updater.sql 跑过」。缺口本身记入升级方案文档待治。
+-- 两条语句都幂等：新库从 init.sql 已有该列，此处走 duplicate column 安全跳过。
+ALTER TABLE agent_info ADD COLUMN run_mode TEXT NOT NULL DEFAULT 'controlled';
+UPDATE agent_info SET run_mode = 'workspace_auto' WHERE auto_tool_exec_mode = 1;

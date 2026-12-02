@@ -15,6 +15,7 @@ import type {
   AgentUpsertInput,
   MemoryMode,
   PlanApprovalMode,
+  RunMode,
 } from '@/types/core'
 import type { PixelAgentAppearance } from '@/components/ui/pixel-agent'
 
@@ -52,6 +53,8 @@ export interface AgentDraft {
   memoryMode: MemoryMode
   /** 计划审批策略：always=每次复合任务都走人工审批 / sensitive=仅敏感任务审批（纯低风险自动放行）/ never=从不审批（默认 always） */
   planAutoApproveMode: PlanApprovalMode
+  /** 运行模式（M1-2）：判据 = 副作用是否越出工作区。默认受控执行 */
+  runMode: RunMode
   /** 已勾选的 MCP 工具（最小单元 = toolId，mcpId 仅作分组冗余） */
   mcpTools: Array<{ mcpId: string; toolId: string }>
   /** 已编排的技能 id */
@@ -73,6 +76,7 @@ export function createEmptyDraft(identifier: string): AgentDraft {
     allowSandbox: true,
     memoryMode: 'off',
     planAutoApproveMode: 'always',
+    runMode: 'controlled',
     mcpTools: [],
     skillIds: [],
     pluginIds: [],
@@ -110,6 +114,7 @@ export function draftFromAgent(
     allowSandbox: agent.allowSandbox,
     memoryMode: agent.memoryMode ?? 'off',
     planAutoApproveMode: agent.planAutoApproveMode ?? 'always',
+    runMode: agent.runMode ?? 'controlled',
     mcpTools: mcpRefs.map((r) => ({ mcpId: r.mcpId, toolId: r.toolId })),
     skillIds: skillRefs.map((r) => r.skillId),
     pluginIds,
@@ -143,6 +148,8 @@ export function draftToInput(draft: AgentDraft, id?: string): AgentUpsertInput {
     memoryMode: draft.memoryMode,
     // 计划审批策略同上：必须随草稿提交，否则落库恒为默认 'always'。
     planAutoApproveMode: draft.planAutoApproveMode,
+    // 运行模式同上：漏带会让每次保存把用户选过的模式打回 controlled。
+    runMode: draft.runMode,
     mcpTools: draft.mcpTools,
     skillIds: draft.skillIds,
     pluginIds: draft.pluginIds,

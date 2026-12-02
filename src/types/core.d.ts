@@ -228,6 +228,11 @@ export interface AgentInfo {
   memoryMode: MemoryMode
   /** 计划审批策略：always=每次复合任务都走人工审批 / sensitive=仅含敏感操作的计划才审批（纯低风险任务自动放行）/ never=从不审批 */
   planAutoApproveMode: PlanApprovalMode
+  /**
+   * 运行模式（M1-2 判据主输入）：决定"哪些副作用档位需要用户点头"。
+   * 与 `autoToolExecMode` 的关系：后者是旧布尔，M1-3 删除；本轮仅由它回填一次。
+   */
+  runMode: RunMode
   createdAt: string
   updatedAt: string
 }
@@ -237,6 +242,20 @@ export type MemoryMode = 'off' | 'active' | 'forced'
 
 /** 计划审批策略模式（对应 agent_info.plan_auto_approve_mode，Phase 2b-3 allow 规则层）。 */
 export type PlanApprovalMode = 'always' | 'sensitive' | 'never'
+
+/**
+ * 运行模式（对应 agent_info.run_mode，M1-2）。判据只有一条：副作用越没越出工作区。
+ * 与工具副作用档位（Rust `ToolEffect`）组成判定矩阵，见 `src-tauri/src/agent/hitl/gate.rs`。
+ */
+export type RunMode =
+  /** 只读规划：只探查、出计划，写类工具一律拒绝执行 */
+  | 'plan_only'
+  /** 受控执行（默认）：只读与工作区内写直接干；越界写与外部系统写要点头 */
+  | 'controlled'
+  /** 工作区自治：再放行命令与脚本执行；外部系统写仍要点头 */
+  | 'workspace_auto'
+  /** 完全权限：全放行，仍逐条留痕 */
+  | 'full_access'
 
 /**
  * 智能体绑定的 MCP 工具（对应 agent_mcp_ref 表）。
@@ -308,6 +327,8 @@ export interface AgentUpsertInput {
   memoryMode?: MemoryMode
   /** 计划审批策略：always=每次复合任务都走人工审批 / sensitive=仅敏感任务审批（纯低风险自动放行）/ never=从不审批 */
   planAutoApproveMode?: PlanApprovalMode
+  /** 运行模式；缺省 controlled（见 RunMode 注释） */
+  runMode?: RunMode
   /** 绑定的 MCP 工具（最小单元 = toolId；mcpId 为冗余分组信息） */
   mcpTools: Array<{ mcpId: string; toolId: string }>
   /** 编排的技能 id */

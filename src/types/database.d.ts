@@ -114,6 +114,7 @@ export interface AgentInfoRow {
   allow_sandbox: number // SQLite 布尔：0 / 1
   memory_mode: string // 记忆模式：off / active / forced
   plan_auto_approve_mode: string // 计划审批策略：always / sensitive / never
+  run_mode: string // 运行模式：plan_only / controlled / workspace_auto / full_access（M1-2）
   created_at: number
   updated_at: number
 }

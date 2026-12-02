@@ -2,7 +2,7 @@
 -- Work Duo 本地数据库初始化脚本（DDL 单一事实源）
 -- 当前 schema 版本（台账 S11）：每次 DDL 变更时同步递增（与 updater.sql 末段版本号一致），
 -- SqlService.updateTables 读取此标记作为 user_version 封存目标。
--- SCHEMA_VERSION: 42
+-- SCHEMA_VERSION: 44
 -- 由 InitContext 在「每次启动」时幂等执行：
 --   - CREATE TABLE IF NOT EXISTS：表已存在则跳过，不会重建/丢数据；
 --   - INSERT OR IGNORE：种子已存在则跳过，不会重复插入。
@@ -246,6 +246,14 @@ CREATE TABLE IF NOT EXISTS agent_info
     allow_sandbox       INTEGER NOT NULL DEFAULT 0,
     memory_mode         TEXT    NOT NULL DEFAULT 'off',  -- 记忆模式：off=关闭 / active=主动 / forced=强制每次任务末沉淀
     plan_auto_approve_mode TEXT NOT NULL DEFAULT 'always',  -- 计划审批策略：always=每次都审批 / sensitive=仅敏感任务审批 / never=从不审批
+    -- 运行模式（AgentStudio 升级 M1-2，判据主输入）：
+    --   plan_only=只读规划（只探查、出计划，写类工具一律拒绝执行）
+    --   controlled=受控执行（只读 + 工作区内写直接干；越界写/外部系统写要点头）
+    --   workspace_auto=工作区自治（再放行命令与脚本执行；外部系统写仍要点头）
+    --   full_access=完全权限（全放行，仍逐条留痕）
+    -- 取代 auto_tool_exec_mode 那个布尔：一个开关同时管"要不要审批"和"审批什么范围"，
+    -- 结果是默认朝着不打断走。旧布尔保留一版，M1-3 删。
+    run_mode        TEXT    NOT NULL DEFAULT 'controlled',
     created_at          INTEGER NOT NULL,
     updated_at          INTEGER NOT NULL,
     CONSTRAINT uk_agent_identifier UNIQUE (identifier)

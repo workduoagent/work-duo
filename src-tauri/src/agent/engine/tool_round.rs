@@ -11,7 +11,7 @@ use tauri::AppHandle;
 
 use crate::agent::events;
 use crate::agent::engine::llm::StreamOutcome;
-use crate::agent::engine::tools::{PermissionLevel, ToolContext, ToolError, ToolRegistry};
+use crate::agent::engine::tools::{ToolContext, ToolError, ToolRegistry};
 use crate::agent::hitl::approval::{ApprovalManager, ApprovalOutcome};
 use crate::agent::types::{ApprovalRequest, AgentRuntimeConfig, ToolStep};
 use crate::agent::engine::protocol::{parse_tool_call, ParseOutcome};
@@ -227,7 +227,15 @@ pub(crate) async fn run_tool_calls_round(
             }
         }
 
-        let static_sensitive = tool.check_permission(&args) == PermissionLevel::RequireApproval;
+        // M1-2 主闸：运行模式 × 工具副作用档位（`hitl::gate::decide`，判据唯一收口点）。
+        // 取代 `check_permission`——那个签名收着 args 却从不看它，等于"声明与现场脱钩"。
+        // 三种裁决：Execute 直接干；Ask 走下面的审批挂起；Refuse 回灌原因给模型（只读规划档）。
+        let gate = crate::agent::hitl::gate::decide(cfg.run_mode, tool.effect(), &tool_name);
+        let static_sensitive = matches!(gate, crate::agent::hitl::gate::Gate::Ask(_));
+        if matches!(gate, crate::agent::hitl::gate::Gate::Refuse(_)) {
+            tracing::info!("[agent] tool_round: 模式 {} 拒绝 {}（档位 {}）",
+                cfg.run_mode.as_str(), tool_name, tool.effect().as_str());
+        }
         // 15007 边审批策略：对一切可提取「操作 × 目标」的工具评估（含静态敏感工具）。
         // 真机教训（2026-09-17 首轮验收）：write_file 属静态敏感工具，若仅「静态未拦」才评估，
         // 纯 auto 模式（auto_exec=true）下写 .env / .github/workflows 仍会静默通过（盲区未堵），
@@ -309,9 +317,34 @@ pub(crate) async fn run_tool_calls_round(
 
         // 接管补充指示（审批 Takeover 时捕获，执行后注入下一轮 user 消息）
         let mut takeover_guidance: Option<String> = None;
+        // 只读规划档的拒绝：不弹卡、不执行，把原因作为工具结果回灌——模型需要知道
+        // "这一轮只许看和想"，否则会反复重试同一动作直到熔断。
+        if let crate::agent::hitl::gate::Gate::Refuse(reason) = &gate {
+            events::emit_tool_finished(app, &ToolStep {
+                call_id: step_id.clone(),
+                tool_name: tool_name.clone(),
+                status: "failed".into(),
+                sensitive,
+                args: Some(serde_json::to_string(&args).unwrap_or_default()),
+                result: Some(reason.clone()),
+                duration_ms: None,
+                created_at: now_ms(),
+                step: Some(current_step),
+                op: op.map(|s| s.to_string()),
+                path: path_arg.clone(),
+                lines_added: None,
+                lines_removed: None,
+            });
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": reason
+            }));
+            continue;
+        }
         tracing::info!(
             "[agent] tool_round: 审批门禁检查 agent={} tool={} sensitive={} auto_exec={}",
-            cfg.agent_id, tool_name, sensitive, cfg.auto_tool_exec_mode,
+            cfg.agent_id, tool_name, sensitive, cfg.run_mode.as_str(),
         );
         // Host 拒绝：结构化原因直达 LLM（不计入熔断连续错误，属「用户/策略拒绝」语义）。
         if let Some(reason) = host_denied {
@@ -477,12 +510,19 @@ pub(crate) async fn run_tool_calls_round(
                     continue;
                 }
             }
-        } else if sensitive && !cfg.auto_tool_exec_mode && !policy_granted && host_denied.is_none() && host_approval_req.is_none() {
+        } else if sensitive && !policy_granted && host_denied.is_none() && host_approval_req.is_none() {
+            // M1-2：这里**不再看 auto_tool_exec_mode**——要不要问已经由"模式 × 档位"决定，
+            // 再叠一个全局布尔就是"六个默认值都向着不打断"里的一个。
+            // 旧布尔为 1 的角色已由 schema v43 回填成 workspace_auto，语义不丢。
             let approval_id = format!("ap-{}-{}", cfg.agent_id, step_id);
             let req = ApprovalRequest {
                 approval_id: approval_id.clone(),
                 tool_name: tool_name.clone(),
-                description: format!("智能体请求执行敏感操作：{}", tool_name),
+                // 审批卡必须回答"为什么要问我"：直接带判定原因，而不是又拼一句模板。
+                description: match &gate {
+                    crate::agent::hitl::gate::Gate::Ask(r) => r.clone(),
+                    _ => format!("智能体请求执行敏感操作：{}", tool_name),
+                },
                 args: serde_json::to_string(&args).unwrap_or_default(),
                 kind: detect_kind(&tool_name, &args),
                 hint: Some("请在弹窗中允许或拒绝（拒绝可填写原因引导纠偏）".into()),

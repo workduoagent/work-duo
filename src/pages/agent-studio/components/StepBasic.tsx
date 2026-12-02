@@ -16,7 +16,7 @@ import { useState } from 'react'
 import { RefreshCw } from 'lucide-react'
 import { Button, Field, FieldLabel, Input, Segmented, Switch } from '@/components/ui'
 import { AppearanceModal, PixelAgent, generateAvatarByScenario } from '@/components/ui/pixel-agent'
-import type { MemoryMode, PlanApprovalMode } from '@/types/core'
+import type { MemoryMode, PlanApprovalMode, RunMode } from '@/types/core'
 import { ScenarioSelect } from '@/components/scenario'
 import { MarkdownEditor } from '@/components/markdown/MarkdownEditor'
 import { generateAgentIdentifier } from '@/core/mapper/agent-mapper'
@@ -167,17 +167,27 @@ export function StepBasic({ draft, patch, errors, clearError }: StepBasicProps) 
           <p className="agent-wizard__option-hint">关闭后不可调试、不可被调度</p>
         </div>
 
-        <div className="agent-wizard__option-card">
+        <div className="agent-wizard__option-card agent-wizard__option-card--wide">
           <div className="agent-wizard__option-head">
-            <Switch
-              size="small"
-              checked={draft.autoToolExecMode}
-              onChange={(v) => patch({ autoToolExecMode: v })}
-            />
-            <span className="agent-wizard__option-title">外部资源自动执行</span>
+            <span className="agent-wizard__option-title">运行模式</span>
           </div>
+          <Segmented
+            size="small"
+            block
+            value={draft.runMode}
+            onChange={(v) => patch({ runMode: v as RunMode })}
+            options={[
+              { label: '只读规划', value: 'plan_only' },
+              { label: '受控执行', value: 'controlled' },
+              { label: '工作区自治', value: 'workspace_auto' },
+              { label: '完全权限', value: 'full_access' },
+            ]}
+          />
           <p className="agent-wizard__option-hint">
-            开启后调用已挂载工具时自动执行，不再逐次征求确认（是否调用仍由模型判断）
+            判据只有一条：副作用越没越出工作区。只读规划＝只许查看与检索，写类动作一律拒绝；
+            受控执行（默认）＝读与工作区内写直接干，命令/越界写/出网要点头；
+            工作区自治＝再放行命令与脚本，出网与远程机器仍要点头；
+            完全权限＝全放行但逐条留痕。高风险任务无论选哪档都最宽只到受控执行。
           </p>
         </div>
 

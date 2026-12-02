@@ -337,17 +337,26 @@ impl AgentRuntime {
             intent.requires_approval,
         );
 
-        // Intent→Policy：把风险等级映射为审批策略，驱动审批而非让 Planner 自判权限/风险。
-        // 高风险任务即便开启 auto_tool_exec_mode 也强制走人工审批（RequireApproval）；
-        // 低风险复合任务沿用用户配置（自动执行或逐次审批）。
-        let effective_auto_exec =
-            cfg.auto_tool_exec_mode && !intent.requires_approval && !intent.is_high_risk();
-        if !effective_auto_exec && cfg.auto_tool_exec_mode {
-            tracing::info!(
-                "[agent] run_task: 风险等级 {} 触发强制人工审批（覆盖 auto_tool_exec_mode）",
-                intent.risk_level
-            );
-        }
+        // Intent→模式收紧（M1-2）：高风险或声明需人工审批的任务，最宽也只到「受控执行」——
+        // 越界写与外部系统写必须过目。取代原先"覆盖 auto_tool_exec_mode"的写法：
+        // 那个布尔在 v43 起被 run_mode 取代，再留着就是一条没人消费的死配置。
+        let effective_mode = if intent.requires_approval || intent.is_high_risk() {
+            match cfg.run_mode {
+                crate::agent::hitl::gate::RunMode::PlanOnly
+                | crate::agent::hitl::gate::RunMode::Controlled => cfg.run_mode,
+                looser => {
+                    tracing::info!(
+                        "[agent] run_task: 风险={} requires_approval={} → 模式由 {} 收紧为 controlled",
+                        intent.risk_level,
+                        intent.requires_approval,
+                        looser.as_str(),
+                    );
+                    crate::agent::hitl::gate::RunMode::Controlled
+                }
+            }
+        } else {
+            cfg.run_mode
+        };
         // 注：不再向前端推送意图分类状态（技术细节，用户不需要）；仅保留后端日志便于排查。
         tracing::info!(
             "[agent] run_task: 意图 = {} 风险={} 需规划={} 需工具={}（不推送前端）",
@@ -356,12 +365,12 @@ impl AgentRuntime {
             intent.requires_planning,
             intent.requires_tool,
         );
-        // 将审批策略固化进配置：流水线执行工具轮时据此决定是否挂起审批。
+        // 将判定输入固化进配置：流水线执行工具轮时据此与工具档位共同决定是否挂起审批。
         let mut cfg = cfg;
-        cfg.auto_tool_exec_mode = effective_auto_exec;
+        cfg.run_mode = effective_mode;
         tracing::info!(
-            "[agent] run_task: 核心参数 agent={} auto_exec={} allow_sandbox={} memory_mode={:?} workspace={:?} intent={} risk={}",
-            cfg.agent_id, cfg.auto_tool_exec_mode, cfg.allow_sandbox, cfg.memory_mode, cfg.workspace, intent.intent_type, intent.risk_level,
+            "[agent] run_task: 核心参数 agent={} mode={} allow_sandbox={} memory_mode={:?} workspace={:?} intent={} risk={}",
+            cfg.agent_id, cfg.run_mode.as_str(), cfg.allow_sandbox, cfg.memory_mode, cfg.workspace, intent.intent_type, intent.risk_level,
         );
 
         // 分支 A：简单对话 → 单次流式输出，0 工具介入，终态即结束。

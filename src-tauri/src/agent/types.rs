@@ -203,6 +203,9 @@ pub struct AgentRuntimeConfig {
     pub llm_model_name: String,
     pub llm_config: serde_json::Value, // 智能体私有参数副本（temperature / max_tokens ...）
     pub auto_tool_exec_mode: bool, // 外部资源自动执行：true 时敏感工具跳过逐次审批
+    /// 运行模式（M1-2 判据主输入）：与工具副作用档位组成判定矩阵，见 `hitl::gate`。
+    /// 默认 `Controlled`——无法识别的落库值也回这一档，不回最宽档。
+    pub run_mode: crate::agent::hitl::gate::RunMode,
     pub allow_sandbox: bool,
     /// 记忆模式：off=关闭 / active=主动 / forced=强制。驱动能力层是否注册 anchor 工具、提示层是否注入沉淀引导、流水线末是否强制总结沉淀。
     pub memory_mode: String,

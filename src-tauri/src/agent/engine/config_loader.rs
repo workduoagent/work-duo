@@ -812,6 +812,9 @@ category 取值：decision（决策）/ code_pattern（代码模式）/ user_pre
         llm_model_name,
         llm_config,
         auto_tool_exec_mode: get_i64(&row, "auto_tool_exec_mode") == 1,
+        // M1-2 判据主输入。老库缺列时 get_str 回空串 → parse 落 Controlled（默认档），
+        // 不会因升级顺序把某个角色意外放到最宽档。
+        run_mode: crate::agent::hitl::gate::RunMode::parse(&get_str(&row, "run_mode")),
         allow_sandbox: get_i64(&row, "allow_sandbox") == 1,
         memory_mode,
         plan_auto_approve_mode,

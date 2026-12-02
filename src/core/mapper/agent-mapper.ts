@@ -26,6 +26,7 @@ import type {
   AgentUpsertInput,
   MemoryMode,
   PlanApprovalMode,
+  RunMode,
 } from '@/types/core'
 import type {
   AgentInfoRow,
@@ -72,6 +73,7 @@ function rowToAgent(r: AgentInfoRow): AgentInfo {
     allowSandbox: r.allow_sandbox === 1,
     memoryMode: (r.memory_mode as MemoryMode) ?? 'off',
     planAutoApproveMode: (r.plan_auto_approve_mode as PlanApprovalMode) ?? 'always',
+    runMode: (r.run_mode as RunMode) ?? 'controlled',
     createdAt: safeIso(r.created_at),
     updatedAt: safeIso(r.updated_at),
   }
@@ -291,6 +293,7 @@ export async function upsertAgent(input: AgentUpsertInput): Promise<AgentInfo[]>
       allowSandbox: input.allowSandbox ?? false,
       memoryMode: input.memoryMode ?? 'off',
       planAutoApproveMode: input.planAutoApproveMode ?? 'always',
+      runMode: input.runMode ?? 'controlled',
       createdAt: isUpdate
         ? list.find((a) => a.id === id)?.createdAt ?? new Date(now).toISOString()
         : new Date(now).toISOString(),
@@ -349,8 +352,8 @@ export async function upsertAgent(input: AgentUpsertInput): Promise<AgentInfo[]>
     `INSERT INTO agent_info
        (id, logo, appearance, scenario, name, identifier, description, system_prompt, welcome_message,
         llm_id, llm_config, tts_id, tts_config, stt_id, stt_config,
-        is_active, auto_tool_exec_mode, allow_sandbox, memory_mode, plan_auto_approve_mode, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        is_active, auto_tool_exec_mode, allow_sandbox, memory_mode, plan_auto_approve_mode, run_mode, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
         logo                = excluded.logo,
         appearance          = excluded.appearance,
@@ -371,6 +374,7 @@ export async function upsertAgent(input: AgentUpsertInput): Promise<AgentInfo[]>
         allow_sandbox       = excluded.allow_sandbox,
         memory_mode         = excluded.memory_mode,
         plan_auto_approve_mode = excluded.plan_auto_approve_mode,
+        run_mode            = excluded.run_mode,
         updated_at          = excluded.updated_at`,
     [
       id,
@@ -394,6 +398,7 @@ export async function upsertAgent(input: AgentUpsertInput): Promise<AgentInfo[]>
       (input.allowSandbox ?? false) ? 1 : 0,
       input.memoryMode ?? 'off',
       input.planAutoApproveMode ?? 'always',
+      input.runMode ?? 'controlled',
       now,
       now,
     ],
