@@ -198,7 +198,19 @@ impl RecoveryHub {
         *self.decision.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
+    /// 恢复卡等待上限。真机 2026-12-02：审批超时把步骤终止之后，流水线把这一步交给
+    /// 失败处置，而失败处置**没有任何上限**——只在 cancel 与决策两个条件上无限循环，
+    /// 实测无人应答时挂了 17 分钟直到手动跳过。审批那道闸有 300s 兜底，这道闸没有，
+    /// 于是"超时=拒绝"只是把挂死往后挪了一格。取 15 分钟：坐在电脑前的人来得及反应，
+    /// 离开的人不会让一条夜间任务永远停在半路。
+    const WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
+
     /// 挂起直到收到恢复决策或用户取消。决策被消费时同步清除挂起态（前端面板收起）。
+    ///
+    /// 等待超时按 `Skip` 返回，并**就地**写一条超时专属的降级原因——不新增
+    /// `RecoveryDecision` 变体：那个枚举在 recovery 之外还有 11 处匹配点，
+    /// 加一个变体的连带动作大于它换来的信息量。降级清单里两条原因分开记，
+    /// 台账就能分清"有人选了跳过"和"没人答"。
     pub async fn wait(&self, cancel: &AtomicBool) -> RecoveryDecision {
         loop {
             if cancel.load(Ordering::SeqCst) {
@@ -209,7 +221,21 @@ impl RecoveryHub {
                 *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 return d;
             }
-            self.notify.notified().await;
+            match tokio::time::timeout(Self::WAIT_TIMEOUT, self.notify.notified()).await {
+                Ok(()) => {}
+                Err(_) => {
+                    *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    tracing::info!(
+                        "[agent] recovery: 恢复等待超时（{}s 无人决策），本步骤按跳过处理",
+                        Self::WAIT_TIMEOUT.as_secs()
+                    );
+                    crate::agent::events::mark_run_degraded(format!(
+                        "恢复等待超时（{} 分钟无人决策），本步骤按跳过处理",
+                        Self::WAIT_TIMEOUT.as_secs() / 60
+                    ));
+                    return RecoveryDecision::Skip;
+                }
+            }
         }
     }
 }
