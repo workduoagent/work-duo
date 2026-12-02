@@ -19,6 +19,7 @@
 //! 故对外函数一律吞掉 DB 错误只记 warn（与 `events::persist_finished_trace` 同一口径）；
 //! 可测核心 `*_in` 返回 Result 供单测断言。
 
+use sqlx::Row;
 use tauri::AppHandle;
 
 use crate::agent::types::AgentRuntimeConfig;
@@ -95,18 +96,29 @@ struct Pin {
     digest: Option<String>,
 }
 
+/// 角色定义的快照输入（名字 + **落库的那份正文**）。
+///
+/// 为什么不能用 `cfg.system_prompt` 算摘要：`load_config` 会在 `agent_info.system_prompt`
+/// 之上追加产物契约、能力大纲等**每轮都不同**的内容（config_loader.rs:591 起）。
+/// 拿装配后的文本做指纹，同一个角色连跑两轮摘要就不一样，"定义变没变"就永远读不出来
+/// ——这条是真机跑出来的第二个反例（fc504951… → 2122ed65…，而定义没动过）。
+struct RoleSnapshot<'a> {
+    name: Option<&'a str>,
+    prompt: Option<&'a str>,
+}
+
 /// 从运行配置采集本次实际挂载的能力清单（提示与能力同源——没注册进工具面的就不钉）。
 ///
 /// 注意取的是 `cfg` 而不是 `agent_*_ref` 表：配置是"这一轮真正生效"的那份，
 /// 含前端当轮启停开关（`enabled_skill_ids` / `disabled_mcp_ids` 等）过滤后的结果。
 /// 钉错源会让归因指向用户当时的数据库状态而非实际执行状态。
-fn collect_pins(cfg: &AgentRuntimeConfig) -> Vec<Pin> {
+fn collect_pins(cfg: &AgentRuntimeConfig, role: RoleSnapshot<'_>) -> Vec<Pin> {
     let mut pins = Vec::new();
     pins.push(Pin {
         kind: pin_kind::ROLE,
         ref_id: cfg.agent_id.clone(),
-        ref_name: None,
-        digest: Some(digest_of(&cfg.system_prompt)),
+        ref_name: role.name.map(str::to_string),
+        digest: role.prompt.map(digest_of),
     });
     for s in &cfg.skill_tools {
         pins.push(Pin {
@@ -164,11 +176,15 @@ fn collect_pins(cfg: &AgentRuntimeConfig) -> Vec<Pin> {
 /// 起播建档可测核心：插入 running 行（`INSERT OR REPLACE` 让重复建档幂等——
 /// 同一 run_id 只会来自同一个入口，重放属异常，覆盖比报错更容易从库里看出来）。
 async fn open_run_in(pool: &sqlx::SqlitePool, o: &OpenRun<'_>, cfg: &AgentRuntimeConfig) -> Result<(), String> {
-    let agent_name: Option<String> = sqlx::query_scalar("SELECT name FROM agent_info WHERE id = ?")
+    let role_row = sqlx::query("SELECT name, system_prompt FROM agent_info WHERE id = ?")
         .bind(o.agent_id)
         .fetch_optional(pool)
         .await
         .unwrap_or(None);
+    let (agent_name, role_prompt): (Option<String>, Option<String>) = role_row.map_or(
+        (None, None),
+        |r| (r.try_get("name").ok().flatten(), r.try_get("system_prompt").ok().flatten()),
+    );
 
     sqlx::query(
         "INSERT OR REPLACE INTO agent_run \
@@ -178,7 +194,8 @@ async fn open_run_in(pool: &sqlx::SqlitePool, o: &OpenRun<'_>, cfg: &AgentRuntim
     )
     .bind(o.run_id)
     .bind(o.agent_id)
-    .bind(agent_name)
+    // clone 而非 move：下面 collect_pins 还要用这个名字给角色快照带上人读标签。
+    .bind(agent_name.clone())
     .bind(o.session_id)
     .bind(o.round_id)
     .bind(cfg.workspace.as_deref())
@@ -191,7 +208,23 @@ async fn open_run_in(pool: &sqlx::SqlitePool, o: &OpenRun<'_>, cfg: &AgentRuntim
     .await
     .map_err(|e| format!("agent_run 建档失败：{e}"))?;
 
-    let pins = collect_pins(cfg);
+    let pins = {
+        let mut ps = collect_pins(
+            cfg,
+            RoleSnapshot { name: agent_name.as_deref(), prompt: role_prompt.as_deref() },
+        );
+        // 知识库在配置里只有 id，名字回查一次补上——快照读不出人等于没快照（真机走查抓出）。
+        for p in ps.iter_mut().filter(|p| p.kind == pin_kind::KNOWLEDGE) {
+            if p.ref_name.is_none() {
+                p.ref_name = sqlx::query_scalar("SELECT name FROM knowledge_base WHERE id = ?")
+                    .bind(&p.ref_id)
+                    .fetch_optional(pool)
+                    .await
+                    .unwrap_or(None);
+            }
+        }
+        ps
+    };
     for p in &pins {
         sqlx::query(
             "INSERT OR REPLACE INTO agent_run_asset_pin (run_id, kind, ref_id, ref_name, digest) \
@@ -399,11 +432,16 @@ mod tests {
              owner_pid INTEGER, created_at INTEGER NOT NULL)",
             "CREATE TABLE agent_run_asset_pin (run_id TEXT NOT NULL, kind TEXT NOT NULL, \
              ref_id TEXT NOT NULL, ref_name TEXT, digest TEXT, PRIMARY KEY (run_id, kind, ref_id))",
-            "CREATE TABLE agent_info (id TEXT PRIMARY KEY, name TEXT NOT NULL)",
+            "CREATE TABLE agent_info (id TEXT PRIMARY KEY, name TEXT NOT NULL, system_prompt TEXT)",
+            "CREATE TABLE knowledge_base (id TEXT PRIMARY KEY, name TEXT NOT NULL)",
         ] {
             sqlx::query(ddl).execute(&pool).await.unwrap();
         }
-        sqlx::query("INSERT INTO agent_info (id, name) VALUES ('agt-1','测试角色')")
+        sqlx::query("INSERT INTO agent_info (id, name, system_prompt) VALUES ('agt-1','测试角色','你是测试角色')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO knowledge_base (id, name) VALUES ('kb-1','产品资料库')")
             .execute(&pool)
             .await
             .unwrap();
@@ -416,6 +454,7 @@ mod tests {
             system_prompt: prompt.into(),
             llm_model_name: "gpt-test".into(),
             workspace: Some("E:/tmp/ws".into()),
+            kb_ids: vec!["kb-1".into()],
             ..Default::default()
         }
     }
@@ -475,21 +514,72 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn role_prompt_change_changes_pinned_digest() {
+    async fn role_digest_ignores_per_run_assembly_and_tracks_definition() {
         let pool = pool_with_tables().await;
-        for (rid, prompt) in [("r-a", "版本一"), ("r-b", "版本二")] {
-            open_run_in(
-                &pool,
-                &OpenRun { run_id: rid, agent_id: "agt-1", session_id: None, round_id: None },
-                &cfg(prompt),
-            )
-            .await
-            .unwrap();
-        }
+        // 同一份定义，两轮"装配后"的 system_prompt 不同（产物契约 / 能力大纲每轮都往里追加）。
+        open_run_in(
+            &pool,
+            &OpenRun { run_id: "r-a", agent_id: "agt-1", session_id: None, round_id: None },
+            &cfg("你是测试角色\n\n### 产物契约\n- A.md"),
+        )
+        .await
+        .unwrap();
+        open_run_in(
+            &pool,
+            &OpenRun { run_id: "r-b", agent_id: "agt-1", session_id: None, round_id: None },
+            &cfg("你是测试角色\n\n### 产物契约\n- B.md"),
+        )
+        .await
+        .unwrap();
         let da = role_digest(&pool, "r-a").await;
         let db = role_digest(&pool, "r-b").await;
-        assert_ne!(da, db, "同一角色两次运行摘要不同 ⇒ 正文变了就该看出来");
-        assert_eq!(da.len(), 16);
+        assert_eq!(da, db, "装配噪声不得进定义指纹——否则同一角色每轮摘要都不同，指纹就废了");
+
+        // 定义真的改了 → 指纹必须变。
+        sqlx::query("UPDATE agent_info SET system_prompt = '你是测试角色（已改）' WHERE id = 'agt-1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        open_run_in(
+            &pool,
+            &OpenRun { run_id: "r-c", agent_id: "agt-1", session_id: None, round_id: None },
+            &cfg("你是测试角色（已改）"),
+        )
+        .await
+        .unwrap();
+        let dc = role_digest(&pool, "r-c").await;
+        assert_ne!(dc, da, "落库正文变了就该看出来");
+        assert_eq!(dc.len(), 16);
+    }
+
+    #[tokio::test]
+    async fn pins_carry_readable_names_not_only_uuids() {
+        let pool = pool_with_tables().await;
+        open_run_in(
+            &pool,
+            &OpenRun { run_id: "r-name", agent_id: "agt-1", session_id: None, round_id: None },
+            &cfg("p"),
+        )
+        .await
+        .unwrap();
+        let named = sqlx::query(
+            "SELECT kind, ref_name FROM agent_run_asset_pin WHERE run_id='r-name' ORDER BY kind",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let got: Vec<(String, Option<String>)> = named
+            .iter()
+            .map(|r| (r.try_get::<String, _>("kind").unwrap(), r.try_get::<Option<String>, _>("ref_name").unwrap()))
+            .collect();
+        assert!(
+            got.contains(&("role".into(), Some("测试角色".into()))),
+            "角色快照要带名字，不能只有一串 UUID：{got:?}"
+        );
+        assert!(
+            got.contains(&("knowledge".into(), Some("产品资料库".into()))),
+            "知识库在配置里只有 id，建档时必须回查名字：{got:?}"
+        );
     }
 
     #[tokio::test]
