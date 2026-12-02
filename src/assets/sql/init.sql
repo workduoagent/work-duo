@@ -2,7 +2,7 @@
 -- Work Duo 本地数据库初始化脚本（DDL 单一事实源）
 -- 当前 schema 版本（台账 S11）：每次 DDL 变更时同步递增（与 updater.sql 末段版本号一致），
 -- SqlService.updateTables 读取此标记作为 user_version 封存目标。
--- SCHEMA_VERSION: 41
+-- SCHEMA_VERSION: 42
 -- 由 InitContext 在「每次启动」时幂等执行：
 --   - CREATE TABLE IF NOT EXISTS：表已存在则跳过，不会重建/丢数据；
 --   - INSERT OR IGNORE：种子已存在则跳过，不会重复插入。
@@ -974,3 +974,61 @@ CREATE TABLE IF NOT EXISTS agent_run_trace
 );
 CREATE INDEX IF NOT EXISTS idx_agent_run_trace_session ON agent_run_trace (session_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_agent_run_trace_agent ON agent_run_trace (agent_id, started_at DESC);
+
+
+-- ---------- v42：AgentStudio 升级 M0——运行实体（一次运行成为一个对象） ----------
+-- 立项目标见 .workspace/.future/AgentStudio升级/AgentStudio升级方案-v1.md §3 支柱一。
+-- 与 agent_run_trace 的分工：本表是「运行的身份与状态机」（起播即插一行，全程 UPDATE），
+-- agent_run_trace 是「事件流归档」（终态才写，可能因崩溃/卡住而缺席）。
+-- 修复的根因：旧实现只在 emit_task_done 终态落盘（events.rs persist_finished_trace），
+-- 卡在决策 / 崩溃 / 被强杀的运行在库里零记录，"昨天那次卡在哪一步"物理上无法回答。
+-- status 状态机（M0 落地前四个，M1 补 awaiting_decision）：
+--   running → succeeded | failed | cancelled | blocked
+--   awaiting_decision：等待用户点头（M1 模式与审批接入后由决策中枢置位）
+CREATE TABLE IF NOT EXISTS agent_run
+(
+    run_id            TEXT    PRIMARY KEY,
+    agent_id          TEXT    NOT NULL,
+    -- 名称快照：agent_info 改名/删除后，历史运行列表仍可读（不是冗余，是快照）。
+    agent_name        TEXT,
+    session_id        TEXT,
+    round_id          TEXT,
+    -- 本次运行的工作目录与模型（回看与成本归因的最小必要项）。
+    workspace         TEXT,
+    llm_model         TEXT,
+    status            TEXT    NOT NULL,
+    -- 终态原因码：user_cancel | run_budget_exhausted | panic | llm_error | done。
+    -- 与 error（人读文本）分开：前者可统计，后者只展示。
+    ended_reason      TEXT,
+    error             TEXT,
+    started_at        INTEGER NOT NULL,
+    finished_at       INTEGER,
+    prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    -- 事件流是否已归档进 agent_run_trace：0 且 status<>'running' ⇒ 崩了没留轨迹。
+    trace_persisted   INTEGER NOT NULL DEFAULT 0,
+    -- 归属进程 PID（同 v41 agent_squad_session 口径）：启动清扫只收敛「无主」running
+    -- （owner_pid 为空或异 PID），本进程在跑的行绝不误伤。
+    owner_pid         INTEGER,
+    created_at        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_run_agent ON agent_run (agent_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_run_session ON agent_run (session_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_run_status ON agent_run (status, started_at DESC);
+
+-- 运行时的资产快照：钉住"这次到底用了哪些能力"。
+-- 修的不是 bug 是能力缺失——此前角色与资产零版本零快照，改了 prompt 无法回答
+-- "哪次运行用的哪一版定义"，归因链断在这里（方案 §2 #12）。
+-- digest：M0 先记角色正文的 SHA-256 前 16 位（可判"变没变"）；
+-- M2 角色版本化落地后同一列改记版本号，语义不冲突（都是"钉住当时那一版"）。
+-- kind：role | skill | mcp_server | mcp_tool | plugin | knowledge | server。
+CREATE TABLE IF NOT EXISTS agent_run_asset_pin
+(
+    run_id   TEXT    NOT NULL,
+    kind     TEXT    NOT NULL,
+    ref_id   TEXT    NOT NULL,
+    ref_name TEXT,
+    digest   TEXT,
+    PRIMARY KEY (run_id, kind, ref_id)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_run_asset_pin_ref ON agent_run_asset_pin (kind, ref_id);

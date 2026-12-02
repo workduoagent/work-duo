@@ -17,6 +17,7 @@
 //! 横切共享（保持在本层直下，不进子域）：
 //!  - `types`：前后端事件契约与共享类型（全域引用）；
 //!  - `events`：事件发射总线（全域引用）；
+//!  - `run`：运行实体落库（一次运行的身份与状态机，AgentStudio 升级 M0）；
 //!  - `commands`：Tauri 接口层（lib.rs generate_handler 注册入口）。
 //!
 //! 设计原则（与项目约定一致）：
@@ -33,5 +34,6 @@ pub mod events;
 pub mod hitl;
 pub mod knowledge;
 pub mod plugins;
+pub mod run;
 pub mod squad;
 pub mod types;

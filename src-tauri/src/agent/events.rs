@@ -72,6 +72,10 @@ struct RunTrace {
     /// 归属上下文（台账 D4 落盘用）：spawn 顶层经 set_trace_context 注入。
     agent_id: Option<String>,
     session_id: Option<String>,
+    /// 本轮是否走过异常终态（`emit_task_error` 置位）。
+    /// 运行台账（agent/run.rs）据此判终态：`run_task` 返回 Ok 但内部已 emit 过 task-error
+    /// 的情况并不少见（LLM 报错被流水线吞成事件、不改返回值），只看返回值会把失败记成成功。
+    error: Option<String>,
 }
 
 /// per-run 轨迹缓冲表：run_id → 缓冲。进程级，并发 run 各自独立桶。
@@ -127,6 +131,20 @@ pub fn reset_trace(run_id: &str) {
             ..Default::default()
         },
     );
+}
+
+/// 读取指定 run 的真实累计 token 用量（运行台账落库用）。
+/// 桶不存在（未注入 run_id / 被 TRACE_CAP 淘汰）时回 `(0,0)`——宁可记 0，
+/// 也不让观测面的缺数据打断运行本身。
+pub fn run_trace_usage(run_id: &str) -> (u64, u64) {
+    let map = run_traces().lock().unwrap_or_else(|e| e.into_inner());
+    map.get(run_id).map_or((0, 0), |b| (b.prompt_tokens, b.completion_tokens))
+}
+
+/// 读取指定 run 是否已走异常终态（`emit_task_error` 留下的消息）。
+pub fn run_trace_error(run_id: &str) -> Option<String> {
+    let map = run_traces().lock().unwrap_or_else(|e| e.into_inner());
+    map.get(run_id).and_then(|b| b.error.clone())
 }
 
 /// 自测闭环（#8 per-run）：写入一次事件到当前 run 的桶。
@@ -335,14 +353,20 @@ async fn persist_finished_trace(app: AppHandle, run_id: String) {
     .execute(&pool)
     .await;
     match r {
-        Ok(_) => tracing::info!(
-            "[events] run 轨迹已落盘：run={} events={} reply={}字符 tokens=({},{})",
-            run_id,
-            events.len(),
-            reply.chars().count(),
-            p_tok,
-            c_tok
-        ),
+        Ok(_) => {
+            // 运行台账（agent/run.rs）：标记这一轮的事件流确实归档了。
+            // 「running 行存在但 trace_persisted=0 且已非 running」= 崩了没留轨迹，
+            // 是 M0 运行列表里要单独显示的一种状态。
+            crate::agent::run::mark_trace_persisted(&app, &run_id).await;
+            tracing::info!(
+                "[events] run 轨迹已落盘：run={} events={} reply={}字符 tokens=({},{})",
+                run_id,
+                events.len(),
+                reply.chars().count(),
+                p_tok,
+                c_tok
+            );
+        }
         Err(e) => tracing::warn!("[events] run 轨迹落盘失败（run={}）：{e}", run_id),
     }
 }
@@ -447,6 +471,12 @@ pub const EVT_TASK_ERROR: &str = "agent-task-error";
 /// 实时 token 用量增量：任务运行中按累计值推送（规划后 + 每个子任务完成后各一次），
 /// 供前端顶栏「本次任务」计数卡实时跳数；与 `agent-task-done` 同构但语义独立（不触发完成态）。
 pub const EVT_TOKEN_UPDATE: &str = "agent-token-update";
+/// 运行身份广播（AgentStudio 升级 M0）：run 建档成功后立刻把 run_id 推给前端。
+///
+/// 为什么需要这一条：run_id 此前只在 Rust 内部生成（`run_agent_task` 的 `internal_rid`，
+/// 注释原话"不入 run_registry、前端不感知"），前端所有运行面板因此无法按 run 归属取数，
+/// 只能靠"正在运行会话"这种猜测路由。有了它，运行面板才谈得上跨重启复原。
+pub const EVT_RUN_STARTED: &str = "agent-run-started";
 /// 子任务产物登记：每当一个子任务成功闭环并登记文件产物即推送，
 /// 供前端「产物画廊」按步骤浏览 / 打开 / 定位 / 复制路径。
 pub const EVT_ARTIFACT_CREATED: &str = "agent-artifact-created";
@@ -704,6 +734,25 @@ pub fn emit_choice_needed(app: &AppHandle, req: &ChoiceRequest) {
 pub struct TaskDonePayload {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    /// 本轮 run 的身份（v42 新增字段，事件契约只增不改）。
+    /// 运行列表据此把行从 running 收敛到终态，不必等下一次刷新或重开 App。
+    pub run_id: String,
+}
+
+/// 运行身份广播载荷。`session_id` 显式带上而非依赖 `emit` 的归属戳——
+/// 建档发生在 spawn 之前，此时 task_local 的 run 作用域还没建立，`current_session_id()` 取不到值。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunStartedPayload<'a> {
+    pub run_id: &'a str,
+    pub agent_id: &'a str,
+    pub session_id: Option<&'a str>,
+    pub status: &'a str,
+}
+
+/// 广播"一次运行已建档"（M0 运行身份）。
+pub fn emit_run_started(app: &AppHandle, payload: &RunStartedPayload<'_>) {
+    emit(app, EVT_RUN_STARTED, payload);
 }
 
 /// 整轮任务结束。同时把真实 token 用量写入 per-run 轨迹桶（成本观测；
@@ -727,14 +776,28 @@ pub fn emit_task_done(app: &AppHandle, prompt_tokens: u64, completion_tokens: u6
         &TaskDonePayload {
             prompt_tokens,
             completion_tokens,
+            run_id: rid,
         },
     );
 }
 
 /// 整轮任务异常终止。
 pub fn emit_task_error(app: &AppHandle, message: &str) {
-    // F007：载荷从裸字符串升级为对象（sessionId 归属戳由 emit 统一盖上）。
-    emit(app, EVT_TASK_ERROR, &serde_json::json!({ "message": message }));
+    // 运行台账（agent/run.rs）终态判据：把异常记进当轮桶。同一 run 多次 emit 时
+    // 保留**首条**（第一条才是根因，后续多是收尾连锁噪音）。
+    let rid = current_run_id();
+    with_run_trace_mut(&rid, |b| {
+        if b.error.is_none() {
+            b.error = Some(message.to_string());
+        }
+    });
+    // F007：载荷从裸字符串升级为对象（sessionId 归属戳由 emit 统一盖上）；
+    // v42 起带 runId，运行列表能把出错的那一行就地收敛为终态。
+    emit(
+        app,
+        EVT_TASK_ERROR,
+        &serde_json::json!({ "message": message, "runId": rid }),
+    );
 }
 
 /// 实时 token 用量增量载荷（camelCase）。
@@ -748,6 +811,13 @@ pub struct TokenUpdatePayload {
 /// 实时 token 用量增量：任务运行中累计推送（prompt + completion）。
 /// 与 `emit_task_done` 同构，但独立事件、不触发完成态；前端据此实时更新顶栏计数卡。
 pub fn emit_token_update(app: &AppHandle, prompt_tokens: u64, completion_tokens: u64) {
+    // 运行台账：同步落进当轮桶。此前桶内 token 只在 `emit_task_done` 写一次，
+    // 崩掉/被强杀/卡在决策的 run 走不到那里 → 库里成本记 0，中断的开销全看不见。
+    let rid = current_run_id();
+    with_run_trace_mut(&rid, |b| {
+        b.prompt_tokens = prompt_tokens;
+        b.completion_tokens = completion_tokens;
+    });
     emit(
         app,
         EVT_TOKEN_UPDATE,
@@ -1405,6 +1475,7 @@ mod f017_tests {
             completion_tokens: 0,
             agent_id: None,
             session_id: None,
+            error: None,
         }
     }
 

@@ -153,4 +153,88 @@ describe('DDL 单一事实源（F019 / F020）', () => {
     expect(updater).toMatch(/ALTER TABLE agent_conversation_round ADD COLUMN segments_json/i)
     expect(updater).toMatch(/ALTER TABLE agent_squad ADD COLUMN last_scheduled_at/i)
   })
+
+  /**
+   * v42（AgentStudio 升级 M0 运行身份）：运行实体表契约。
+   *
+   * 这里**执行** SQL 而不是匹配文本——目的是抓两类真错：
+   *  ① `run.rs` / `agent-run-trace-mapper.ts` 里写的列名在 DDL 中不存在（tsc 与 cargo 都查不出）；
+   *  ② 读侧 SELECT 的列与写侧 INSERT 的列对不上（如 `trace_persisted` 拼错 → 前端恒显示"无轨迹"）。
+   * 注意：下方语句与两处代码手工同源，改列时三处一起改（`run.rs` 写侧、mapper 读侧、本用例）。
+   */
+  it('v42：agent_run 与资产快照表建表即就位，运行列表的四条读查询可执行', () => {
+    const db = buildDb()
+    for (const table of ['agent_run', 'agent_run_asset_pin']) {
+      const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>
+      expect(cols.length, `${table} 未随 init.sql 建出`).toBeGreaterThan(0)
+    }
+    const runCols = (db.prepare('PRAGMA table_info(agent_run)').all() as Array<{ name: string }>)
+      .map((c) => c.name)
+    for (const col of [
+      'status',
+      'ended_reason',
+      'trace_persisted',
+      'owner_pid',
+      'prompt_tokens',
+      'completion_tokens',
+      'agent_name',
+      'llm_model',
+      'workspace',
+    ]) {
+      expect(runCols, `agent_run 缺列 ${col}（写侧 SQL 会整条失败）`).toContain(col)
+    }
+
+    // 写侧（与 run.rs::open_run_in 同形）→ 读侧（与 mapper 同形）闭环
+    db.exec(
+      `INSERT INTO agent_run (run_id, agent_id, agent_name, session_id, round_id, workspace,
+                              llm_model, status, started_at, owner_pid, created_at)
+       VALUES ('r-1','agt-1','验收角色','s-1','round-1','E:/ws','gpt-x','running',10,4242,10)`,
+    )
+    db.exec(
+      `INSERT INTO agent_run_asset_pin (run_id, kind, ref_id, ref_name, digest)
+       VALUES ('r-1','role','agt-1',NULL,'abcd1234ef567890')`,
+    )
+
+    const listed = db
+      .prepare(
+        `SELECT * FROM agent_run WHERE agent_id = ? ORDER BY started_at DESC LIMIT 50`,
+      )
+      .all('agt-1') as Array<Record<string, unknown>>
+    expect(listed).toHaveLength(1)
+    expect(listed[0].status).toBe('running')
+    expect(listed[0].trace_persisted).toBe(0)
+
+    const pinned = db
+      .prepare(
+        `SELECT kind, ref_id, ref_name, digest FROM agent_run_asset_pin
+         WHERE run_id = ? ORDER BY kind, ref_id`,
+      )
+      .all('r-1') as Array<{ kind: string; digest: string }>
+    expect(pinned[0].kind).toBe('role')
+    expect(pinned[0].digest).toHaveLength(16)
+
+    const grouped = db
+      .prepare('SELECT status, COUNT(*) AS n FROM agent_run GROUP BY status')
+      .all() as Array<{ status: string; n: number }>
+    expect(grouped).toEqual([{ status: 'running', n: 1 }])
+  })
+
+  it('v42：updater.sql 建出的 agent_run 列集与 init.sql 完全一致', () => {
+    // 存量库走 updater.sql、新库走 init.sql，两条路建出的表必须同形，
+    // 否则升级用户会缺列（Rust INSERT 整条失败 → 运行记录对老库永远为空）。
+    const fromInit = buildDb().prepare('PRAGMA table_info(agent_run)').all()
+    const db = new DatabaseSync(':memory:')
+    for (const s of splitStatements(readFileSync(join(HERE, 'updater.sql'), 'utf8'))) {
+      try {
+        db.exec(s)
+      } catch {
+        /* 历史 ALTER 在未建表的空库上必然失败，幂等跳过即可 */
+      }
+    }
+    const fromUpdater = db.prepare('PRAGMA table_info(agent_run)').all()
+    expect(fromUpdater).toEqual(fromInit)
+    expect(db.prepare('PRAGMA table_info(agent_run_asset_pin)').all()).toEqual(
+      buildDb().prepare('PRAGMA table_info(agent_run_asset_pin)').all(),
+    )
+  })
 })

@@ -1,0 +1,568 @@
+//! 运行实体（AgentStudio 升级 M0 · 支柱一「运行身份」）。
+//!
+//! 一次运行从此是一个有身份、有状态机、可回看的对象，而不是散在内存桶里等终态才落盘的日志。
+//! 表结构见 `src/assets/sql/init.sql` 的 `agent_run` / `agent_run_asset_pin`（schema v42）。
+//!
+//! 修掉的根因（方案 §2 #2/#3/#4）：
+//!  - 旧实现只有 `agent_run_trace`，且由 `emit_task_done` 在**终态**才写盘——卡在审批、
+//!    崩溃、被强杀的运行库里一行都没有，"昨天那次卡在哪一步"物理上无法回答；
+//!  - 前端 `RunDagCanvas` / `DecisionCenter` 已在演"一次运行"，但 `runtimeStore` 里没有
+//!    runId，面板状态全在内存，切走即丢。
+//!
+//! 分工：本表是「运行的身份与状态机」（起播即建档，全程 UPDATE）；
+//! `agent_run_trace` 仍是「事件流归档」（终态才写，可能因崩溃而缺席，由 `trace_persisted` 区分）。
+//!
+//! 写侧只在本模块（引擎内部表，符合 `.workspace/.norms/backend.md` 数据访问分工）；
+//! 读侧前端经 `src/core/mapper/run-mapper.ts`。
+//!
+//! 建档失败**不打断运行**：运行身份属观测面，不能因为观测面写库失败就让用户的正事干不成。
+//! 故对外函数一律吞掉 DB 错误只记 warn（与 `events::persist_finished_trace` 同一口径）；
+//! 可测核心 `*_in` 返回 Result 供单测断言。
+
+use tauri::AppHandle;
+
+use crate::agent::types::AgentRuntimeConfig;
+
+/// 运行状态（状态机取值）。
+pub mod status {
+    pub const RUNNING: &str = "running";
+    pub const SUCCEEDED: &str = "succeeded";
+    pub const FAILED: &str = "failed";
+    pub const CANCELLED: &str = "cancelled";
+    /// 受阻：上一进程遗留的 running（进程被杀/崩溃/断电），启动清扫时收敛而来。
+    pub const BLOCKED: &str = "blocked";
+    /// 等待用户点头。M1「模式与审批」接入决策中枢后置位，M0 仅声明不产生。
+    pub const AWAITING_DECISION: &str = "awaiting_decision";
+}
+
+/// 终态原因码（可统计归因，与 `error` 的人读文本分开）。
+pub mod reason {
+    pub const DONE: &str = "done";
+    pub const USER_CANCEL: &str = "user_cancel";
+    pub const RUN_BUDGET_EXHAUSTED: &str = "run_budget_exhausted";
+    pub const PANIC: &str = "panic";
+    pub const LLM_ERROR: &str = "llm_error";
+}
+
+/// 半终态清单 SQL 片段（终态 CAS 与启动清扫共用）。
+/// 从常量拼，不让状态名在多处 SQL 字面量里各自漂移——改一个忘另一个是这类状态机最常见的 bug。
+fn semi_terminal_in_clause() -> String {
+    format!("('{}','{}')", status::RUNNING, status::AWAITING_DECISION)
+}
+
+/// 资产快照类型（`agent_run_asset_pin.kind`）。
+pub mod pin_kind {
+    pub const ROLE: &str = "role";
+    pub const SKILL: &str = "skill";
+    pub const MCP_SERVER: &str = "mcp_server";
+    pub const MCP_TOOL: &str = "mcp_tool";
+    pub const PLUGIN: &str = "plugin";
+    pub const KNOWLEDGE: &str = "knowledge";
+    pub const SERVER: &str = "server";
+}
+
+fn now_ms() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 内容摘要：SHA-256 前 16 位十六进制。
+/// M0 用它判"定义变没变"（角色正文 / 技能正文 / 插件脚本），
+/// M2 角色版本化落地后 `role` 这一行的 digest 改记版本号，语义不变（都是"钉住当时那一版"）。
+fn digest_of(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(text.as_bytes());
+    hex::encode(&h.finalize()[..8])
+}
+
+/// 起播建档入参。
+pub struct OpenRun<'a> {
+    pub run_id: &'a str,
+    pub agent_id: &'a str,
+    pub session_id: Option<&'a str>,
+    pub round_id: Option<&'a str>,
+}
+
+/// 一条资产快照。
+struct Pin {
+    kind: &'static str,
+    ref_id: String,
+    ref_name: Option<String>,
+    digest: Option<String>,
+}
+
+/// 从运行配置采集本次实际挂载的能力清单（提示与能力同源——没注册进工具面的就不钉）。
+///
+/// 注意取的是 `cfg` 而不是 `agent_*_ref` 表：配置是"这一轮真正生效"的那份，
+/// 含前端当轮启停开关（`enabled_skill_ids` / `disabled_mcp_ids` 等）过滤后的结果。
+/// 钉错源会让归因指向用户当时的数据库状态而非实际执行状态。
+fn collect_pins(cfg: &AgentRuntimeConfig) -> Vec<Pin> {
+    let mut pins = Vec::new();
+    pins.push(Pin {
+        kind: pin_kind::ROLE,
+        ref_id: cfg.agent_id.clone(),
+        ref_name: None,
+        digest: Some(digest_of(&cfg.system_prompt)),
+    });
+    for s in &cfg.skill_tools {
+        pins.push(Pin {
+            kind: pin_kind::SKILL,
+            ref_id: s.skill_id.clone(),
+            ref_name: Some(s.skill_name.clone()),
+            digest: Some(digest_of(&s.skill_markdown)),
+        });
+    }
+    // MCP 记两层：服务（连接面，端点变了就是能力变了）+ 工具（调用面）。
+    let mut server_seen: std::collections::HashSet<String> = Default::default();
+    for t in &cfg.mcp_tools {
+        if server_seen.insert(t.mcp_id.clone()) {
+            pins.push(Pin {
+                kind: pin_kind::MCP_SERVER,
+                ref_id: t.mcp_id.clone(),
+                ref_name: Some(t.endpoint_url.clone()),
+                digest: Some(digest_of(&t.protocol_type)),
+            });
+        }
+        pins.push(Pin {
+            kind: pin_kind::MCP_TOOL,
+            ref_id: t.tool_name.clone(),
+            ref_name: Some(t.description.clone()),
+            digest: None,
+        });
+    }
+    for p in &cfg.plugin_tools {
+        pins.push(Pin {
+            kind: pin_kind::PLUGIN,
+            ref_id: p.plugin_id.clone(),
+            ref_name: Some(p.name.clone()),
+            digest: Some(digest_of(&p.script_content)),
+        });
+    }
+    for kb in &cfg.kb_ids {
+        pins.push(Pin {
+            kind: pin_kind::KNOWLEDGE,
+            ref_id: kb.clone(),
+            ref_name: None,
+            digest: None,
+        });
+    }
+    for sv in &cfg.server_bindings {
+        pins.push(Pin {
+            kind: pin_kind::SERVER,
+            ref_id: sv.server_id.clone(),
+            ref_name: Some(sv.name.clone()),
+            digest: None,
+        });
+    }
+    pins
+}
+
+/// 起播建档可测核心：插入 running 行（`INSERT OR REPLACE` 让重复建档幂等——
+/// 同一 run_id 只会来自同一个入口，重放属异常，覆盖比报错更容易从库里看出来）。
+async fn open_run_in(pool: &sqlx::SqlitePool, o: &OpenRun<'_>, cfg: &AgentRuntimeConfig) -> Result<(), String> {
+    let agent_name: Option<String> = sqlx::query_scalar("SELECT name FROM agent_info WHERE id = ?")
+        .bind(o.agent_id)
+        .fetch_optional(pool)
+        .await
+        .unwrap_or(None);
+
+    sqlx::query(
+        "INSERT OR REPLACE INTO agent_run \
+         (run_id, agent_id, agent_name, session_id, round_id, workspace, llm_model, status, \
+          started_at, owner_pid, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(o.run_id)
+    .bind(o.agent_id)
+    .bind(agent_name)
+    .bind(o.session_id)
+    .bind(o.round_id)
+    .bind(cfg.workspace.as_deref())
+    .bind(if cfg.llm_model_name.is_empty() { None } else { Some(cfg.llm_model_name.as_str()) })
+    .bind(status::RUNNING)
+    .bind(now_ms())
+    .bind(std::process::id() as i64)
+    .bind(now_ms())
+    .execute(pool)
+    .await
+    .map_err(|e| format!("agent_run 建档失败：{e}"))?;
+
+    let pins = collect_pins(cfg);
+    for p in &pins {
+        sqlx::query(
+            "INSERT OR REPLACE INTO agent_run_asset_pin (run_id, kind, ref_id, ref_name, digest) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(o.run_id)
+        .bind(p.kind)
+        .bind(&p.ref_id)
+        .bind(p.ref_name.as_deref())
+        .bind(p.digest.as_deref())
+        .execute(pool)
+        .await
+        .map_err(|e| format!("agent_run_asset_pin 写入失败：{e}"))?;
+    }
+
+    tracing::info!(
+        "[agent] run: 建档 run_id={} agent_id={} 快照条数={} workspace={:?}",
+        o.run_id,
+        o.agent_id,
+        pins.len(),
+        cfg.workspace,
+    );
+    Ok(())
+}
+
+/// 起播建档（对外）：失败只 warn，不打断运行。
+pub async fn open_run(app: &AppHandle, o: &OpenRun<'_>, cfg: &AgentRuntimeConfig) {
+    let pool = match crate::agent::engine::round_compactor::get_pool(app).await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!("[agent] run: 建档跳过（取池失败）run_id={}：{e}", o.run_id);
+            return;
+        }
+    };
+    if let Err(e) = open_run_in(&pool, o, cfg).await {
+        tracing::warn!("[agent] run: {e}（run_id={}，运行继续）", o.run_id);
+    }
+}
+
+/// 运行终态判据（`run_agent_task` / `run_task_ex` 两个入口共用，避免同一判据在两处漂移）。
+///
+/// 优先级自上而下：
+///  ① 用户取消——人的意图最大，即使 `run_task` 同时报错也记 `cancelled`；
+///  ② 外层非正常退出（panic / 硬超时）——原因码由出口自己带出来，不从错误文本反推；
+///  ③ 软预算收尾（看门狗提前置 cancel，`run_task` 仍正常返回 Ok）；
+///  ④ 流水线内部已 emit task-error——`run_task` 会把 LLM 报错吞成事件后返回 Ok，
+///     只看返回值会把失败记成成功；
+///  ⑤ 成功。
+pub fn decide_terminal(
+    user_cancelled: bool,
+    outer: &Result<(), (&'static str, String)>,
+    budget_soft: bool,
+    inner_error: Option<String>,
+) -> (&'static str, &'static str, Option<String>) {
+    if user_cancelled {
+        return (status::CANCELLED, reason::USER_CANCEL, None);
+    }
+    if let Err((code, msg)) = outer {
+        return (status::FAILED, code, Some(msg.clone()));
+    }
+    if budget_soft {
+        return (
+            status::FAILED,
+            reason::RUN_BUDGET_EXHAUSTED,
+            Some("运行预算耗尽（软收尾），已停止发起新步骤".to_string()),
+        );
+    }
+    if let Some(msg) = inner_error {
+        return (status::FAILED, reason::LLM_ERROR, Some(msg));
+    }
+    (status::SUCCEEDED, reason::DONE, None)
+}
+
+/// 写终态可测核心：带半终态条件做 CAS（沿用 squad 清扫的教训 F011/#7——
+/// SELECT 与 UPDATE 之间若有别的出口已写终态，迟到写不得覆盖）。
+/// 已是终态的行返回 Ok(0)，调用方据此知道"这一轮被写过两次"。
+async fn finalize_run_in(
+    pool: &sqlx::SqlitePool,
+    run_id: &str,
+    new_status: &str,
+    ended_reason: &str,
+    error: Option<&str>,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+) -> Result<u64, String> {
+    let r = sqlx::query(&format!(
+        "UPDATE agent_run \
+         SET status = ?, ended_reason = ?, error = ?, finished_at = ?, \
+             prompt_tokens = ?, completion_tokens = ? \
+         WHERE run_id = ? AND status IN {}",
+        semi_terminal_in_clause()
+    ))
+    .bind(new_status)
+    .bind(ended_reason)
+    .bind(error)
+    .bind(now_ms())
+    .bind(prompt_tokens as i64)
+    .bind(completion_tokens as i64)
+    .bind(run_id)
+    .execute(pool)
+    .await
+    .map_err(|e| format!("agent_run 终态写入失败：{e}"))?;
+
+    tracing::info!(
+        "[agent] run: 终态 run_id={} status={} reason={} tokens={}/{} 影响行={}",
+        run_id,
+        new_status,
+        ended_reason,
+        prompt_tokens,
+        completion_tokens,
+        r.rows_affected(),
+    );
+    Ok(r.rows_affected())
+}
+
+/// 写终态（对外）：token 用量从当轮轨迹桶取（终态时桶还在，`emit_task_done` 已回填）。
+pub async fn finalize_run(app: &AppHandle, run_id: &str, new_status: &str, ended_reason: &str, error: Option<&str>) {
+    let (p, c) = crate::agent::events::run_trace_usage(run_id);
+    let Ok(pool) = crate::agent::engine::round_compactor::get_pool(app).await else {
+        tracing::warn!("[agent] run: 终态落库跳过（取池失败）run_id={run_id}");
+        return;
+    };
+    if let Err(e) = finalize_run_in(&pool, run_id, new_status, ended_reason, error, p, c).await {
+        tracing::warn!("[agent] run: {e}（run_id={run_id}）");
+    }
+}
+
+/// 事件流已归档 → 置 `trace_persisted=1`（运行行可能已终态，故不带状态条件）。
+pub async fn mark_trace_persisted(app: &AppHandle, run_id: &str) {
+    let Ok(pool) = crate::agent::engine::round_compactor::get_pool(app).await else { return };
+    let _ = sqlx::query("UPDATE agent_run SET trace_persisted = 1 WHERE run_id = ?")
+        .bind(run_id)
+        .execute(&pool)
+        .await;
+}
+
+/// 启动清扫可测核心：上一进程遗留的半终态运行收敛为 `blocked`。
+///
+/// 判"无主"的口径与 v41 小分队会话清扫一致：
+///  - owner_pid 为空或异 PID → 无主，清扫；
+///  - owner_pid 为本进程 → 启动竞态下可能有在跑的 run，绝不触碰。
+/// 单条 UPDATE 自带 `status IN (半终态)` 条件，与并发终态写互斥。
+async fn sweep_orphan_runs_in(pool: &sqlx::SqlitePool) -> usize {
+    let my_pid = std::process::id() as i64;
+    let clause = semi_terminal_in_clause();
+    let primary = sqlx::query(&format!(
+        "UPDATE agent_run \
+         SET status = ?, ended_reason = 'orphaned', finished_at = ? \
+         WHERE status IN {clause} AND (owner_pid IS NULL OR owner_pid <> ?)",
+    ))
+    .bind(status::BLOCKED)
+    .bind(now_ms())
+    .bind(my_pid)
+    .execute(pool)
+    .await;
+    match primary {
+        Ok(v) => v.rows_affected() as usize,
+        // owner_pid 列缺失（升级后首个启动序列里本清扫可能先于前端建列）→ 退回无列语义。
+        // 该窗口内本进程尚无 run 建档，无条件清扫安全。
+        Err(_) => sqlx::query(&format!(
+            "UPDATE agent_run SET status = ?, ended_reason = 'orphaned', finished_at = ? \
+             WHERE status IN {clause}",
+        ))
+        .bind(status::BLOCKED)
+        .bind(now_ms())
+        .execute(pool)
+        .await
+        .map(|v| v.rows_affected() as usize)
+        .unwrap_or(0),
+    }
+}
+
+/// 启动清扫（对外）：把上一进程遗留的 running 收敛为 `blocked`。
+/// 这是"中断"这一状态能被看见的唯一途径——否则库里会永远留着一堆假装在跑的行。
+pub async fn sweep_orphan_runs(app: &AppHandle) -> usize {
+    let Ok(pool) = crate::agent::engine::round_compactor::get_pool(app).await else {
+        return 0;
+    };
+    let n = sweep_orphan_runs_in(&pool).await;
+    if n > 0 {
+        tracing::info!("[agent] run: 启动清扫将 {n} 条遗留 running 收敛为 blocked");
+    }
+    n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::Row;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use std::str::FromStr;
+
+    async fn pool_with_tables() -> sqlx::SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::from_str("sqlite::memory:").unwrap())
+            .await
+            .unwrap();
+        for ddl in [
+            "CREATE TABLE agent_run (run_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, \
+             agent_name TEXT, session_id TEXT, round_id TEXT, workspace TEXT, llm_model TEXT, \
+             status TEXT NOT NULL, ended_reason TEXT, error TEXT, started_at INTEGER NOT NULL, \
+             finished_at INTEGER, prompt_tokens INTEGER NOT NULL DEFAULT 0, \
+             completion_tokens INTEGER NOT NULL DEFAULT 0, trace_persisted INTEGER NOT NULL DEFAULT 0, \
+             owner_pid INTEGER, created_at INTEGER NOT NULL)",
+            "CREATE TABLE agent_run_asset_pin (run_id TEXT NOT NULL, kind TEXT NOT NULL, \
+             ref_id TEXT NOT NULL, ref_name TEXT, digest TEXT, PRIMARY KEY (run_id, kind, ref_id))",
+            "CREATE TABLE agent_info (id TEXT PRIMARY KEY, name TEXT NOT NULL)",
+        ] {
+            sqlx::query(ddl).execute(&pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO agent_info (id, name) VALUES ('agt-1','测试角色')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool
+    }
+
+    fn cfg(prompt: &str) -> AgentRuntimeConfig {
+        AgentRuntimeConfig {
+            agent_id: "agt-1".into(),
+            system_prompt: prompt.into(),
+            llm_model_name: "gpt-test".into(),
+            workspace: Some("E:/tmp/ws".into()),
+            ..Default::default()
+        }
+    }
+
+    async fn role_digest(pool: &sqlx::SqlitePool, rid: &str) -> String {
+        sqlx::query_scalar::<_, String>(
+            "SELECT digest FROM agent_run_asset_pin WHERE run_id=? AND kind='role'",
+        )
+        .bind(rid)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn insert_run_row(pool: &sqlx::SqlitePool, rid: &str, st: &str, pid: Option<i64>) {
+        sqlx::query(
+            "INSERT INTO agent_run (run_id, agent_id, status, started_at, owner_pid, created_at) \
+             VALUES (?, 'agt-1', ?, 1, ?, 1)",
+        )
+        .bind(rid)
+        .bind(st)
+        .bind(pid)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn status_of(pool: &sqlx::SqlitePool, rid: &str) -> String {
+        sqlx::query_scalar::<_, String>("SELECT status FROM agent_run WHERE run_id=?")
+            .bind(rid)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn open_run_inserts_running_row_with_ownership() {
+        let pool = pool_with_tables().await;
+        let cfgv = cfg("你是测试角色");
+        open_run_in(
+            &pool,
+            &OpenRun { run_id: "r-1", agent_id: "agt-1", session_id: Some("s-1"), round_id: Some("round-1") },
+            &cfgv,
+        )
+        .await
+        .unwrap();
+
+        let row = sqlx::query("SELECT status, agent_name, llm_model, owner_pid, session_id FROM agent_run WHERE run_id='r-1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(row.try_get::<String, _>("status").unwrap(), status::RUNNING);
+        assert_eq!(row.try_get::<String, _>("agent_name").unwrap(), "测试角色");
+        assert_eq!(row.try_get::<String, _>("llm_model").unwrap(), "gpt-test");
+        assert_eq!(row.try_get::<i64, _>("owner_pid").unwrap(), std::process::id() as i64);
+        assert_eq!(row.try_get::<Option<String>, _>("session_id").unwrap().unwrap(), "s-1");
+    }
+
+    #[tokio::test]
+    async fn role_prompt_change_changes_pinned_digest() {
+        let pool = pool_with_tables().await;
+        for (rid, prompt) in [("r-a", "版本一"), ("r-b", "版本二")] {
+            open_run_in(
+                &pool,
+                &OpenRun { run_id: rid, agent_id: "agt-1", session_id: None, round_id: None },
+                &cfg(prompt),
+            )
+            .await
+            .unwrap();
+        }
+        let da = role_digest(&pool, "r-a").await;
+        let db = role_digest(&pool, "r-b").await;
+        assert_ne!(da, db, "同一角色两次运行摘要不同 ⇒ 正文变了就该看出来");
+        assert_eq!(da.len(), 16);
+    }
+
+    #[tokio::test]
+    async fn terminal_write_is_cas_guarded() {
+        let pool = pool_with_tables().await;
+        let cfgv = cfg("x");
+        open_run_in(
+            &pool,
+            &OpenRun { run_id: "r-2", agent_id: "agt-1", session_id: None, round_id: None },
+            &cfgv,
+        )
+        .await
+        .unwrap();
+
+        let first = finalize_run_in(&pool, "r-2", status::SUCCEEDED, reason::DONE, None, 120, 45).await.unwrap();
+        assert_eq!(first, 1);
+        // 取消出口后到（真实场景：软超时看门狗与 run_task 返回竞争）——不能把 succeeded 改成 cancelled。
+        let second = finalize_run_in(&pool, "r-2", status::CANCELLED, reason::USER_CANCEL, None, 0, 0).await.unwrap();
+        assert_eq!(second, 0, "终态一经落定不可被迟到写改写");
+
+        let row = sqlx::query("SELECT status, ended_reason, prompt_tokens, finished_at FROM agent_run WHERE run_id='r-2'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(row.try_get::<String, _>("status").unwrap(), status::SUCCEEDED);
+        assert_eq!(row.try_get::<String, _>("ended_reason").unwrap(), reason::DONE);
+        assert_eq!(row.try_get::<i64, _>("prompt_tokens").unwrap(), 120);
+        assert!(row.try_get::<Option<i64>, _>("finished_at").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn decide_terminal_priority_order() {
+        // ① 用户取消：即使同时有 panic，也记 cancelled（人的意图最大）。
+        let outer_panic: Result<(), (&'static str, String)> =
+            Err((reason::PANIC, "运行内部异常退出（panic）".into()));
+        assert_eq!(
+            decide_terminal(true, &outer_panic, false, Some("x".into())).0,
+            status::CANCELLED
+        );
+        // ② 外层非正常退出优先于软预算与内部错误。
+        let d = decide_terminal(false, &outer_panic, true, Some("y".into()));
+        assert_eq!((d.0.as_ref(), d.1.as_ref()), (status::FAILED, reason::PANIC));
+        // ④ run_task 返回 Ok 但流水线内部已 emit task-error ⇒ 不能记成功。
+        let d = decide_terminal(false, &Ok(()), false, Some("LLM 429".into()));
+        assert_eq!((d.0.as_ref(), d.1.as_ref()), (status::FAILED, reason::LLM_ERROR));
+        assert_eq!(d.2.as_deref(), Some("LLM 429"));
+        // ③ 软预算收尾。
+        assert_eq!(
+            decide_terminal(false, &Ok(()), true, None).1,
+            reason::RUN_BUDGET_EXHAUSTED
+        );
+        // ⑤ 全绿。
+        let d = decide_terminal(false, &Ok(()), false, None);
+        assert_eq!((d.0.as_ref(), d.1.as_ref()), (status::SUCCEEDED, reason::DONE));
+    }
+
+    #[tokio::test]
+    async fn sweep_only_converges_orphaned_rows() {
+        let pool = pool_with_tables().await;
+        let my = std::process::id() as i64;
+        insert_run_row(&pool, "live", status::RUNNING, Some(my)).await; // 本进程在跑
+        insert_run_row(&pool, "dead", status::RUNNING, Some(my + 9999)).await; // 上一进程遗留
+        insert_run_row(&pool, "nopid", status::RUNNING, None).await; // 列缺失期写入
+        insert_run_row(&pool, "done", status::SUCCEEDED, Some(my + 9999)).await; // 已终态
+        insert_run_row(&pool, "wait", status::AWAITING_DECISION, Some(my + 9999)).await;
+
+        let n = sweep_orphan_runs_in(&pool).await;
+        assert_eq!(n, 3, "无主 running ×2 + 卡决策 ×1 = 3");
+
+        assert_eq!(status_of(&pool, "live").await, status::RUNNING, "本进程在跑的 run 绝不被清扫");
+        assert_eq!(status_of(&pool, "dead").await, status::BLOCKED);
+        assert_eq!(status_of(&pool, "nopid").await, status::BLOCKED);
+        assert_eq!(status_of(&pool, "wait").await, status::BLOCKED);
+        assert_eq!(status_of(&pool, "done").await, status::SUCCEEDED, "已终态不重写");
+    }
+}

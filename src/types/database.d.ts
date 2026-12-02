@@ -558,3 +558,64 @@ export interface ServerHostRow {
   created_at: number
   updated_at: number
 }
+
+/**
+ * 运行状态（agent_run.status）状态机取值。
+ * M0 落地前四个；`awaiting_decision` 由 M1「模式与审批」接入决策中枢后置位。
+ * 语义见 .workspace/.future/AgentStudio升级/AgentStudio升级方案-v1.md §3 支柱一。
+ */
+export type AgentRunStatus =
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled'
+  | 'blocked'
+  | 'awaiting_decision'
+
+/**
+ * 运行终态原因码（agent_run.ended_reason）。与 error（人读文本）分开：
+ * 前者可统计归因，后者只展示。
+ */
+export type AgentRunEndedReason =
+  | 'done'
+  | 'user_cancel'
+  | 'run_budget_exhausted'
+  | 'panic'
+  | 'llm_error'
+  /** 上一进程遗留的 running（进程被杀/崩溃/断电），启动清扫置位，终态由 blocked 承载。 */
+  | 'orphaned'
+
+/** 运行实体表（agent_run）行映射。一次运行的身份与状态机，起播即建档。 */
+export interface AgentRunRow {
+  run_id: string
+  agent_id: string
+  /** 名称快照：agent_info 改名或删除后历史列表仍可读。 */
+  agent_name: string | null
+  session_id: string | null
+  round_id: string | null
+  workspace: string | null
+  llm_model: string | null
+  status: AgentRunStatus
+  ended_reason: AgentRunEndedReason | null
+  error: string | null
+  started_at: number
+  finished_at: number | null
+  prompt_tokens: number
+  completion_tokens: number
+  /** 事件流是否已归档进 agent_run_trace；0 且非 running ⇒ 崩了没留轨迹。 */
+  trace_persisted: number
+  created_at: number
+}
+
+/**
+ * 运行资产快照表（agent_run_asset_pin）行映射。
+ * 钉住「这次到底用了哪些能力」，是 M2 角色版本化与归因的数据底座。
+ * digest：M0 为角色正文 SHA-256 前 16 位，M2 起改记版本号。
+ */
+export interface AgentRunAssetPinRow {
+  run_id: string
+  kind: 'role' | 'skill' | 'mcp_server' | 'mcp_tool' | 'plugin' | 'knowledge' | 'server' | string
+  ref_id: string
+  ref_name: string | null
+  digest: string | null
+}

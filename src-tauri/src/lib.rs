@@ -118,6 +118,9 @@ pub fn run() {
                 if swept > 0 {
                     tracing::info!("[startup] 小分队半终态清扫：{swept} 个会话收敛为 failed");
                 }
+                // M0 运行身份（AgentStudio 升级）：上一进程遗留的 running 收敛为 blocked。
+                // 没有这一步，库里会永远留着一堆"假装还在跑"的行，运行列表的「中断」状态也就无从显示。
+                agent::run::sweep_orphan_runs(&handle).await;
                 // 拉起小分队定时调度器与 API 触发服务（二者均依赖数据库就绪）。
                 agent::squad::squad_scheduler::start_scheduler(handle.clone());
                 agent::squad::squad_api_server::start_api_server(handle.clone());

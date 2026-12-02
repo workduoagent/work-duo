@@ -695,3 +695,44 @@ CREATE TABLE IF NOT EXISTS fs_scope_grant
 -- 启动清扫只收敛「无主」半终态会话（owner_pid 为空 / 异 PID / 本进程但无存活协程登记），
 -- 本进程活跃会话绝不清扫（SQUAD_CANCELS 为真相源），防清扫误杀在跑协作。
 ALTER TABLE agent_squad_session ADD COLUMN owner_pid INTEGER;
+
+-- ---------- v42：AgentStudio 升级 M0——运行实体与资产快照 ----------
+-- 背景见 .workspace/.future/AgentStudio升级/AgentStudio升级方案-v1.md §3 支柱一。
+-- 旧实现只有"终态才归档"的事件流（agent_run_trace），没有"一次运行"的身份：
+-- 卡在审批 / 崩溃 / 被强杀的运行库里零记录，运行状态无处挂账。
+-- 本表建的是身份与状态机（起播即插行，全程 UPDATE），trace 表仍是事件流归档。
+CREATE TABLE IF NOT EXISTS agent_run
+(
+    run_id            TEXT    PRIMARY KEY,
+    agent_id          TEXT    NOT NULL,
+    agent_name        TEXT,
+    session_id        TEXT,
+    round_id          TEXT,
+    workspace         TEXT,
+    llm_model         TEXT,
+    status            TEXT    NOT NULL,
+    ended_reason      TEXT,
+    error             TEXT,
+    started_at        INTEGER NOT NULL,
+    finished_at       INTEGER,
+    prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    trace_persisted   INTEGER NOT NULL DEFAULT 0,
+    owner_pid         INTEGER,
+    created_at        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_run_agent ON agent_run (agent_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_run_session ON agent_run (session_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_run_status ON agent_run (status, started_at DESC);
+
+-- 运行时资产快照：钉住"这次用了哪些能力"，为 M2 角色版本化提供挂靠点。
+CREATE TABLE IF NOT EXISTS agent_run_asset_pin
+(
+    run_id   TEXT    NOT NULL,
+    kind     TEXT    NOT NULL,
+    ref_id   TEXT    NOT NULL,
+    ref_name TEXT,
+    digest   TEXT,
+    PRIMARY KEY (run_id, kind, ref_id)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_run_asset_pin_ref ON agent_run_asset_pin (kind, ref_id);

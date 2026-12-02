@@ -200,6 +200,29 @@ pub async fn run_agent_task(
         Some(input.agent_id.clone()),
         input.session_id.clone(),
     );
+    // M0 运行身份：起播即建档（旧行为是终态才落 agent_run_trace，卡住/崩掉的运行库里零记录）。
+    // 放在 spawn 之前——连 spawn 都没起来的情况也要留下一行，否则"点了没反应"无从查起。
+    crate::agent::run::open_run(
+        &app,
+        &crate::agent::run::OpenRun {
+            run_id: &internal_rid,
+            agent_id: &input.agent_id,
+            session_id: input.session_id.as_deref(),
+            round_id: input.round_id.as_deref(),
+        },
+        &cfg,
+    )
+    .await;
+    // 把 run_id 告知前端：此前它是 Rust 私有量（"前端不感知"），运行面板无从按 run 归属取数。
+    events::emit_run_started(
+        &app,
+        &events::RunStartedPayload {
+            run_id: &internal_rid,
+            agent_id: &input.agent_id,
+            session_id: input.session_id.as_deref(),
+            status: crate::agent::run::status::RUNNING,
+        },
+    );
     tauri::async_runtime::spawn(async move {
         let _running_guard = running_guard;
         // #8 per-run：当前任务的所有 emit 点经 task_local 落到 internal_rid 桶，并发 run 互不串台。
@@ -233,13 +256,20 @@ pub async fn run_agent_task(
                     rt2.run_task(&app2, cfg, prompt, plan_override, pre_completed, initial_context, &ts_inner).await
                 })
             };
-            let run_outcome: Result<(), String> = match tokio::time::timeout(run_limit, &mut run_handle).await {
+            // 终态原因随错误一起带出——不从错误文本里反推原因码（关键词判据正是本期要治的病）。
+            let run_outcome: Result<(), (&'static str, String)> = match tokio::time::timeout(run_limit, &mut run_handle).await {
                 Ok(Ok(())) => Ok(()),
-                Ok(Err(join)) => Err(format!("运行内部异常退出（panic）：{join}")),
+                Ok(Err(join)) => Err((
+                    crate::agent::run::reason::PANIC,
+                    format!("运行内部异常退出（panic）：{join}"),
+                )),
                 Err(_) => {
                     // 保持既有硬超时语义：到点显式 abort 内层任务（若放弃 handle，任务会脱管续跑）。
                     run_handle.abort();
-                    Err(format!("运行总时长超时（{}s），已强制终止", run_limit.as_secs()))
+                    Err((
+                        crate::agent::run::reason::RUN_BUDGET_EXHAUSTED,
+                        format!("运行总时长超时（{}s），已强制终止", run_limit.as_secs()),
+                    ))
                 }
             };
             if let Some(h) = watchdog {
@@ -254,7 +284,7 @@ pub async fn run_agent_task(
             }
             match &run_outcome {
                 Ok(()) => {}
-                Err(reason) => {
+                Err((_code, reason)) => {
                     tracing::warn!(
                         "[agent] run_agent_task: run 非正常退出（{reason}）——强制终态，释放运行锁"
                     );
@@ -287,6 +317,23 @@ pub async fn run_agent_task(
                         "运行预算耗尽，已保留已产出文件；可加大 WD_RUN_MAX_SECS 或拆分任务后续跑",
                     );
                 }
+            }
+            // M0 运行身份：写终态（判据与 run_task_ex 共用 run::decide_terminal，避免两处漂移）。
+            {
+                let (st, rs, err_text) = crate::agent::run::decide_terminal(
+                    ts_shared.cancel_requested.load(Ordering::SeqCst),
+                    &run_outcome,
+                    budget_soft.load(Ordering::SeqCst),
+                    crate::agent::events::run_trace_error(&internal_rid),
+                );
+                crate::agent::run::finalize_run(
+                    &app_clone,
+                    &internal_rid,
+                    st,
+                    rs,
+                    err_text.as_deref(),
+                )
+                .await;
             }
             tracing::info!("[agent] run_agent_task 后台任务 run_task 结束");
         })
@@ -364,10 +411,35 @@ pub async fn run_task_ex(
     let initial_context = input.initial_context.clone().unwrap_or_default();
     let reg = runtime.run_registry.clone();
     let rid = run_id.clone();
+    // 运行台账专用副本：内层 async move 需要按 move 取 run_id，而外层收尾还要用 `rid`
+    // 更新 run_registry，故给内层单独一份，避免"borrow of moved value"。
+    let rid_ledger = rid.clone();
 
     events::reset_trace(&rid); // #8 per-run：重置该 run 的轨迹桶
     // 台账 D4：同上——归属上下文注入（run_task_ex / MCP 链路）。
     events::set_trace_context(&rid, Some(cfg.agent_id.clone()), cfg.session_id.clone());
+    // M0 运行身份：MCP / 外部驱动链路同样起播建档（两条入口共用一张表，
+    // 否则外部驱动的 run 在运行列表里是隐形的——通道不对等就是这么来的）。
+    crate::agent::run::open_run(
+        &app,
+        &crate::agent::run::OpenRun {
+            run_id: &rid,
+            agent_id: &cfg.agent_id,
+            session_id: cfg.session_id.as_deref(),
+            round_id: cfg.round_id.as_deref(),
+        },
+        &cfg,
+    )
+    .await;
+    events::emit_run_started(
+        &app,
+        &events::RunStartedPayload {
+            run_id: &rid,
+            agent_id: &cfg.agent_id,
+            session_id: cfg.session_id.as_deref(),
+            status: crate::agent::run::status::RUNNING,
+        },
+    );
     // 超时/取消/预算标志（P0-1+P1-2，2026-09-23）：registry 终态区分 done / error / cancelled，
     // 且非正常终态必须带结构化 error（否则观测上分不清「正常完成/被终止/被取消」，违反支柱③）。
     let timed_out = std::sync::Arc::new(AtomicBool::new(false));
@@ -409,13 +481,20 @@ pub async fn run_task_ex(
                     .await
                 })
             };
-            let run_outcome: Result<(), String> = match tokio::time::timeout(run_limit, &mut run_handle).await {
+            // 终态原因随错误一起带出（同 run_agent_task，不从错误文本反推原因码）。
+            let run_outcome: Result<(), (&'static str, String)> = match tokio::time::timeout(run_limit, &mut run_handle).await {
                 Ok(Ok(())) => Ok(()),
-                Ok(Err(join)) => Err(format!("运行内部异常退出（panic）：{join}")),
+                Ok(Err(join)) => Err((
+                    crate::agent::run::reason::PANIC,
+                    format!("运行内部异常退出（panic）：{join}"),
+                )),
                 Err(_) => {
                     // 保持既有硬超时语义：到点显式 abort 内层任务（若放弃 handle，任务会脱管续跑）。
                     run_handle.abort();
-                    Err(format!("运行总时长超时（{}s），已强制终止", run_limit.as_secs()))
+                    Err((
+                        crate::agent::run::reason::RUN_BUDGET_EXHAUSTED,
+                        format!("运行总时长超时（{}s），已强制终止", run_limit.as_secs()),
+                    ))
                 }
             };
             if let Some(h) = watchdog {
@@ -423,7 +502,7 @@ pub async fn run_task_ex(
             }
             match &run_outcome {
                 Ok(()) => {}
-                Err(reason) => {
+                Err((_code, reason)) => {
                     to_flag.store(true, Ordering::Relaxed);
                     tracing::warn!(
                         "[agent] run_task_ex: run 非正常退出（{reason}）——强制终态，释放运行锁"
@@ -457,6 +536,16 @@ pub async fn run_task_ex(
                         "运行预算耗尽，已保留已产出文件；可加大 WD_RUN_MAX_SECS 或拆分任务后续跑",
                     );
                 }
+            }
+            // M0 运行身份：写终态（判据与 run_agent_task 共用 run::decide_terminal）。
+            {
+                let (st, rs, err_text) = crate::agent::run::decide_terminal(
+                    cancel_in.load(Ordering::SeqCst),
+                    &run_outcome,
+                    budget_soft.load(Ordering::SeqCst),
+                    crate::agent::events::run_trace_error(&rid_ledger),
+                );
+                crate::agent::run::finalize_run(&app_clone, &rid_ledger, st, rs, err_text.as_deref()).await;
             }
         })
         .await;
