@@ -321,6 +321,41 @@ MCP 族接入档位声明后该计数会跳出来，届时按服务器逐个补�
 档位→闸映射表、14 个可无参构造工具的"档位与现行闸关系"逐个断言，
 不一致的必须是测试里点名承认的故意项）。
 
+### M1-2 落地实况（2026-12-02 19:1x–19:4x，四档模式接判定）
+
+**判定收口到一个纯函数**：`agent/hitl/gate.rs::decide(mode, effect, tool) -> Execute | Ask(理由) | Refuse(理由)`。
+矩阵见该文件头注释；`tool_round.rs` 的主闸改为读它，**`auto_tool_exec_mode` 不再参与判定**，
+`check_permission` 只剩 `simple_chat` 的工具筛选与对账用途（M1-3 删）。
+
+| 改动 | 说明 |
+|---|---|
+| 模式存储 | `agent_info.run_mode`（schema v44），默认 `controlled`；存量库按旧布尔回填：`auto_tool_exec_mode=1 → workspace_auto`，避免升级前后"写文件要不要弹审批"突变 |
+| 意图收紧 | 原"高风险覆盖 auto_tool_exec_mode"改为"高风险或需审批 → 模式最宽只到 controlled"。功能没丢，只是换了载体 |
+| 向导 | 「外部资源自动执行」开关**删除**（它已不再驱动任何判定，留着就是一条没人消费的死配置）；换成四档「运行模式」分段选择 |
+| 审批卡文案 | 直接带判定理由（"X 会离开本机…默认档需要你点头"），不再用模板句 |
+
+**真机验证两轮**（角色=产品经理，工作区=临时目录，验后已清理）：
+
+| 档 | 请求 | 结果 |
+|---|---|---|
+| controlled | 在工作区写一个文件 | **零审批弹卡**（日志 `agent-awaiting-approval` 命中 0 次），文件真实落盘、内容逐字一致；台账 `succeeded / done / 12702 token` |
+| plan_only | 同样写文件 | 写入被拒，模型收到原因「当前处于只读规划模式，写入操作未执行」，改为回报计划请求确认；文件**没有**被创建 |
+
+第二轮还顺带验出恢复门禁在起作用：校验器发现产物缺失 → 挂 `recovery`（tier A，带 19 个原生工具的工具栈快照），
+经 `agent_submit_recovery_decision(skip)` 放行后收口。
+
+### 本轮新发现的两个缺口（记入 M1-3）
+
+1. **封版机制的缺口（我自己踩出来的）**：我把 `SCHEMA_VERSION` 与 updater.sql 的语句分两次保存，
+   第一次保存触发整页重载 → `updateTables` 重放**当时还没有该语句**的 updater.sql 并封版；
+   第二次保存后 `current === target` 直接早退，ALTER 永远不再执行。
+   结果库里 `user_version=43` 而 `agent_info` 没有 `run_mode` 列，角色保存会报 `no such column`。
+   本轮以 v44 补做（两条语句幂等，新库走 duplicate column 安全跳过）。
+   **根治方向**：封版键除版本号外加 updater.sql 内容指纹，内容变了就重放。
+2. **被跳过步骤不影响终态**：plan_only 那轮步骤被 skip，运行仍记 `succeeded / done`。
+   终态判据必须把"有步骤未真正完成"算进去（`blocked` 或带 skipped 计数的 succeeded），
+   否则台账会把"没干成"记成"干成了"。
+
 ### M0 拆解（施工面）
 
 1. `init.sql` 建 `agent_run` / `agent_run_asset_pin`，`SCHEMA_VERSION` 41 → 42
