@@ -399,3 +399,62 @@ error       = 步骤 1「创建终态验证文件」失败后被跳过，未真�
    读侧 SQL 归前端 mapper（`agent-run-trace-mapper.ts`），无需新增 Tauri 命令
 7. 前端：`runtimeStore` 接 runId、运行记录页
 8. 自检：`cargo check`、`cargo test`、`typecheck`、`eslint`、`vitest`（含 ddl-contract）
+
+## 附录 A：M1-3 ③ 施工图（供冷接手，行号基准 = 提交 4d82ee5）
+
+> 行号会漂。**动手前必须回读函数体确认**（`.workspace/README.md` 第 5 条纪律：
+> 文档对"已做/未做"的陈述本身也可能是错的）。本附录只回答"要动哪几处、按什么顺序"。
+
+### 铁律：先立后破
+
+三份词表今天承担的不只是"要不要审批"，还有**目标级保护**（`.env`、`.github/workflows`、
+`package-lock.json`、系统路径）。主闸已换成 `hitl/gate.rs::decide(模式 × 档位)`，
+但档位只看能力、不看现场。**词表必须先被"参数级升档"顶上，才能删**；
+先删词表 = 让 `write_file(.env)` 在受控档静默通过。
+
+### 第 1 步：参数级升档（新代码，不改现有判定）
+
+- 落点：`hitl/gate.rs` 加 `escalate(effect, targets, workspace) -> Option<String>`，
+  返回升档原因；`decide()` 之后由调用方叠加。
+- 目标提取复用现成的 `policy::edge_targets(edge, &args)`（已在 `tool_round.rs` 调用），
+  **不要再造第四份取参逻辑**。
+- 判据按"路径归一化后落在哪"而不是"文本里有没有危险词"：
+  ① 越出 workspace 根；② 命中受保护文件名集合（`.env*`、`*.lock`、`Cargo.toml`、
+  `package.json`、`.git/`、CI 配置）；③ 命中 OS 敏感目录。
+- 必做单测：`write_file(.env)` 在受控档必须升档；`write_file(src/a.ts)` 不升档。
+  这两条是这一步的验收，缺一条就不算完。
+
+### 第 2 步：删三份词表
+
+| 词表 | 位置 | 处置 |
+|---|---|---|
+| 计划敏感词 | `hitl/plan_approval.rs::plan_requires_approval`（约 :131-197，`RISK_TOKENS`）| 整函数删除；计划门禁改为"模式=只读规划时必须点头"，其余模式交给第 1 步的逐工具判定 |
+| 恢复分档词表 | `hitl/recovery.rs::classify_tier`（约 :84-124，`RISK`）| 保留 `attempts >= 2` 这条自动升档，删关键词匹配；tier B 改由第 1 步的升档原因驱动 |
+| 边危险信号 | `engine/policy.rs::EdgeOp` + `evaluate_edge` 调用（`tool_round.rs` 约 :245-288）| 与第 1 步合并成一条判定链，删掉 `plan_auto_approve_mode == "never"` 那个"只留痕不置 sensitive"的旁路 |
+
+### 第 3 步：超时 = 拒绝并停这一步
+
+- 现状：`tool_round.rs` 三处审批 `timeout(...)` 的 `Err(_)`（超时）与 `Ok(Err)`（通道断）
+  都收敛成 `ApprovalOutcome::Skip`，与"用户主动跳过"不可区分；Skip 分支现已打
+  `mark_run_degraded`（提交 20a3f1c），但语义仍混着。
+- 改法：`ApprovalOutcome` 加 `Timeout`；`Skip` 与 `Timeout` 的降级原因分开写，
+  `Timeout` 额外置步骤终态。编译器会列出所有 match 点（现约 15 处），照单处理即可。
+
+### 第 4 步：撤销"记住授权"三套
+
+| 机制 | 位置 | 为什么撤 |
+|---|---|---|
+| 成员同工具记忆 | `hitl/approval.rs` `SQUAD_MEMBER_REMEMBER`（约 :65）+ `member_remember_key`（约 :69-71）| 键是 `小分队|成员|工具名`，**不含参数**：批准一次 `ls` 后 TTL 内该成员任意命令自动过 |
+| 本地授权集 | `engine/runtime.rs` 状态束里的 `approval_grants` + `policy` 的 grant_key | 同上，按名字放行整类命令 |
+| 服务器授权记忆 | `host_grant` 表的记忆分支（`agent_info.allow_grant_memory` 驱动）| 同上 |
+
+替代方案不是"扩大记忆"而是"缩小审批范围"：工作区内写已在受控档免审（M1-2），
+剩下的都是真越界，该问就该问。三套机制删除后，`cancel_all` 漏清全局表、
+取消语义四分裂（Approve/Skip 混发）这些派生 bug 一并消失。
+
+### 收尾必查
+
+- `grep -rn "RISK_TOKENS\|RISK:\|member_remember_key\|approval_grants" src-tauri/src` 应为 0 命中；
+- 运行记录页四档各跑一遍：规划档零写入、受控档写文件不弹卡但 `.env` 弹、
+  自治档放行命令、完全权限档出网不弹；
+- `cargo test --lib` / `vitest` / `tsc` / `cargo check` 零告警。
