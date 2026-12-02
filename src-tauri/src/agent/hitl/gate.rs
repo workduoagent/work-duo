@@ -151,7 +151,7 @@ pub fn escalate(
     let hit = crate::agent::engine::policy::evaluate_edge(edge, &targets, workspace)?;
     Some(Escalation {
         reason: format!(
-            "{tool} 的目标 {} 命中受保护信号 [{}:{}]；模式「{}」按能力本来放行这一步，但现场越界，需要你点头",
+            "{tool} 的目标 {} 命中受保护信号 [{}:{}]。模式「{}」按能力放行这一档的动作，但这一次要你点头",
             hit.target, hit.category, hit.pattern, mode.label()
         ),
         grant_key: hit.grant_key(),
