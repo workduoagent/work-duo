@@ -69,6 +69,36 @@ const parseSchemaVersion = (): number | null => {
   return m ? Number(m[1]) : null
 }
 
+/**
+ * updater.sql 的内容指纹（FNV-1a，非加密——只需要"内容变了就能看出来"）。
+ *
+ * 为什么光有版本号不够（2026-12-02 实锤）：v43 那次把 `SCHEMA_VERSION` 与 updater.sql 的
+ * 语句分两次保存，第一次保存触发整页重载 → 重放**当时还没有该语句**的脚本并封版 43；
+ * 第二次保存写进 ALTER 后，`current === target` 直接早退，ALTER 永远不会执行。
+ * 结果库里 user_version=43 而表没有那一列，角色保存报 `no such column`。
+ * 版本号封的是"跑过 updater.sql"，不是"跑过这份内容的 updater.sql"——本指纹补的就是这一格。
+ */
+const fnv1a = (s: string): string => {
+  let h = 0x811c9dc5
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i)
+    h = Math.imul(h, 0x01000193) >>> 0
+  }
+  return h.toString(16).padStart(8, '0')
+}
+
+/** 读取已封存的 updater.sql 指纹；读不到（老库/首次）按 null 处理 → 触发一次幂等重放。 */
+const readStoredFingerprint = async (db: Database): Promise<string | null> => {
+  try {
+    const rows = await db.select<{ value: string | null }[]>(
+      "SELECT value FROM app_config WHERE key = 'updater_fingerprint'",
+    )
+    return rows?.[0]?.value ?? null
+  } catch {
+    return null
+  }
+}
+
 /** 读取当前库的 PRAGMA user_version；读取失败按 0 处理（走全量重放兜底）。 */
 const readUserVersion = async (db: Database): Promise<number> => {
   try {
@@ -93,6 +123,7 @@ export const updateTables = async (db: Database): Promise<void> => {
 
   const target = parseSchemaVersion()
   const current = await readUserVersion(db)
+  const fingerprint = fnv1a(updateSqlScript)
 
   if (target != null && current > target) {
     // 半升级检测：库 schema 比当前应用预期新（用户降级 App / 多设备混用）。
@@ -103,7 +134,14 @@ export const updateTables = async (db: Database): Promise<void> => {
     return
   }
   if (target != null && current === target) {
-    return // 已封版：schema 与 init.sql 一致，无需重放
+    // 版本号相同还要看内容指纹：一致才认定"这份脚本已经跑过"，否则重放一次
+    // （脚本语句全幂等，重复执行只会走 duplicate column / already exists 安全跳过）。
+    if ((await readStoredFingerprint(db)) === fingerprint) {
+      return // 已封版且脚本内容未变：无需重放
+    }
+    console.warn(
+      `[SqlService] schema 版本 v${current} 已封但 updater.sql 内容已变，重放一次以补齐缺失的 DDL`,
+    )
   }
 
   const statements = splitSqlStatements(updateSqlScript)
@@ -134,7 +172,12 @@ export const updateTables = async (db: Database): Promise<void> => {
   }
   if (failed === 0) {
     await db.execute(`PRAGMA user_version = ${target}`)
-    console.info(`[SqlService] 数据库 schema 已迁移至 v${target}`)
+    // 版本号与内容指纹同批封存：只封版本号就是上面那个坑的成因。
+    await db.execute(
+      "INSERT OR REPLACE INTO app_config (key, value) VALUES ('updater_fingerprint', ?)",
+      [fingerprint],
+    )
+    console.info(`[SqlService] 数据库 schema 已迁移至 v${target}（脚本指纹 ${fingerprint}）`)
   } else {
     console.error(
       `[SqlService] ${failed} 条迁移语句执行失败，版本封存推迟（下次启动将重试）`,
