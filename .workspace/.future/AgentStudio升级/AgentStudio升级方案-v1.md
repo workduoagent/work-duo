@@ -356,6 +356,37 @@ MCP 族接入档位声明后该计数会跳出来，届时按服务器逐个补�
    终态判据必须把"有步骤未真正完成"算进去（`blocked` 或带 skipped 计数的 succeeded），
    否则台账会把"没干成"记成"干成了"。
 
+### M1-3 之一：被跳过的步骤不再记成功（2026-12-02 19:5x–20:2x）
+
+新增运行状态 `partial`（原因码 `completed_with_skips`）。判据链路：
+
+- `events.rs` 轨迹桶加 `degraded: Vec<String>` + `mark_run_degraded(原因)`；
+- 两处打点：**审批被跳过**（`tool_round.rs` 三个 `ApprovalOutcome::Skip` 分支，含 host / 策略 / 本地）
+  与 **恢复面板选跳过**（`pipeline.rs`）；
+- `decide_terminal` 加第 ⑤ 档：无错误但有降级记录 ⇒ `partial`，
+  并把降级清单原文写进 `agent_run.error`（台账要能回答"哪一步没干成"）。
+
+刻意**不**打点的一处：只读规划档的 `Refuse`。那是用户自己选的档，"这一轮不写"就是预期结果，
+记成打折成功反而是误导。
+
+真机复验（角色=产品经理，临时工作区，验后已清理并把模式恢复成 controlled）：
+同一场景修复前记 `succeeded / done`，现在记
+
+```
+status      = partial
+ended_reason= completed_with_skips
+error       = 步骤 1「创建终态验证文件」失败后被跳过，未真正完成
+```
+
+且文件确实没被写出来——台账与现场一致。
+
+前端配套：`AgentRunStatus` 加 `partial`、运行记录页分档 chip 多一档「有跳过」、
+终态原因表加一条。`runs.test.ts` 的键集断言会挡住"后端加了状态而前端漏配标签"。
+
+顺手清掉一条死配置：`AgentRuntimeConfig.auto_tool_exec_mode` 字段删除（M1-2 起无人读取，
+编译器直接报警提示）。`agent_info.auto_tool_exec_mode` 列保留——它是 v44 回填的来源，
+且向导仍原样往返，不会把老角色的值清零。
+
 ### M0 拆解（施工面）
 
 1. `init.sql` 建 `agent_run` / `agent_run_asset_pin`，`SCHEMA_VERSION` 41 → 42
