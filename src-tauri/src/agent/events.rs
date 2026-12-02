@@ -1448,6 +1448,38 @@ mod tests {
         let outside = CURRENT_RUN_ID.try_with(|_| ()).is_err();
         assert!(outside || current_session_id().is_none(), "作用域外不应有归属会话");
     }
+
+    /// F014 回归锚（2026-12-02 AgentStudio M0 自测抓出）：`tokio::spawn` **不继承 task_local**，
+    /// 所以把 `run_task` 包进独立 spawn 做 panic 隔离时，必须在新任务顶层重注作用域。
+    ///
+    /// 漏掉这一层的失效方式是**静默的**，因此单独立此断言锁住契约：
+    ///  - #8 per-run 轨迹桶退化成全局 `""` 桶 ⇒ 并发 run 串台、`agent_get_run_trace` 恒空；
+    ///  - F007 事件归属戳丢失 ⇒ 前端按"正在运行会话"猜测路由；
+    ///  - 运行台账（`agent/run.rs`）取不到 token。
+    #[tokio::test]
+    async fn tokio_spawn_does_not_inherit_run_scope_unless_reinjected() {
+        let rid = "f014-scope-run".to_string();
+        reset_trace(&rid);
+
+        // ① 裸 spawn：新任务里没有 task_local，current_run_id() 回空串（落默认桶）
+        let scoped = rid.clone();
+        let bare = with_run_id_scope(scoped, async {
+            tokio::spawn(async { current_run_id() }).await.unwrap()
+        })
+        .await;
+        assert_eq!(bare, "", "task_local 不跨 tokio::spawn —— 这正是轨迹全落 \"\" 桶的成因");
+
+        // ② 在新任务顶层重注：per-run 归属恢复
+        let outer = rid.clone();
+        let inner = rid.clone();
+        let reinjected = with_run_id_scope(outer, async move {
+            tokio::spawn(with_run_id_scope(inner, async { current_run_id() }))
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(reinjected, rid, "重注作用域后 run 归属恢复（commands.rs 两条入口即按此接线）");
+    }
 }
 
 #[cfg(test)]

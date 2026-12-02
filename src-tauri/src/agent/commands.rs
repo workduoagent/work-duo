@@ -252,9 +252,17 @@ pub async fn run_agent_task(
                 let rt2 = rt.clone();
                 let app2 = app_clone.clone();
                 let ts_inner = ts_shared.clone();
-                tokio::spawn(async move {
-                    rt2.run_task(&app2, cfg, prompt, plan_override, pre_completed, initial_context, &ts_inner).await
-                })
+                // run_id 作用域必须在**这个新任务**里重新注入：task_local 不跨 tokio::spawn 继承。
+                // F014 把 run_task 包进独立 spawn 做 panic 隔离时漏了这一步，后果是 #8 的 per-run
+                // 轨迹桶与 F007 的事件归属戳一起失效——实测轨迹全落 "" 桶、agent_get_run_trace
+                // 恒空、并发 run 串台、运行台账取不到 token（2026-12-02 M0 自测抓出）。
+                let rid_for_task = internal_rid.clone();
+                tokio::spawn(crate::agent::events::with_run_id_scope(
+                    rid_for_task,
+                    async move {
+                        rt2.run_task(&app2, cfg, prompt, plan_override, pre_completed, initial_context, &ts_inner).await
+                    },
+                ))
             };
             // 终态原因随错误一起带出——不从错误文本里反推原因码（关键词判据正是本期要治的病）。
             let run_outcome: Result<(), (&'static str, String)> = match tokio::time::timeout(run_limit, &mut run_handle).await {
@@ -468,18 +476,24 @@ pub async fn run_task_ex(
                 let rt2 = rt.clone();
                 let app2 = app_clone.clone();
                 let ts_inner = ts_shared.clone();
-                tokio::spawn(async move {
-                    rt2.run_task(
-                        &app2,
-                        cfg,
-                        prompt,
-                        plan_override,
-                        pre_completed,
-                        initial_context,
-                        &ts_inner,
-                    )
-                    .await
-                })
+                // 同 run_agent_task：task_local 不跨 tokio::spawn，需在新任务顶层重注作用域，
+                // 否则 #8 per-run 轨迹桶与 F007 事件归属戳双双失效。
+                let rid_for_task = rid_ledger.clone();
+                tokio::spawn(crate::agent::events::with_run_id_scope(
+                    rid_for_task,
+                    async move {
+                        rt2.run_task(
+                            &app2,
+                            cfg,
+                            prompt,
+                            plan_override,
+                            pre_completed,
+                            initial_context,
+                            &ts_inner,
+                        )
+                        .await
+                    },
+                ))
             };
             // 终态原因随错误一起带出（同 run_agent_task，不从错误文本反推原因码）。
             let run_outcome: Result<(), (&'static str, String)> = match tokio::time::timeout(run_limit, &mut run_handle).await {
