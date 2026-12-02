@@ -202,7 +202,6 @@ pub struct AgentRuntimeConfig {
     pub llm_api_key: String,
     pub llm_model_name: String,
     pub llm_config: serde_json::Value, // 智能体私有参数副本（temperature / max_tokens ...）
-    pub auto_tool_exec_mode: bool, // 外部资源自动执行：true 时敏感工具跳过逐次审批
     /// 运行模式（M1-2 判据主输入）：与工具副作用档位组成判定矩阵，见 `hitl::gate`。
     /// 默认 `Controlled`——无法识别的落库值也回这一档，不回最宽档。
     pub run_mode: crate::agent::hitl::gate::RunMode,
@@ -249,7 +248,7 @@ pub struct AgentRuntimeConfig {
 ///
 /// 意图不再只是「是不是复杂任务」的二分类，而是告诉 Runtime「该用什么执行策略」：
 /// - `requires_planning` / `requires_tool`：是否进入规划链、是否需要工具（驱动 Planner，不让 Planner 自判）；
-/// - `risk_level`：LOW / MEDIUM / HIGH / CRITICAL，高风险任务强制走审批（即使开启 auto_tool_exec_mode）；
+/// - `risk_level`：LOW / MEDIUM / HIGH / CRITICAL，高风险任务把运行模式收紧到受控执行；
 /// - `requires_approval` / `requires_artifact`：本次任务是否必须经过人工审批、是否应沉淀产物。
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct IntentProfile {
@@ -266,7 +265,7 @@ pub struct IntentProfile {
     /// 风险等级：low | medium | high | critical。high/critical 会强制走人工审批。
     #[serde(default = "default_risk")]
     pub risk_level: String,
-    /// 是否必须人工审批（即便 auto_tool_exec_mode=true）。
+    /// 是否必须人工审批（true 时模式最宽只到受控执行）。
     #[serde(default)]
     pub requires_approval: bool,
     /// 是否应沉淀产物（影响 Artifact 注册表是否写入）。

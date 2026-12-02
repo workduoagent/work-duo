@@ -21,6 +21,7 @@ describe('运行记录状态口径', () => {
     'running',
     'awaiting_decision',
     'succeeded',
+    'partial',
     'failed',
     'cancelled',
     'blocked',

@@ -407,6 +407,8 @@ pub(crate) async fn run_tool_calls_round(
                 ApprovalOutcome::Approve => {}
                 ApprovalOutcome::Takeover(g) => takeover_guidance = Some(g.clone()),
                 ApprovalOutcome::Skip => {
+                    // 未获授权 = 这一步没做成。记进降级清单，运行终态不得记纯成功（M1-3）。
+                    events::mark_run_degraded(format!("{tool_name} 未获授权，本步骤已跳过"));
                     events::emit_tool_finished(app, &ToolStep {
                         call_id: step_id.clone(),
                         tool_name: tool_name.clone(),
@@ -487,6 +489,8 @@ pub(crate) async fn run_tool_calls_round(
                     takeover_guidance = Some(g.clone());
                 }
                 ApprovalOutcome::Skip => {
+                    // 未获授权 = 这一步没做成。记进降级清单，运行终态不得记纯成功（M1-3）。
+                    events::mark_run_degraded(format!("{tool_name} 未获授权，本步骤已跳过"));
                     events::emit_tool_finished(app, &ToolStep {
                         call_id: step_id.clone(),
                         tool_name: tool_name.clone(),
@@ -573,6 +577,8 @@ pub(crate) async fn run_tool_calls_round(
                     takeover_guidance = Some(g.clone());
                 }
                 ApprovalOutcome::Skip => {
+                    // 未获授权 = 这一步没做成。记进降级清单，运行终态不得记纯成功（M1-3）。
+                    events::mark_run_degraded(format!("{tool_name} 未获授权，本步骤已跳过"));
                     events::emit_tool_finished(app, &ToolStep {
                         call_id: step_id.clone(),
                         tool_name: tool_name.clone(),

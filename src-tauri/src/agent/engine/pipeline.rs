@@ -632,6 +632,10 @@ pub async fn run_pipeline(
                         events::emit_status(app, &format!("步骤 {}/{}：用户选择重试", step, total));
                     }
                     RecoveryDecision::Skip => {
+                        // 步骤被跳过 = 这一轮没完全干成，运行终态记 partial 而非 succeeded（M1-3）。
+                        crate::agent::events::mark_run_degraded(format!(
+                            "步骤 {step}「{title}」失败后被跳过，未真正完成"
+                        ));
                         graph.update_node(
                             &task_node_id,
                             json!({

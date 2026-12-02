@@ -76,6 +76,29 @@ struct RunTrace {
     /// 运行台账（agent/run.rs）据此判终态：`run_task` 返回 Ok 但内部已 emit 过 task-error
     /// 的情况并不少见（LLM 报错被流水线吞成事件、不改返回值），只看返回值会把失败记成成功。
     error: Option<String>,
+    /// 本轮"没完全干成"的清单（审批被跳过、恢复面板选跳过、模式拒绝写操作等）。
+    /// 非空 ⇒ 运行终态记 `partial` 而不是 `succeeded`——台账把"没干成"记成"干成了"
+    /// 是最不能犯的错（2026-12-02 M1-2 真机验证时撞见：只读规划档跳步仍记 succeeded）。
+    degraded: Vec<String>,
+}
+
+/// 记一条"本轮没完全干成"的原因（按当前 run 的桶）。
+/// 与 `emit_task_error` 的区别：那不是崩了，是**跑完了但有步骤没做成**——
+/// 用户有权知道"成功"这个词在这里是打折的。
+pub fn mark_run_degraded(reason: String) {
+    let rid = current_run_id();
+    tracing::info!("[events] run {} 记降级原因：{reason}", if rid.is_empty() { "(未注入)" } else { &rid });
+    with_run_trace_mut(&rid, |b| {
+        if !b.degraded.contains(&reason) {
+            b.degraded.push(reason);
+        }
+    });
+}
+
+/// 读取本轮的降级清单（运行台账判 `partial` 用）。
+pub fn run_degraded(run_id: &str) -> Vec<String> {
+    let map = run_traces().lock().unwrap_or_else(|e| e.into_inner());
+    map.get(run_id).map(|b| b.degraded.clone()).unwrap_or_default()
 }
 
 /// per-run 轨迹缓冲表：run_id → 缓冲。进程级，并发 run 各自独立桶。
@@ -1508,6 +1531,7 @@ mod f017_tests {
             agent_id: None,
             session_id: None,
             error: None,
+            degraded: Vec::new(),
         }
     }
 

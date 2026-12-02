@@ -128,6 +128,7 @@ export async function countRunsByStatus(): Promise<Record<AgentRunStatus, number
   const empty = {
     running: 0,
     succeeded: 0,
+    partial: 0,
     failed: 0,
     cancelled: 0,
     blocked: 0,

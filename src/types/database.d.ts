@@ -568,6 +568,8 @@ export interface ServerHostRow {
 export type AgentRunStatus =
   | 'running'
   | 'succeeded'
+  /** 跑完了，但有步骤被跳过或未获授权——"成功"在这里是打折的（M1-3） */
+  | 'partial'
   | 'failed'
   | 'cancelled'
   | 'blocked'
@@ -579,6 +581,8 @@ export type AgentRunStatus =
  */
 export type AgentRunEndedReason =
   | 'done'
+  /** 有步骤被跳过/未获授权（对应 status='partial'） */
+  | 'completed_with_skips'
   | 'user_cancel'
   | 'run_budget_exhausted'
   | 'panic'

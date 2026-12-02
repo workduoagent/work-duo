@@ -28,6 +28,8 @@ use crate::agent::types::AgentRuntimeConfig;
 pub mod status {
     pub const RUNNING: &str = "running";
     pub const SUCCEEDED: &str = "succeeded";
+    /// 跑完了，但有步骤被跳过或未获授权——"成功"这个词在这里是打折的（M1-3）。
+    pub const PARTIAL: &str = "partial";
     pub const FAILED: &str = "failed";
     pub const CANCELLED: &str = "cancelled";
     /// 受阻：上一进程遗留的 running（进程被杀/崩溃/断电），启动清扫时收敛而来。
@@ -39,6 +41,8 @@ pub mod status {
 /// 终态原因码（可统计归因，与 `error` 的人读文本分开）。
 pub mod reason {
     pub const DONE: &str = "done";
+    /// 有步骤被跳过/未获授权（对应 status::PARTIAL）。
+    pub const COMPLETED_WITH_SKIPS: &str = "completed_with_skips";
     pub const USER_CANCEL: &str = "user_cancel";
     pub const RUN_BUDGET_EXHAUSTED: &str = "run_budget_exhausted";
     pub const PANIC: &str = "panic";
@@ -272,12 +276,15 @@ pub async fn open_run(app: &AppHandle, o: &OpenRun<'_>, cfg: &AgentRuntimeConfig
 ///  ③ 软预算收尾（看门狗提前置 cancel，`run_task` 仍正常返回 Ok）；
 ///  ④ 流水线内部已 emit task-error——`run_task` 会把 LLM 报错吞成事件后返回 Ok，
 ///     只看返回值会把失败记成成功；
-///  ⑤ 成功。
+///  ⑤ 有步骤被跳过或未获授权 → `partial`（M1-3）。跑完 ≠ 干成——台账把"没干成"
+///     记成"干成了"是最不能犯的错（M1-2 真机验证时撞见：只读规划档跳步仍记 succeeded）；
+///  ⑥ 成功。
 pub fn decide_terminal(
     user_cancelled: bool,
     outer: &Result<(), (&'static str, String)>,
     budget_soft: bool,
     inner_error: Option<String>,
+    degraded: &[String],
 ) -> (&'static str, &'static str, Option<String>) {
     if user_cancelled {
         return (status::CANCELLED, reason::USER_CANCEL, None);
@@ -294,6 +301,13 @@ pub fn decide_terminal(
     }
     if let Some(msg) = inner_error {
         return (status::FAILED, reason::LLM_ERROR, Some(msg));
+    }
+    if !degraded.is_empty() {
+        return (
+            status::PARTIAL,
+            reason::COMPLETED_WITH_SKIPS,
+            Some(degraded.join("；")),
+        );
     }
     (status::SUCCEEDED, reason::DONE, None)
 }
@@ -616,23 +630,34 @@ mod tests {
         let outer_panic: Result<(), (&'static str, String)> =
             Err((reason::PANIC, "运行内部异常退出（panic）".into()));
         assert_eq!(
-            decide_terminal(true, &outer_panic, false, Some("x".into())).0,
+            decide_terminal(true, &outer_panic, false, Some("x".into()), &[]).0,
             status::CANCELLED
         );
         // ② 外层非正常退出优先于软预算与内部错误。
-        let d = decide_terminal(false, &outer_panic, true, Some("y".into()));
+        let d = decide_terminal(false, &outer_panic, true, Some("y".into()), &[]);
         assert_eq!((d.0.as_ref(), d.1.as_ref()), (status::FAILED, reason::PANIC));
         // ④ run_task 返回 Ok 但流水线内部已 emit task-error ⇒ 不能记成功。
-        let d = decide_terminal(false, &Ok(()), false, Some("LLM 429".into()));
+        let d = decide_terminal(false, &Ok(()), false, Some("LLM 429".into()), &[]);
         assert_eq!((d.0.as_ref(), d.1.as_ref()), (status::FAILED, reason::LLM_ERROR));
         assert_eq!(d.2.as_deref(), Some("LLM 429"));
         // ③ 软预算收尾。
         assert_eq!(
-            decide_terminal(false, &Ok(()), true, None).1,
+            decide_terminal(false, &Ok(()), true, None, &[]).1,
             reason::RUN_BUDGET_EXHAUSTED
         );
-        // ⑤ 全绿。
-        let d = decide_terminal(false, &Ok(()), false, None);
+        // ⑤ 有步骤被跳过 ⇒ partial，并把原因带在 error 列（M1-3 新增，跑完 ≠ 干成）。
+        let d = decide_terminal(
+            false,
+            &Ok(()),
+            false,
+            None,
+            &["native__write_file 未获授权，本步骤已跳过".to_string(), "步骤 2「部署」失败后被跳过".to_string()],
+        );
+        assert_eq!((d.0.as_ref(), d.1.as_ref()), (status::PARTIAL, reason::COMPLETED_WITH_SKIPS));
+        let note = d.2.clone().unwrap();
+        assert!(note.contains("native__write_file") && note.contains("部署"), "{note}");
+        // ⑥ 全绿。
+        let d = decide_terminal(false, &Ok(()), false, None, &[]);
         assert_eq!((d.0.as_ref(), d.1.as_ref()), (status::SUCCEEDED, reason::DONE));
     }
 

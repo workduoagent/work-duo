@@ -13,16 +13,18 @@ export const STATUS_META: Record<AgentRunStatus, { label: string; variant: TagVa
   running: { label: '进行中', variant: 'brand' },
   awaiting_decision: { label: '等待决策', variant: 'warn' },
   succeeded: { label: '成功', variant: 'success' },
+  partial: { label: '有跳过', variant: 'warn' },
   failed: { label: '失败', variant: 'danger' },
   cancelled: { label: '已取消', variant: 'neutral' },
   blocked: { label: '中断', variant: 'warn' },
 }
 
-/** 筛选器里的状态顺序（按"最需要被看见"排：在跑的、等人的、坏掉的）。 */
+/** 筛选器里的状态顺序（按"最需要被看见"排：在跑的、等人的、打折的、坏掉的）。 */
 export const STATUS_ORDER: AgentRunStatus[] = [
   'running',
   'awaiting_decision',
   'succeeded',
+  'partial',
   'failed',
   'cancelled',
   'blocked',
@@ -35,6 +37,7 @@ export const STATUS_ORDER: AgentRunStatus[] = [
  */
 export const ENDED_REASON_LABELS: Record<string, string> = {
   done: '正常完成',
+  completed_with_skips: '跑完但有步骤未真正完成',
   user_cancel: '用户取消',
   run_budget_exhausted: '运行预算耗尽',
   panic: '引擎内部异常',
