@@ -13,8 +13,17 @@ export const MCP = { host: '127.0.0.1', port: 18755, path: '/mcp' }
 function resolveMcpToken() {
   if (process.env.WD_MCP_TOKEN) return process.env.WD_MCP_TOKEN.trim()
   try {
-    const p = path.join(process.env.APPDATA || '', 'com.workduo', 'mcp-token.txt')
-    return fs.readFileSync(p, 'utf8').trim() || null
+    // 开发实例数据目录是 com.workduo.dev（src-tauri/tauri.dev.conf.json 覆盖 identifier 所致），
+    // 优先取它再退回安装版；WD_APPDATA_DIR 可直接指定目录名。
+    const base = process.env.APPDATA || ''
+    const dirs = [process.env.WD_APPDATA_DIR, 'com.workduo.dev', 'com.workduo'].filter(Boolean)
+    for (const d of dirs) {
+      const p = path.join(base, d, 'mcp-token.txt')
+      if (!fs.existsSync(p)) continue
+      const v = fs.readFileSync(p, 'utf8').trim()
+      if (v) return v
+    }
+    return null
   } catch {
     return null
   }

@@ -107,10 +107,23 @@
 git clone https://github.com/workduoagent/work-duo.git
 cd work-duo
 pnpm install          # 或 npm install
-pnpm tauri dev        # 启动开发模式（前端 + Rust 联调）
+pnpm run tauri        # 启动开发模式（前端 + Rust 联调），数据目录自动与安装版隔离
 ```
 
 首次启动会自动创建数据库、初始化 40 张表，并准备所需运行时。
+
+> **数据目录隔离**：`identifier` 决定应用数据落在 `%APPDATA%\<identifier>`。开发启动通过
+> `tauri dev --config src-tauri/tauri.dev.conf.json` 把 identifier 覆盖为 `com.workduo.dev`，
+> 因此开发调试不会读写安装版数据：
+>
+> | 运行方式 | identifier | Windows 数据目录 |
+> |---|---|---|
+> | `pnpm tauri build` / 安装版 | `com.workduo` | `%APPDATA%\com.workduo` |
+> | `pnpm run tauri`（本地开发） | `com.workduo.dev` | `%APPDATA%\com.workduo.dev` |
+>
+> 首次切到隔离目录后数据为空，需要沿用旧数据可自行拷贝（**先退出应用**，否则 SQLite 文件被占用）：
+> `cp -r "$APPDATA/com.workduo"/. "$APPDATA/com.workduo.dev"/`。
+> 直接跑裸命令 `tauri dev`（不带 `--config`）会退回生产目录并在日志里告警。
 
 > **克隆慢？** 仓库含约 **370 MB** 的预编译运行时二进制（10 个 sidecar，覆盖三大平台）。建议浅克隆：
 >
@@ -122,7 +135,7 @@ pnpm tauri dev        # 启动开发模式（前端 + Rust 联调）
 
 | 命令 | 说明 |
 |---|---|
-| `pnpm tauri dev` | 开发模式（前端 + 后端联调，**这是唯一能真正调用引擎的方式**） |
+| `pnpm run tauri` | 开发模式（前端 + 后端联调，**这是唯一能真正调用引擎的方式**；数据目录走 `com.workduo.dev`） |
 | `pnpm dev` | 仅前端 Vite（无 Tauri 时降级运行，SQLite 走浏览器存储） |
 | `pnpm typecheck` | 前端类型检查 |
 | `pnpm test` | 前端单元测试 |

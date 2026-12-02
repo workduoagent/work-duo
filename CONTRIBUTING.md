@@ -22,7 +22,7 @@
 git clone https://github.com/workduoagent/work-duo.git
 cd work-duo
 pnpm install
-pnpm tauri dev
+pnpm run tauri
 ```
 
 平台依赖见 [README.md](README.md#环境要求)。

@@ -25,7 +25,10 @@ ASSETS = HERE.parent / 'assets'
 ID_MAP_PATH = HERE.parent / 'generated-agent-setup-ids.json'
 MCP = 'http://127.0.0.1:18755/mcp'
 LLM_NAME = 'GPT-5.6-Luna'
-DB = Path.home() / 'AppData' / 'Roaming' / 'com.workduo' / 'workduo.db'
+# 开发实例数据目录为 com.workduo.dev（identifier 由 tauri.dev.conf.json 覆盖），取实际存在的那个
+_ROAMING = Path.home() / 'AppData' / 'Roaming'
+_CANDIDATES = [_ROAMING / d / 'workduo.db' for d in ('com.workduo.dev', 'com.workduo')]
+DB = next((p for p in _CANDIDATES if p.exists()), _CANDIDATES[-1])
 
 _now = lambda: int(time.time() * 1000)
 

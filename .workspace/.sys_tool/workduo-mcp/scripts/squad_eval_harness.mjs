@@ -64,7 +64,14 @@ const errHas = (r, kw) => !r.ok && r.err.includes(kw)
 //  node:sqlite（node≥22.5，--experimental-sqlite）直连解决；门禁环境两种都可用。）
 import { createRequire } from 'node:module'
 const requireSqlite = createRequire(import.meta.url)
-const DB_PATH = process.env.SQD_DB || path.join(os.homedir(), 'AppData/Roaming/com.workduo/workduo.db')
+// 开发实例走 com.workduo.dev（identifier 由 src-tauri/tauri.dev.conf.json 覆盖），取实际存在的那个
+const DB_PATH =
+  process.env.SQD_DB ||
+  [process.env.WD_APPDATA_DIR, 'com.workduo.dev', 'com.workduo']
+    .filter(Boolean)
+    .map((d) => path.join(os.homedir(), 'AppData/Roaming', d, 'workduo.db'))
+    .find((p) => fs.existsSync(p)) ||
+  path.join(os.homedir(), 'AppData/Roaming/com.workduo/workduo.db')
 let DB = null
 function openDb() {
   if (DB) return DB

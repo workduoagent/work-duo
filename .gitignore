@@ -55,3 +55,7 @@ eval-workspace-p4proj/
 # 客户端私有目录（随客户端/设备变动，不便携带）
 # 项目记忆已迁至 .workspace/.memory/ 并入库，见该目录 README.md
 .workbuddy/
+
+# 本地临时产物（MCP 工具清单 dump / Python 字节码）
+.mcp_tmp
+__pycache__/

@@ -35,6 +35,27 @@ pub fn run() {
             // 统一日志初始化（必须在任何 tracing 宏调用之前）。
             crate::logging::init_logging(app.handle());
 
+            // 数据目录隔离兜底：identifier 决定 %APPDATA%\<identifier>，且由 generate_context! 在编译主
+            // crate 时读 TAURI_CONFIG 定死（build.rs 的 set_var 影响不到它），只能靠 `tauri dev --config`
+            // 注入。裸跑 `tauri dev` 会漏掉该参数并直接读写生产目录，这里把它喊出来。
+            #[cfg(debug_assertions)]
+            {
+                use tauri::Manager;
+                // 与 tauri.conf.json 的生产 identifier 保持一致
+                if app.config().identifier == "com.workduo" {
+                    tracing::warn!(
+                        "[dev] debug 构建仍在用生产 identifier `com.workduo`，本次读写的是生产数据目录；\
+                         请用 `npm run tauri`（= tauri dev --config src-tauri/tauri.dev.conf.json）启动"
+                    );
+                } else if let Ok(dir) = app.path().app_data_dir() {
+                    tracing::info!(
+                        "[dev] 数据目录已隔离：{}（identifier={}）",
+                        dir.display(),
+                        app.config().identifier
+                    );
+                }
+            }
+
             // 开机窗口尺寸兼容（笔记本小屏）：tauri.conf.json 里的 1200×1000 / min 1200×800
             // 在小屏 + 任务栏下会超高（高度直接顶穿任务栏），用户每次都要手动缩小。
             // 这里按当前显示器工作区（系统已扣除任务栏）收敛初始与最小尺寸：
