@@ -1,0 +1,242 @@
+# AgentStudio 全面升级方案 v1（立项基线）
+
+> 立项日期：2026-12-02｜决策人：吕习伟｜方案设计与排期：QoderCN Agent
+> 状态：**已批准开工，M0 进行中**
+> 本文是 AgentStudio 升级的唯一权威口径。进度变更同步刷新文末「进度台账」，
+> 细节结论刷新 `.workspace/.memory/<日期>.md`。
+
+---
+
+## 0. 一句话判定
+
+AgentStudio 现在的问题不是"做得差"，是**缺一个对象**：有"角色"、有"能力资产"，
+没有"一次运行"。审批、恢复、验收、复盘都要挂在某个东西上，这个东西不存在，
+于是它们被挂到了 `agent_id`（共享的）、内存桶（重启即丢）、LLM 自己写的正文（不可信）上。
+
+业务定位偏差：WorkDuo 现在是"给一个角色配一堆资产，然后聊天"；
+Claude Code / Codex / Cursor / Qoder CN 是"给一件事一次可验收的运行"。
+前者是聊天客户端，后者是执行器。
+
+**水准基准**：差距不在功能条数，在**敢不敢让它自己跑完一件事**。三件事决定这一点——
+① 做完没做完有机器判据；② 伸到用户手边之外时会停下来问；③ 出事能回退。
+AgentStudio 三件都没有。
+
+---
+
+## 1. 范围与前置决定
+
+| 项 | 决定 | 理由 |
+|---|---|---|
+| RSI 工作台 | **本期内不做** | 需要运行台账做输入，M0-M2 攒够数据前做等于空楼。列在 §6「明确不做」 |
+| 参照物 | **不参照 LoopForge**，对标 Claude Code / Codex / Cursor / WorkBuddy / Qoder CN | 用户指定。LoopForge 仅在"终态由工具提交"这一条上作为机制参考（§3 支柱四） |
+| 引擎是否重写 | **不重写** | Rust `agent/` 37,336 行，其中小分队 5,606 行待砍，有效约 31,730 行。事件通道、上下文压缩（1,312 行）、原生工具、知识库、插件运行器、交付包导出是可复用资产，2 人全栈重做不成立 |
+| 推翻范围 | **骨架四件重写**（约 4,200 行 = 引擎的 13%） | `engine/config_loader.rs`、`engine/tool_round.rs`、`engine/runtime.rs`、`hitl/` 四文件 |
+| 小分队 | 本期不删，只要求**新逻辑不再依赖它的钩子** | 用户另议（将来承担平台角色） |
+| 前端 AgentStudio | 保留（14,473 行 / 40+ 文件），改挂载点 | 见 §2 决定性证据 |
+
+---
+
+## 2. 决定性证据（写代码前已逐条回读源码核实）
+
+| # | 事实 | 证据位置 |
+|---|---|---|
+| 1 | 前端已有"一次运行"的完整 UI：DAG 画布 771 行、决策中心 775 行、产物面板 526 行、轨迹面板 524 行 | `src/pages/agent-studio/session/RunDagCanvas.tsx`、`DecisionCenter.tsx`、`ArtifactCanvas.tsx`、`TracePanel.tsx` |
+| 2 | 但 `runtimeStore.ts`（772 行）里 `runId` 出现 **0 次** → UI 在演一个后端不存在的对象 | `src/pages/agent-studio/session/runtimeStore.ts` |
+| 3 | 运行轨迹只在终态落盘；卡审批/崩溃/被杀的运行 DB 零记录 | `src-tauri/src/agent/events.rs:277`（`persist_finished_trace` 由 `emit_task_done` 触发） |
+| 4 | `agent_run_trace` 11 列全是回放字段，无状态列、无门禁列、无产物列 | `src/assets/sql/init.sql:961-976` |
+| 5 | 审批判据是关键词匹配 LLM 自然语言，不是动作 | `agent/hitl/plan_approval.rs:131`（拼 title+description 转小写匹配）、`agent/hitl/recovery.rs:84`（`classify_tier` 第三份词表）；共 5 份互不一致词表；`check_permission(_args)` 不读参数 |
+| 6 | "记住授权"的键**不含参数**：批准一次 `ls`，600s 内同成员任意命令自动过 | `agent/hitl/approval.rs:69-71`（`member_remember_key`）、TTL 常量 `:65` |
+| 7 | 非盯人模式下直接放行且**连审批卡都不推** | `agent/hitl/approval.rs:286-290`（`needs_emit=false`） |
+| 8 | 超时 / Agent 拒绝 / 通道断开三条路全收敛成同一个 Skip，Skip 后 `continue` → 拒绝了事情照样往下做 | `agent/engine/tool_round.rs:356-397` |
+| 9 | `cancel_all` 只清 `self.pending`，漏清进程级 `SQUAD_APPROVALS` → sender 泄漏 | `agent/hitl/approval.rs:396-406` |
+| 10 | 向导里的 per-agent 模型参数被静默覆盖：配置真源是 `models.config`，`agent_info.llm_config` 进了 row 但从未取出使用 | `agent/engine/config_loader.rs:96`（`SELECT base_url, api_key, model_name, config FROM models WHERE id = ?`） |
+| 11 | 技能数 / MCP 服务数上限硬编码 3 | `agent/engine/config_loader.rs:29-30` |
+| 12 | 角色 22 列无版本列；角色不属工程（`project_id` 只在会话表） | `init.sql:227-252`（`agent_info`）、`init.sql:431`（`agent_conversation_session`） |
+| 13 | **没有"模式"概念**：引擎里 `plan_mode` 零命中，只有 `auto_tool_exec_mode` 一个布尔 + `plan_auto_approve_mode`（那是"计划要不要人批"，不是只读模式） | `init.sql:227-252` 列清单、全仓 grep |
+| 14 | 没有生命周期钩子：`pipeline.rs:218` 的 `inject_hook` 是小分队插话注入，不是工具前置/后置钩子 | `agent/engine/pipeline.rs:218,1194` |
+| 15 | 没有斜杠命令：`useMentionSuggest.ts:57` 只处理 `@` 与 `/` 的提及补全，无命令分发 | `src/pages/agent-studio/chat/useMentionSuggest.ts:57` |
+| 16 | 没有 git 集成 / checkpoint / 回退：`native/exec.rs:710` 的 git 字样只是命令校验用例 | `agent/engine/native/exec.rs:710` |
+| 17 | 全库无审批决策表（历史上"决策不落账"是设计选择而非疏漏） | `agent/delivery.rs:15` 注释自陈："审批「决策」当前不落事件流（init.sql 无 agent 审批决策表），v1 只导出请求侧并明示口径" |
+| 18 | Choice 无 MCP 入口 → 外部驱动遇 `ask_user_choice` 永久卡死 | `src-tauri/src/mcp_server.rs`（有 `agent_submit_approval`、`agent_submit_recovery_decision`，无 choice 对应工具） |
+
+---
+
+## 3. 六个支柱（现状 → 目标水位）
+
+### 支柱一：运行身份（Run）
+一次运行是有状态机的实体，起播即建档，贯穿重启、可回看、可归因。
+**所有其他支柱的挂靠点，必须最先做。**
+
+状态机：`created → running → awaiting_decision → succeeded / failed / blocked / cancelled`
+
+### 支柱二：模式（Mode）——本期最大新增，也是审批问题的替代答案
+对标：Codex 只读/自动/完全访问；Claude Code 规划/自动编辑/接受编辑/绕过权限；
+Cursor Agent/Ask/Plan/Debug；Qoder CN 询问/自动/完全访问。
+
+WorkDuo 目标四档：
+
+| 档 | 名称 | 允许 | 拦下 |
+|---|---|---|---|
+| 1 | 只读规划 | 读文件、检索、跑只读命令 | 一切写操作；产出计划等人点头 |
+| 2 | 受控执行 | 只读 + 工作区内写 | 越界写、破坏性、外部系统写 |
+| 3 | 工作区自治 | 档 2 + 越界写自动放行 | 破坏性、外部系统写 |
+| 4 | 完全权限 | 全放行（仍留痕） | 无 |
+
+**关键设计：把审批对象从"每个工具"上移到"一次计划"。**
+规划模式只探查、出计划、人点头；点头后进执行档，工作区内的写不打断。
+摩擦塌下去，边界反而立起来。这直接回应历史上那条教训——
+`.workspace/.memory/archive/2026-09-04` 记的"审批摩擦过大 = 反向诱导绕道"。
+
+### 支柱三：项目与规则
+现状：角色不属工程、无分层指令文件装载（引擎 `AGENTS` 零命中）。
+目标：工程一等公民，角色挂工程，指令按 全局 / 仓库 / 子目录 三层合并注入。
+注入通道已存在（`context.rs:362-388` 的 `custom_rules` → Slot 0），是把归属关系接上，不是从零建。
+
+### 支柱四：权限与终态
+- **副作用定档**：工具注册时声明 `read / workspace_write / external_write / destructive` 四档之一；
+  **未声明的工具拒绝注册**（编译器逼着补，不降级为审批）。
+- **规则文件**：可编辑的 allow/deny 前缀规则，把词表从代码搬进配置。
+- **终态由工具提交**：注入内部工具 `submit_step_result`（`done / blocked / failed` + 证据），
+  流水线只认它；没提交=未完成。超时=**拒绝并停这一步**，不再 `continue`。
+  机制参照见 LoopForge `internal/runtime/gate_mcp.go:21`（仅此一条参照）。
+- 取消语义统一为一个值（现在 Approve/Skip/Cancel 四分裂）。
+
+### 支柱五：上下文与效率
+保留：压缩（`round_compactor.rs` 1,312 行）、记忆（3 张表）、@引用（`mention-ui.tsx` 497 行）。
+新增：斜杠命令、运行中排队与追加引导、技能懒加载并解除上限 3。
+修复：模型参数被覆盖（§2 #10）。
+
+### 支柱六：可交付与可回退
+新增：逐块 Diff 接受/拒绝（现在只有整份覆盖）、运行前自动快照 + 一键回退、
+成本与耗时归因到运行。
+保留：交付包导出（`delivery.rs` 853 行），给它补"这一步是被断言的还是被自述的"。
+
+---
+
+## 4. 里程碑
+
+| 里程碑 | 内容 | 净开发 | 可亲手点验的交付物 |
+|---|---|---|---|
+| **M0 运行身份** | 建 `agent_run` + `agent_run_asset_pin`；轨迹改起播即建档；前端四面板挂 runId | 5 人日 | 运行列表，含"卡在决策/中断/已回退"三种今天查不到的状态；关 App 重开历史还在 |
+| **M1 模式与审批** | 四档模式 + 工具副作用声明铺开 + 判定收口一处 + 终态工具提交 + 超时=拒绝 + 取消语义统一 | 12 人日 | 同一任务四档各跑一遍：规划档全程只读；自治档工作区内零打扰；越界档必出一张卡且拒绝后那一步真的停了 |
+| **M2 项目与规则** | 角色版本化与聚合文档化、角色挂工程、三层指令装载、修模型参数覆盖与上限 | 10 人日 | 同一角色在两个工程里跑出不同行为；能答出"上周那次用的哪一版定义" |
+| **M3 权限与沙箱** | allow/deny 规则文件、工作区边界统一、三张授权表接成一条判定链 | 6 人日 | 手改规则文件放行/拦停某类命令，不重编即生效 |
+| **M4 水位补齐** | 逐块 Diff、自动快照与回退、斜杠命令、排队与追加引导、成本归因 | 14 人日 | 让它改 8 个文件，逐块拒掉 3 块，然后一键回到动手前 |
+
+**终局数字：47 人日**（只算净功能开发，不含小队清理与 RSI）。
+- M0+M1 = 17 人日 → "敢放手让它干活"的门槛线
+- M2+M3 = 16 人日 → 到对标产品的水位线
+- M4 = 14 人日 → 体验对齐
+
+### 动手顺序说明
+M0 → M1 连着做完再交第一次点验，不在 M0 结束时就要求验收。
+理由：M0 单看只是加了张表，价值要 M1 的决策记录落进去才看得见。
+
+---
+
+## 5. 已拍板的设计决定（含可逆性）
+
+| # | 决定 | 是什么 | 为什么 | 怎么做 | 可逆性 |
+|---|---|---|---|---|---|
+| 1 | 未声明副作用的工具**拒绝注册** | ToolRegistry 注册签名强制要求 Effect 参数 | 降级为"默认要审批"会让漏配变成静默打扰，且给绕过留口 | 编译期强制（类型不可省略），逐个工具补齐 | 高——改成默认档只是一行 |
+| 2 | 审批判据 = **副作用是否越出工作区** | 取代 5 份关键词词表 | 词表拦住的是"嘴"（自然语言计划），放开的是"手"（真实参数） | 删词表，判定收口到 `tool_round.rs` 一处 | 中——词表可作辅助信号保留，但不作为主判据 |
+| 3 | **撤销**"记住授权"三套机制 | `ApprovalGrants` / `SQUAD_MEMBER_REMEMBER` / `host_grant` 的授权记忆部分 | 键不含参数 = 按名字放行整类命令，等于取消边界。成熟做法是缩小审批范围（沙箱内免审），不是扩大记忆 | M1 删除读取分支，表保留观察一轮再清理 | 高——分支删除可回滚 |
+| 4 | 超时 = **拒绝并停这一步** | 不再收敛成 Skip 后 `continue` | "拒绝了事情照样做"是所有审批失能的终点 | `tool_round.rs:356-397` 三条路分开处理 | 高 |
+| 5 | 运行**起播即建档** | `agent_run` 在 run 启动时 INSERT | 否则卡住/崩溃的运行永远无记录（§2 #3） | M0 直接实现 | 高 |
+| 6 | 默认档 = **受控执行**，且"按角色记住档"是显式动作而非隐式记忆 | 首次用某角色落在最严档 | 历史上"默认不打断"这条吃过亏 | M1 在角色运行时参数里显式存档 | 高 |
+| 7 | 角色定义改聚合文档 + 版本表 | 22 列平表 → 文档 + `agent_definition_revision` | 零版本封死归因；四格结构（身份/任务与产物/门禁/能力引用）是编排层的落脚点 | **先双写旧列一轮**，连续使用两周无异常再删旧列 | 低（删旧列不可逆）→ 删之前要用户点头 |
+| 8 | `agent_run` **不为小分队预留字段** | 只认 `agent_id` | 不为未知形态设计 | — | 高 |
+| 9 | 沙箱边界声明"本期无 OS 级沙箱" | 维持现有工作区边界 + 命令白名单，不做 Seatbelt/bwrap/Win ACL | 后端规范明确"无 Rust 沙箱"；OS 级沙箱是独立工程，本期不吞 | 在 M3 用工作区边界 + 规则文件近似 | — |
+
+---
+
+## 6. 明确不做（防范围膨胀）
+
+RSI 与其前置的断言/回放/灰度、云端 7×24 托管、技能市场与分发、企业管控台与审计日志、
+PR/CI 门禁、席位与共享积分、OS 级沙箱（Seatbelt/bwrap/Win ACL）、小分队（另议）。
+
+---
+
+## 7. 工程纪律（沿用 `.workspace/.norms/`）
+
+- 新表：`init.sql` 建表 + `src/core/mapper` 封装 + 类型进 `src/types/database.d.ts`；组件不得绕过 mapper。
+- SQL 双轨：存量库走 `updater.sql` 幂等 ALTER；`SCHEMA_VERSION`（当前 41）随 DDL 变更递增并末段版本号一致。
+- `cargo check` 必过；涉逻辑跑 `cargo test`；DDL 跑 `src/assets/sql/ddl-contract.test.ts`。
+- 命令与事件契约变更同步 `.workspace/.sys_tool/workduo-mcp/SKILL.md`。
+- 工具链：AI 不执行 `pnpm install` / `npm install` / `cargo add`，只登记依赖清单，装由人工确认。
+- 禁写 `.workbuddy/`。
+- Git：工具只 commit，用户本人 push。
+
+---
+
+## 8. 待用户补充（不阻塞 M0/M1）
+
+**SOP 阶段划分**：支柱二"任务与产物 / 门禁"两格要填实际内容——分几段、每段交付什么、每段谁点头。
+不阻塞前两个里程碑；M2 开工前需要。给三段也行，给一段也行。
+
+---
+
+## 进度台账
+
+| 日期 | 里程碑 | 状态 | 说明 |
+|---|---|---|---|
+| 2026-12-02 | 立项 | ✅ 完成 | 方案定稿并批准开工 |
+| 2026-12-02 | M0 运行身份 | ✅ 代码完成，待真机点验 | schema v42 + `agent/run.rs` + 运行记录页 |
+
+### M0 落地实况（2026-12-02）
+
+**数据面**
+- `init.sql` `SCHEMA_VERSION` 41 → 42；新增 `agent_run`（17 列，含 `owner_pid`）与
+  `agent_run_asset_pin`（5 列，主键 `run_id+kind+ref_id`）。
+- `updater.sql` 追加 v42 幂等建表段；`src/types/database.d.ts` 补 `AgentRunRow` /
+  `AgentRunAssetPinRow` / `AgentRunStatus` / `AgentRunEndedReason`。
+- 契约测试：`ddl-contract.test.ts` 新增 2 例（读查询在真库可执行 + init 与 updater 建出的表同形）。
+
+**引擎面**（新文件 `src-tauri/src/agent/run.rs`，约 550 行含 5 项单测）
+- 起播建档：`run_agent_task`（UI）与 `run_task_ex`（MCP/外部驱动）**两条入口都建档**，
+  消除通道不对等；建在 spawn 之前，连 spawn 没起来也留痕。
+- 资产快照：钉 `role / skill / mcp_server / mcp_tool / plugin / knowledge / server`，
+  `digest` 取内容 SHA-256 前 16 位（M0 判"变没变"，M2 换版本号）。
+  取的是运行配置而非 `agent_*_ref` 表——配置才是这一轮真正生效的那份。
+- 终态判据 `run::decide_terminal`（两入口共用）：取消 > 外层非正常退出 > 软预算 >
+  流水线内部已 emit task-error > 成功。**第 ④ 条是必要的**：`run_task` 会把 LLM 报错
+  吞成事件后返回 Ok，只看返回值会把失败记成成功。
+- 终态写入带 CAS（`WHERE status IN (半终态)`），迟到写不覆盖已落定终态。
+- 启动清扫：无主 `running`（`owner_pid` 为空或异 PID）收敛为 `blocked`，
+  本进程在跑的绝不触碰——这是「中断」这一状态能被看见的唯一途径。
+- 事件面新增/扩展（契约只增不改）：新事件 `agent-run-started`；
+  `agent-task-done` 载荷加 `runId`；`agent-task-error` 载荷加 `runId`；
+  `emit_token_update` 同步写轨迹桶（此前桶内 token 只在终态写一次，
+  崩掉/被杀的 run 成本恒记 0）。
+- `agent_run_trace` 归档成功后回写 `trace_persisted=1`。
+
+**前端面**
+- `runtimeStore.ts` 接 runId（此前该文件里 `runId` 出现 0 次）：`RuntimeState.runId` /
+  `RuntimeRefs.runId` / `RunTerminalInfo.runId` / `getRunMeta().runId`，
+  `beginRun` 开新一轮即清空旧身份。
+- 新页 `src/pages/agent-studio/runs.tsx` + `runs.scss` + `runs-meta.ts`（路由 `/agent-studio/runs`），
+  入口在智能体首页头部「运行记录」按钮；顶栏高亮经前缀匹配归「智能体」，无需改 MENUS。
+- 读侧全部经 `agent-run-trace-mapper.ts`（新增 `listRuns` / `getRun` / `getRunAssetPins` /
+  `countRunsByStatus`），组件不直写 SQL。
+- 测试：`runs.test.ts` 4 例（状态口径与后端枚举对齐、未知原因码原样暴露不兜"未知"、
+  路由归属）、`runtimeStore.test.ts` 加 1 例（run-started 落归属会话 + 新一轮清空旧身份）。
+
+**自检结果**
+`cargo check` 无警告｜`cargo test --lib` 273 项全过｜`tsc --noEmit` 0 error｜
+`eslint`（新改文件）0 error 0 warning｜`vitest` 29 文件 233 项全过。
+
+**尚未点验的部分（须真机）**：建档与终态落库的真实链路、运行记录页在 1280px 下的排版、
+App 重启后 `blocked` 行是否出现。验证步骤见提交说明。
+
+### M0 拆解（施工面）
+
+1. `init.sql` 建 `agent_run` / `agent_run_asset_pin`，`SCHEMA_VERSION` 41 → 42
+2. `updater.sql` 追加 v42 幂等建表段
+3. `src/types/database.d.ts` 补行实体
+4. Rust 引擎侧 `agent/run.rs`：run 生命周期（起播建档 / 状态流转 / 终态收口 / 启动清扫）
+5. `events.rs`：终态回写 `trace_persisted`；新事件 `agent-run-started`；
+   done/error 载荷加 runId；token 增量同步入桶
+6. ~~`commands.rs`：run 查询命令~~ → **不做**：按 `.norms/backend.md` 数据访问分工，
+   读侧 SQL 归前端 mapper（`agent-run-trace-mapper.ts`），无需新增 Tauri 命令
+7. 前端：`runtimeStore` 接 runId、运行记录页
+8. 自检：`cargo check`、`cargo test`、`typecheck`、`eslint`、`vitest`（含 ddl-contract）
