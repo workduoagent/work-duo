@@ -33,8 +33,7 @@ export function truncate(text: string, max = 50): string {
  * 例如 0 → "0 KB"、500 → "0.5 KB"、1536 → "1.5 KB"、1048576 → "1 MB"。
  * 用户约定：体积展示最小到 KB，避免出现 "B" 这类无意义的极小单位。
  */
-export function formatBytes(bytes: number): string {
-  if (bytes < 0) return '-'
+export function formatBytes(bytes: number): string {  if (bytes < 0) return '-'
   const units = ['KB', 'MB', 'GB', 'TB']
   let value = bytes / 1024
   let unit = 0
@@ -43,6 +42,20 @@ export function formatBytes(bytes: number): string {
     unit += 1
   }
   return `${value.toFixed(value >= 10 || unit === 0 ? 0 : 1)} ${units[unit]}`
+}
+
+/**
+ * 时长格式化（运行墙钟用）：`820ms` / `4.2s` / `3m12s` / `1h04m`。
+ * 运行记录页要一眼看出"这轮跑了多久还卡着"，秒级以下保留一档即可。
+ */
+export function formatDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return '—'
+  if (ms < 1000) return `${Math.round(ms)}ms`
+  const s = Math.round(ms / 1000)
+  if (s < 60) return `${(s / 10).toFixed(1)}s`
+  const m = Math.floor(s / 60)
+  if (m < 60) return `${m}m${String(s % 60).padStart(2, '0')}s`
+  return `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}m`
 }
 
 function toDate(input: Date | string | number): Date | null {

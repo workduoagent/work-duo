@@ -20,6 +20,7 @@ import {
   Cpu,
   LayoutGrid,
   Bot,
+  History,
 } from 'lucide-react'
 import { Button, Card, Switch, Empty, Pagination, Popconfirm, Spin } from '@/components/ui'
 import { useNotify } from '@/components/ui/notify'
@@ -35,6 +36,7 @@ import {
   agentNewPath,
   agentEditPath,
   agentChatPath,
+  agentRunsPath,
 } from '@/core/router/paths'
 import { formatRelativeTime } from '@/utils/format'
 import type { AgentInfo, AgentRefCounts, ScenarioCategory } from '@/types/core'
@@ -155,6 +157,10 @@ export default function AgentStudioPage() {
           </p>
         </div>
         <div className="agents__actions">
+          <Button variant="ghost" size="sm" onClick={() => navigate(agentRunsPath)}>
+            <History size={14} />
+            运行记录
+          </Button>
           <Button variant="soft" size="sm" onClick={() => navigate(agentNewPath)}>
             <Plus size={14} />
             新建智能体

@@ -255,6 +255,20 @@ export interface PlanApprovalRequest {
   sensitiveOps?: PlanSensitiveOp[]
 }
 
+/**
+ * 运行身份广播（`agent-run-started` 事件携带，v42 M0 运行台账）。
+ *
+ * Rust 起播建档成功后立刻推：run_id 此前是引擎私有量（"前端不感知"），
+ * 四个运行面板没有归属对象，切页即丢、重启无从复原。
+ */
+export interface RunStartedEvent {
+  runId: string
+  agentId: string
+  sessionId?: string
+  /** 建档时的状态，当前恒为 `running`（见 Rust `agent::run::status`）。 */
+  status: string
+}
+
 /** 意图分类结果（intent_classified 事件携带，对应 Rust `IntentProfile` 经 camelCase 序列化）。 */
 export interface IntentClassified {
   /** SIMPLE_CHAT | COMPOSITE_TASK */

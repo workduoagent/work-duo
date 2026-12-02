@@ -1,12 +1,148 @@
 /**
- * run 轨迹归档的数据访问层（mapper，台账 D4）。
+ * 运行（run）数据访问层（mapper）。
  *
- * 表：agent_run_trace（DDL v32）——run 终态时 Rust 侧全量事件流归档；
- * 本 mapper 供前端「历史轨迹回放」读取（写入方在 Rust，前端只读）。
+ * 两张表、两个职责（写入方都在 Rust 引擎侧，本文件只读）：
+ *  - `agent_run`（DDL v42）——**一次运行的身份与状态机**：起播即建档，全程 UPDATE。
+ *    运行列表 / 成本归因 / 中断识别都读这张。状态与终态原因见 `@/types/database`。
+ *  - `agent_run_trace`（DDL v32）——run 终态时的全量事件流归档，供「历史轨迹回放」。
+ *
+ * 为什么分两张：trace 只在终态写，卡住/崩溃的运行压根没有 trace 行——
+ * 这正是 v42 之前「昨天那次卡在哪一步」无法回答的原因（身份无处挂账）。
+ * 因此 `tracePersisted=false` 且已终态，读出来就是「崩了没留轨迹」，
+ * 界面应显式说"无轨迹"，而不是显示一个空白回放页。
  */
 import { isTauri } from '@/core/config'
 import { getDb } from '@/core/db/SqlService'
 import { invoke } from '@tauri-apps/api/core'
+import type { AgentRunEndedReason, AgentRunRow, AgentRunStatus } from '@/types/database'
+
+/** 一次运行（领域模型，camelCase）。 */
+export interface RunItem {
+  runId: string
+  agentId: string
+  agentName?: string
+  sessionId?: string
+  roundId?: string
+  workspace?: string
+  llmModel?: string
+  status: AgentRunStatus
+  endedReason?: AgentRunEndedReason
+  error?: string
+  startedAt: number
+  finishedAt?: number
+  promptTokens: number
+  completionTokens: number
+  /** 事件流是否已归档进 agent_run_trace。 */
+  tracePersisted: boolean
+  /** 墙钟耗时（未结束的运行按当前时刻计，用于「跑了多久还卡着」判断）。 */
+  wallMs: number
+}
+
+/** 一次运行钉住的资产。 */
+export interface RunAssetPin {
+  kind: string
+  refId: string
+  refName?: string
+  digest?: string
+}
+
+function runFromRow(r: AgentRunRow): RunItem {
+  const end = r.finished_at ?? Date.now()
+  return {
+    runId: r.run_id,
+    agentId: r.agent_id,
+    agentName: r.agent_name ?? undefined,
+    sessionId: r.session_id ?? undefined,
+    roundId: r.round_id ?? undefined,
+    workspace: r.workspace ?? undefined,
+    llmModel: r.llm_model ?? undefined,
+    status: r.status,
+    endedReason: r.ended_reason ?? undefined,
+    error: r.error ?? undefined,
+    startedAt: r.started_at,
+    finishedAt: r.finished_at ?? undefined,
+    promptTokens: r.prompt_tokens,
+    completionTokens: r.completion_tokens,
+    tracePersisted: r.trace_persisted === 1,
+    wallMs: Math.max(0, end - r.started_at),
+  }
+}
+
+/** 运行列表：按智能体/会话/状态过滤，started_at 倒序，默认最近 50 条。 */
+export async function listRuns(
+  filter: { agentId?: string; sessionId?: string; status?: AgentRunStatus; limit?: number } = {},
+): Promise<RunItem[]> {
+  if (!isTauri) return []
+  const limit = Math.min(Math.max(filter.limit ?? 50, 1), 200)
+  const conditions: string[] = []
+  const params: unknown[] = []
+  if (filter.agentId) {
+    conditions.push('agent_id = ?')
+    params.push(filter.agentId)
+  }
+  if (filter.sessionId) {
+    conditions.push('session_id = ?')
+    params.push(filter.sessionId)
+  }
+  if (filter.status) {
+    conditions.push('status = ?')
+    params.push(filter.status)
+  }
+  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
+  const db = await getDb()
+  const rows = await db.select<AgentRunRow[]>(
+    `SELECT * FROM agent_run ${where} ORDER BY started_at DESC LIMIT ${limit}`,
+    params,
+  )
+  return rows.map(runFromRow)
+}
+
+/** 单条运行；查无返回 null。 */
+export async function getRun(runId: string): Promise<RunItem | null> {
+  if (!isTauri) return null
+  const db = await getDb()
+  const rows = await db.select<AgentRunRow[]>('SELECT * FROM agent_run WHERE run_id = ?', [runId])
+  return rows[0] ? runFromRow(rows[0]) : null
+}
+
+/** 该次运行钉住的资产清单（role / skill / mcp_server / mcp_tool / plugin / knowledge / server）。 */
+export async function getRunAssetPins(runId: string): Promise<RunAssetPin[]> {
+  if (!isTauri) return []
+  const db = await getDb()
+  const rows = await db.select<
+    Array<{ kind: string; ref_id: string; ref_name: string | null; digest: string | null }>
+  >(
+    'SELECT kind, ref_id, ref_name, digest FROM agent_run_asset_pin WHERE run_id = ? ORDER BY kind, ref_id',
+    [runId],
+  )
+  return rows.map((r) => ({
+    kind: r.kind,
+    refId: r.ref_id,
+    refName: r.ref_name ?? undefined,
+    digest: r.digest ?? undefined,
+  }))
+}
+
+/** 各状态计数（运行列表顶部的分档chip，含「卡着多久」中最关键的两档）。 */
+export async function countRunsByStatus(): Promise<Record<AgentRunStatus, number>> {
+  const empty = {
+    running: 0,
+    succeeded: 0,
+    failed: 0,
+    cancelled: 0,
+    blocked: 0,
+    awaiting_decision: 0,
+  } as Record<AgentRunStatus, number>
+  if (!isTauri) return empty
+  const db = await getDb()
+  const rows = await db.select<Array<{ status: string; n: number }>>(
+    'SELECT status, COUNT(*) AS n FROM agent_run GROUP BY status',
+  )
+  for (const r of rows) {
+    if (r.status in empty) empty[r.status as AgentRunStatus] = r.n
+  }
+  return empty
+}
 
 /** 历史运行索引行（列表视图，不含全量事件以控传输量）。 */
 export interface RunTraceIndexItem {

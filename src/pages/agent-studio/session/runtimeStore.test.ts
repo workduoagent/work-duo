@@ -21,6 +21,7 @@ import {
   endRun,
   ensureRuntimeBridge,
   getRunningSessionId,
+  getRunMeta,
   isSessionRunning,
   setTerminalHandler,
   resetRuntime,
@@ -46,6 +47,22 @@ describe('runtimeStore 事件归属路由（F007）', () => {
     expect(listeners.has('agent-task-done')).toBe(true)
     expect(listeners.has('agent-event')).toBe(true)
     expect(listeners.has('agent-task-error')).toBe(true)
+    expect(listeners.has('agent-run-started')).toBe(true)
+  })
+
+  it('agent-run-started 把 run 身份落到归属会话，新一轮开始即清空', () => {
+    beginRun('s-run', 'a1', { roundId: 'r1' })
+    expect(getRunMeta('s-run').runId).toBeNull()
+    fire('agent-run-started', {
+      runId: 'run-42',
+      agentId: 'a1',
+      sessionId: 's-run',
+      status: 'running',
+    })
+    expect(getRunMeta('s-run').runId).toBe('run-42')
+    // 同一会话再开一轮：旧 run 身份不得挂在新轮上（否则运行面板会归到上一次运行）
+    beginRun('s-run', 'a1', { roundId: 'r2' })
+    expect(getRunMeta('s-run').runId).toBeNull()
   })
 
   it('beginRun 置运行态；归属终态清空运行态并携带用量触发终态回调', () => {

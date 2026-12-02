@@ -32,12 +32,19 @@ import type {
   PlanBranchGenerated,
   PlanStep,
   RecoveryRequest,
+  RunStartedEvent,
   ThinkingChunk,
   ToolStep,
 } from './types'
 
 /** 单个会话的运行态（全部可序列化，供界面渲染）。 */
 export interface RuntimeState {
+  /**
+   * 本轮运行的身份（AgentStudio 升级 M0）。
+   * 由 Rust 的 `agent-run-started` 事件带出——此前 run_id 是 Rust 私有量，
+   * 前端四个运行面板（DAG / 决策中心 / 产物 / 轨迹）没有归属对象，切页即丢。
+   */
+  runId: string | null
   toolSteps: ToolStep[]
   segments: ChatSegment[]
   streamingText: string
@@ -68,6 +75,8 @@ interface RuntimeRefs {
   /** K3-2 本轮 kb_search 命中聚合池 */
   kbHits: Map<string, KbHit>
   agentId: string | null
+  /** 本轮 run id（运行台账落库与面板归属用） */
+  runId: string | null
   /** 本轮 round id（终态写库用） */
   roundId: string | null
   /** 本轮用户问题（未命名会话改名用） */
@@ -85,6 +94,8 @@ interface RuntimeRefs {
 export interface RunTerminalInfo {
   sessionId: string
   agentId: string | null
+  /** 本轮 run id（v42 运行台账）：终态处理方据此把运行行与轨迹、交付包对上。 */
+  runId: string | null
   roundId: string | null
   lastPrompt: string
   runtime: RuntimeState
@@ -96,6 +107,7 @@ type TerminalHandler = (info: RunTerminalInfo) => void
 
 function emptyState(): RuntimeState {
   return {
+    runId: null,
     toolSteps: [],
     segments: [],
     streamingText: '',
@@ -125,6 +137,7 @@ function emptyRefs(): RuntimeRefs {
     steps: new Map(),
     kbHits: new Map(),
     agentId: null,
+    runId: null,
     roundId: null,
     lastPrompt: '',
     currentStep: null,
@@ -296,6 +309,8 @@ export function beginRun(sessionId: string, agentId: string | null, meta: { roun
   const e = entryOf(sessionId, true)
   if (e) {
     e.refs.agentId = agentId
+    // 新一轮开始即清空上一轮 run 身份（`agent-run-started` 到达后重新填）。
+    e.refs.runId = null
     e.refs.roundId = meta.roundId ?? e.refs.roundId
     if (meta.lastPrompt !== undefined) e.refs.lastPrompt = meta.lastPrompt
     e.refs.steps.clear()
@@ -322,12 +337,13 @@ export function setRunMeta(sessionId: string, meta: { roundId?: string | null; l
   if (meta.lastPrompt !== undefined) e.refs.lastPrompt = meta.lastPrompt
 }
 
-export function getRunMeta(sessionId: string): { roundId: string | null; lastPrompt: string; agentId: string | null } {
+export function getRunMeta(sessionId: string): { roundId: string | null; lastPrompt: string; agentId: string | null; runId: string | null } {
   const e = entries.get(sessionId)
   return {
     roundId: e?.refs.roundId ?? null,
     lastPrompt: e?.refs.lastPrompt ?? '',
     agentId: e?.refs.agentId ?? null,
+    runId: e?.refs.runId ?? null,
   }
 }
 
@@ -635,6 +651,16 @@ export function ensureRuntimeBridge() {
     route((rt, refs) => applyAgentEvent(rt, refs, ev.payload), ev.payload.sessionId)
   })
 
+  // M0 运行身份：Rust 起播建档后把 run_id 落到归属会话。
+  // 有了它，DAG / 决策中心 / 产物 / 轨迹四个面板才第一次有"这一次运行"可挂，
+  // 也才谈得上切页不丢、重启能复原（此前 run_id 是 Rust 私有量，前端不感知）。
+  void listen<RunStartedEvent>('agent-run-started', (ev) => {
+    route((rt, refs) => {
+      refs.runId = ev.payload.runId
+      return { ...rt, runId: ev.payload.runId }
+    }, ev.payload.sessionId)
+  })
+
   void listen<ApprovalRequest>('agent-awaiting-approval', (ev) => {
     const id = ev.payload.sessionId ?? S.runningSessionId
     if (!id) return
@@ -674,6 +700,7 @@ export function ensureRuntimeBridge() {
       fireTerminal({
         sessionId: id,
         agentId: refs.agentId,
+        runId: refs.runId,
         roundId: refs.roundId,
         lastPrompt: refs.lastPrompt,
         runtime: next,
@@ -706,6 +733,7 @@ export function ensureRuntimeBridge() {
       fireTerminal({
         sessionId: id,
         agentId: refs.agentId,
+        runId: refs.runId,
         roundId: refs.roundId,
         lastPrompt: refs.lastPrompt,
         runtime: next,

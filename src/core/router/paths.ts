@@ -21,6 +21,9 @@ export const skillDetailPath = (id: string): string => `/skill-hub/${id}`
 
 export const knowledgeDetailPath = (id: string): string => `/knowledge/${id}`
 
+/** 运行记录（AgentStudio 升级 M0）：一次运行一条账，含卡住/中断/失败的原因 */
+export const agentRunsPath = '/agent-studio/runs'
+
 /** 新建智能体（4 步向导）。注意：必须注册在 'agent-studio/:id/*' 之前，否则会被当 id 吃掉 */
 export const agentNewPath = '/agent-studio/new'
 

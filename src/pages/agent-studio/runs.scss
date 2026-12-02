@@ -1,0 +1,205 @@
+/* 运行记录（AgentStudio 升级 M0）
+   根容器全宽（规范 §6.1），行式列表而非卡片网格——运行是"一条条账"，
+   要的是纵向扫读状态与耗时，不是网格里的对称美感。 */
+.runs {
+  padding: 24px 28px 32px;
+  width: 100%;
+  box-sizing: border-box;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+
+  &__head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 18px;
+    flex-shrink: 0;
+  }
+
+  &__title {
+    margin: 0;
+    font-size: 22px;
+    font-weight: 650;
+    color: var(--color-foreground-intense);
+  }
+
+  &__lead {
+    margin: 6px 0 0;
+    font-size: 13px;
+    color: var(--color-foreground-muted);
+    max-width: 720px;
+  }
+
+  &__toolbar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 14px;
+    flex-shrink: 0;
+    flex-wrap: wrap;
+  }
+
+  &__agent-select {
+    min-width: 180px;
+  }
+
+  &__list {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  &__row {
+    display: grid;
+    grid-template-columns: 92px minmax(160px, 1fr) auto 96px;
+    align-items: center;
+    gap: 14px;
+    padding: 12px 14px;
+    text-align: left;
+    font: inherit;
+    color: inherit;
+    background: var(--color-background-subtle);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-md);
+    cursor: pointer;
+    transition: border-color 0.16s ease, background-color 0.16s ease;
+
+    &:hover {
+      border-color: var(--color-brand-600);
+      background: var(--color-background-hover);
+    }
+
+    /* 进行中的行给一条左侧指示，扫列表时不用读文字就知道哪条在跑 */
+    &.is-live {
+      border-left: 3px solid var(--color-brand-600);
+    }
+  }
+
+  &__row-status {
+    display: flex;
+  }
+
+  &__row-agent {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  &__row-name {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--color-foreground);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  &__row-workspace {
+    font-size: 12px;
+    color: var(--color-foreground-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  &__row-nums {
+    display: flex;
+    gap: 14px;
+  }
+
+  &__row-num {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 12px;
+    color: var(--color-foreground-muted);
+    white-space: nowrap;
+  }
+
+  &__row-time {
+    font-size: 12px;
+    color: var(--color-foreground-muted);
+    text-align: right;
+    white-space: nowrap;
+  }
+
+  &__detail {
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+
+  &__detail-sub {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--color-foreground-intense);
+  }
+
+  &__detail-empty {
+    margin: 0;
+    font-size: 13px;
+    color: var(--color-foreground-muted);
+  }
+
+  &__pins {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  &__pin {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    font-size: 13px;
+    background: var(--color-background-subtle);
+    border: 1px solid var(--color-border-muted);
+    border-radius: var(--radius-sm);
+  }
+
+  &__pin-kind {
+    flex-shrink: 0;
+    min-width: 76px;
+    color: var(--color-foreground-muted);
+    font-size: 12px;
+  }
+
+  &__pin-name {
+    flex: 1;
+    min-width: 0;
+    color: var(--color-foreground);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  &__pin-digest {
+    flex-shrink: 0;
+    padding: 1px 6px;
+    font-size: 11px;
+    color: var(--color-code-fg);
+    background: var(--color-code-bg);
+    border: 1px solid var(--color-code-border);
+    border-radius: var(--radius-sm);
+  }
+
+  &__detail-actions {
+    display: flex;
+    gap: 10px;
+  }
+}
