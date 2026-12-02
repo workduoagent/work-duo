@@ -222,11 +222,53 @@ PR/CI 门禁、席位与共享积分、OS 级沙箱（Seatbelt/bwrap/Win ACL）�
   路由归属）、`runtimeStore.test.ts` 加 1 例（run-started 落归属会话 + 新一轮清空旧身份）。
 
 **自检结果**
-`cargo check` 无警告｜`cargo test --lib` 273 项全过｜`tsc --noEmit` 0 error｜
-`eslint`（新改文件）0 error 0 warning｜`vitest` 29 文件 233 项全过。
+`cargo check` 无警告｜`cargo test --lib` 274 项全过｜`tsc --noEmit` 0 error｜
+`eslint`（新改文件）0 error 0 warning｜`vitest` 29 文件 233 项全过｜
+**真机 5 轮已跑通**（见下节）；运行记录页三个新模块 vite 转译 HTTP 200。
 
-**尚未点验的部分（须真机）**：建档与终态落库的真实链路、运行记录页在 1280px 下的排版、
-App 重启后 `blocked` 行是否出现。验证步骤见提交说明。
+**唯一仍未由我验的一项**：页面在 Tauri webview 里的实际排版——本机没有可驱动的浏览器，
+仓库未装 Playwright，且按约定我不自行安装依赖。数据链路不受此项影响。
+
+### M0 真机自测结果（2026-12-02 17:33–17:45，经内建 MCP 驱动）
+
+跑法：`npm run tauri` 起 dev 实例（数据目录 `com.workduo.dev`，与安装包隔离），
+经 `agent_run_task` / `agent_cancel_task` 驱动 5 轮真实任务，直接读库核对台账。
+
+| run | 结局 | 库里记录 | 判定 |
+|---|---|---|---|
+| 第 1 轮（修复前） | 成功 | status=succeeded 但 token=0、trace_persisted=0 | ❌ 暴露回归（见下） |
+| 第 2 轮 | 成功 | succeeded / done / 2153+7 token / 轨迹已归档 | ✅ |
+| 第 3 轮 | 立刻取消 | cancelled / user_cancel / 7.2s 墙钟 | ✅ |
+| 第 4 轮 | 跑 73s 后取消 | cancelled / **2900+798 token 保留** / 轨迹已归档 | ✅ 部分开销不丢 |
+| 第 5 轮 | 跑 45s 时 `taskkill /F` | 重启后自动收敛为 **blocked / orphaned** | ✅ 「中断」第一次可见 |
+
+起播即建档也验到了：第 4、5 轮在跑的过程中查库，行确实是 `running`（修复前必须等终态）。
+
+### 自测抓出并修掉的回归（比 M0 本身更要紧）
+
+**F014 把 `run_task` 包进 `tokio::spawn` 做 panic 隔离时，`run_id` 的 task_local 作用域断了**——
+task_local 不跨 spawn 继承。后果是三条同时失效，且全是静默的：
+
+1. 所有事件落进 `run_id=""` 的默认桶 ⇒ #8 per-run 轨迹隔离（2026-09-22 修的）等于没修，
+   并发 run 串台；`agent_get_run_trace` 对任何 run_id 都返回空；
+2. F007 事件归属会话戳丢失（`current_session_id()` 取不到桶）⇒ 前端回退"正在运行会话"猜测路由；
+3. `agent_run_trace` 落库的 `run_id / agent_id / session_id` 三列全为空，v32 那两条索引白建。
+
+证据：修复前那一轮在 `agent_run_trace` 里落成 `run_id=""`、`agent_id=null`、`session_id=null`，
+但 reply 与 token 是真实数据；库里 10-13 那条空 run_id 行即此病的历史样本。
+
+修法：在两条入口的内层 `tokio::spawn` 顶层重注 `with_run_id_scope`。
+回归锚：`events.rs` 新增单测 `tokio_spawn_does_not_inherit_run_scope_unless_reinjected`，
+把"不重注就拿不到"这件事本身钉成断言，防止第三次踩。
+
+修后 `agent_get_run_trace` 立刻恢复可用（实测返回 intent / plan / step 全事件流）——
+**这意味着外部驱动 Agent 观测本机的通道此前一直是断的**。
+
+### 顺带纠正一处方案里的表述
+
+`verifier.rs` 并非"没有断言"：计划产物里带 `success_criteria`
+（`file_nonempty` / `text_contains` / `text_min_lines` 等类型，实测第 4 轮生成了 12 条）。
+缺的是**被验方必须提交终态**这一环，以及断言结果的落库与可统计。M1 的描述按此收敛。
 
 ### M0 拆解（施工面）
 
