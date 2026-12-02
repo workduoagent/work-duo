@@ -121,6 +121,51 @@ fn diff_line_counts(before: Option<&str>, after: Option<&str>) -> (u32, u32) {
     ((m as u32).saturating_sub(lcs), (n as u32).saturating_sub(lcs))
 }
 
+/// 「这个工具没被执行」的现场信息——Skip 与 Timeout 两条分支共用同一份记账。
+struct UnexecutedTool<'a> {
+    step_id: &'a str,
+    tool_name: &'a str,
+    call_id: &'a str,
+    args: &'a Value,
+    sensitive: bool,
+    current_step: usize,
+    op: Option<&'a str>,
+    path_arg: &'a Option<String>,
+}
+
+/// 未获授权 / 未获人工决策的公共记账：工具行落 `failed`（否则前端那行永远转圈）、
+/// 原因作为 tool 结果回灌模型（每个 tool_call 都必须有回执，否则下一轮请求直接报错）、
+/// 运行打降级标记。`note` 是给用户看的文本，`degrade` 是台账里的降级原因。
+fn record_unexecuted_tool(
+    app: &AppHandle,
+    t: &UnexecutedTool<'_>,
+    messages: &mut Vec<Value>,
+    degrade: String,
+    note: &str,
+) {
+    events::mark_run_degraded(degrade);
+    events::emit_tool_finished(app, &ToolStep {
+        call_id: t.step_id.into(),
+        tool_name: t.tool_name.into(),
+        status: "failed".into(),
+        sensitive: t.sensitive,
+        args: Some(serde_json::to_string(t.args).unwrap_or_default()),
+        result: Some(note.into()),
+        duration_ms: None,
+        created_at: now_ms(),
+        step: Some(t.current_step),
+        op: t.op.map(|s| s.to_string()),
+        path: t.path_arg.clone(),
+        lines_added: None,
+        lines_removed: None,
+    });
+    messages.push(json!({
+        "role": "tool",
+        "tool_call_id": t.call_id,
+        "content": note
+    }));
+}
+
 /// 执行一轮 LLM 返回的全部 tool_calls：把 assistant 消息与所有工具结果按序压入 messages。
 /// `run_task`（遗留全局循环）与 `pipeline`（微 ReAct 子任务）共用，避免两份逻辑漂移。
 ///
@@ -368,13 +413,15 @@ pub(crate) async fn run_tool_calls_round(
             .await
             {
                 Ok(Ok(o)) => o,
+                // 通道断（发送端被 drop）与超时是两件事，都归 Timeout，但原因分开写：
+                // 前者是任务被停止/窗口关闭，后者是没人答。
                 Ok(Err(_)) => {
                     approval.cancel(&approval_id).await;
-                    ApprovalOutcome::Skip
+                    ApprovalOutcome::Timeout("审批通道已撤销（任务停止或窗口关闭）")
                 }
                 Err(_) => {
                     approval.cancel(&approval_id).await;
-                    ApprovalOutcome::Skip
+                    ApprovalOutcome::Timeout("等待人工决策超时")
                 }
             };
             tracing::info!("[agent] tool_round: Host 审批完成 approval_id={} outcome={:?}", approval_id, host_outcome);
@@ -382,29 +429,50 @@ pub(crate) async fn run_tool_calls_round(
                 ApprovalOutcome::Approve => {}
                 ApprovalOutcome::Takeover(g) => takeover_guidance = Some(g.clone()),
                 ApprovalOutcome::Skip => {
-                    // 未获授权 = 这一步没做成。记进降级清单，运行终态不得记纯成功（M1-3）。
-                    events::mark_run_degraded(format!("{tool_name} 未获授权，本步骤已跳过"));
-                    events::emit_tool_finished(app, &ToolStep {
-                        call_id: step_id.clone(),
-                        tool_name: tool_name.clone(),
-                        status: "failed".into(),
-                        sensitive,
-                        args: Some(serde_json::to_string(&args).unwrap_or_default()),
-                        result: Some("用户跳过执行（未授权）".into()),
-                        duration_ms: None,
-                        created_at: now_ms(),
-                        step: Some(current_step),
-                        op: op.map(|s| s.to_string()),
-                        path: path_arg.clone(),
-                        lines_added: None,
-                        lines_removed: None,
-                    });
-                    messages.push(json!({
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "content": skip_note
-                    }));
+                    // 用户明确说算了：本工具不执行，整步继续（下一步未必需要它）。
+                    record_unexecuted_tool(
+                        app,
+                        &UnexecutedTool {
+                            step_id: &step_id,
+                            tool_name: &tool_name,
+                            call_id: &call_id,
+                            args: &args,
+                            sensitive,
+                            current_step,
+                            op,
+                            path_arg: &path_arg,
+                        },
+                        messages,
+                        format!("{tool_name} 未获授权，本步骤已跳过"),
+                        skip_note,
+                    );
                     continue;
+                }
+                ApprovalOutcome::Timeout(why) => {
+                    // 根本没收到人工决策：等到超时，或审批通道被任务停止/窗口关闭撤走。
+                    // 按**拒绝**处理并终止整步——没人看着的时候让模型换个工具接着试，
+                    // 就是无人值守地烧钱，而这正是过去把它混进 Skip 的代价（M1-3③ 第 3 步）。
+                    let note =
+                        format!("未获人工决策（{why}），本步骤已终止；不要改用其他工具重试这一步");
+                    record_unexecuted_tool(
+                        app,
+                        &UnexecutedTool {
+                            step_id: &step_id,
+                            tool_name: &tool_name,
+                            call_id: &call_id,
+                            args: &args,
+                            sensitive,
+                            current_step,
+                            op,
+                            path_arg: &path_arg,
+                        },
+                        messages,
+                        format!("{tool_name} 未获人工决策（{why}），本步骤终止"),
+                        &note,
+                    );
+                    iter_had_error = true;
+                    last_err = Some(note);
+                    break;
                 }
             }
         }
@@ -443,13 +511,15 @@ pub(crate) async fn run_tool_calls_round(
             .await
             {
                 Ok(Ok(o)) => o,
+                // 通道断（发送端被 drop）与超时是两件事，都归 Timeout，但原因分开写：
+                // 前者是任务被停止/窗口关闭，后者是没人答。
                 Ok(Err(_)) => {
                     approval.cancel(&approval_id).await;
-                    ApprovalOutcome::Skip
+                    ApprovalOutcome::Timeout("审批通道已撤销（任务停止或窗口关闭）")
                 }
                 Err(_) => {
                     approval.cancel(&approval_id).await;
-                    ApprovalOutcome::Skip
+                    ApprovalOutcome::Timeout("等待人工决策超时")
                 }
             };
             tracing::info!(
@@ -464,29 +534,50 @@ pub(crate) async fn run_tool_calls_round(
                     takeover_guidance = Some(g.clone());
                 }
                 ApprovalOutcome::Skip => {
-                    // 未获授权 = 这一步没做成。记进降级清单，运行终态不得记纯成功（M1-3）。
-                    events::mark_run_degraded(format!("{tool_name} 未获授权，本步骤已跳过"));
-                    events::emit_tool_finished(app, &ToolStep {
-                        call_id: step_id.clone(),
-                        tool_name: tool_name.clone(),
-                        status: "failed".into(),
-                        sensitive,
-                        args: Some(serde_json::to_string(&args).unwrap_or_default()),
-                        result: Some("用户跳过执行（未授权）".into()),
-                        duration_ms: None,
-                        created_at: now_ms(),
-                        step: Some(current_step),
-                        op: op.map(|s| s.to_string()),
-                        path: path_arg.clone(),
-                        lines_added: None,
-                        lines_removed: None,
-                    });
-                    messages.push(json!({
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "content": skip_note
-                    }));
+                    // 用户明确说算了：本工具不执行，整步继续（下一步未必需要它）。
+                    record_unexecuted_tool(
+                        app,
+                        &UnexecutedTool {
+                            step_id: &step_id,
+                            tool_name: &tool_name,
+                            call_id: &call_id,
+                            args: &args,
+                            sensitive,
+                            current_step,
+                            op,
+                            path_arg: &path_arg,
+                        },
+                        messages,
+                        format!("{tool_name} 未获授权，本步骤已跳过"),
+                        skip_note,
+                    );
                     continue;
+                }
+                ApprovalOutcome::Timeout(why) => {
+                    // 根本没收到人工决策：等到超时，或审批通道被任务停止/窗口关闭撤走。
+                    // 按**拒绝**处理并终止整步——没人看着的时候让模型换个工具接着试，
+                    // 就是无人值守地烧钱，而这正是过去把它混进 Skip 的代价（M1-3③ 第 3 步）。
+                    let note =
+                        format!("未获人工决策（{why}），本步骤已终止；不要改用其他工具重试这一步");
+                    record_unexecuted_tool(
+                        app,
+                        &UnexecutedTool {
+                            step_id: &step_id,
+                            tool_name: &tool_name,
+                            call_id: &call_id,
+                            args: &args,
+                            sensitive,
+                            current_step,
+                            op,
+                            path_arg: &path_arg,
+                        },
+                        messages,
+                        format!("{tool_name} 未获人工决策（{why}），本步骤终止"),
+                        &note,
+                    );
+                    iter_had_error = true;
+                    last_err = Some(note);
+                    break;
                 }
             }
         } else if sensitive && !policy_granted && host_denied.is_none() && host_approval_req.is_none() {
@@ -532,13 +623,15 @@ pub(crate) async fn run_tool_calls_round(
             .await
             {
                 Ok(Ok(o)) => o,
+                // 通道断（发送端被 drop）与超时是两件事，都归 Timeout，但原因分开写：
+                // 前者是任务被停止/窗口关闭，后者是没人答。
                 Ok(Err(_)) => {
                     approval.cancel(&approval_id).await;
-                    ApprovalOutcome::Skip
+                    ApprovalOutcome::Timeout("审批通道已撤销（任务停止或窗口关闭）")
                 }
                 Err(_) => {
                     approval.cancel(&approval_id).await;
-                    ApprovalOutcome::Skip
+                    ApprovalOutcome::Timeout("等待人工决策超时")
                 }
             };
             tracing::info!(
@@ -552,29 +645,50 @@ pub(crate) async fn run_tool_calls_round(
                     takeover_guidance = Some(g.clone());
                 }
                 ApprovalOutcome::Skip => {
-                    // 未获授权 = 这一步没做成。记进降级清单，运行终态不得记纯成功（M1-3）。
-                    events::mark_run_degraded(format!("{tool_name} 未获授权，本步骤已跳过"));
-                    events::emit_tool_finished(app, &ToolStep {
-                        call_id: step_id.clone(),
-                        tool_name: tool_name.clone(),
-                        status: "failed".into(),
-                        sensitive,
-                        args: Some(serde_json::to_string(&args).unwrap_or_default()),
-                        result: Some("用户跳过执行（未授权）".into()),
-                        duration_ms: None,
-                        created_at: now_ms(),
-                        step: Some(current_step),
-                        op: op.map(|s| s.to_string()),
-                        path: path_arg.clone(),
-                        lines_added: None,
-                        lines_removed: None,
-                    });
-                    messages.push(json!({
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "content": skip_note
-                    }));
+                    // 用户明确说算了：本工具不执行，整步继续（下一步未必需要它）。
+                    record_unexecuted_tool(
+                        app,
+                        &UnexecutedTool {
+                            step_id: &step_id,
+                            tool_name: &tool_name,
+                            call_id: &call_id,
+                            args: &args,
+                            sensitive,
+                            current_step,
+                            op,
+                            path_arg: &path_arg,
+                        },
+                        messages,
+                        format!("{tool_name} 未获授权，本步骤已跳过"),
+                        skip_note,
+                    );
                     continue;
+                }
+                ApprovalOutcome::Timeout(why) => {
+                    // 根本没收到人工决策：等到超时，或审批通道被任务停止/窗口关闭撤走。
+                    // 按**拒绝**处理并终止整步——没人看着的时候让模型换个工具接着试，
+                    // 就是无人值守地烧钱，而这正是过去把它混进 Skip 的代价（M1-3③ 第 3 步）。
+                    let note =
+                        format!("未获人工决策（{why}），本步骤已终止；不要改用其他工具重试这一步");
+                    record_unexecuted_tool(
+                        app,
+                        &UnexecutedTool {
+                            step_id: &step_id,
+                            tool_name: &tool_name,
+                            call_id: &call_id,
+                            args: &args,
+                            sensitive,
+                            current_step,
+                            op,
+                            path_arg: &path_arg,
+                        },
+                        messages,
+                        format!("{tool_name} 未获人工决策（{why}），本步骤终止"),
+                        &note,
+                    );
+                    iter_had_error = true;
+                    last_err = Some(note);
+                    break;
                 }
             }
         }

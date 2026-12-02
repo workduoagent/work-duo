@@ -45,13 +45,20 @@ struct Pending {
 /// 审批结果（发回运行时）。
 ///
 /// - `Approve`：授权执行；
-/// - `Skip`：跳过本次调用（不执行、不重试，按原计划继续下一步，记 skipped）；
-/// - `Takeover(guidance)`：授权执行 + 注入用户补充指示引导重跑（Mixed-initiative）。
+/// - `Skip`：**用户明确选了跳过**（不执行、不重试，按原计划继续下一步，记 skipped）；
+/// - `Takeover(guidance)`：授权执行 + 注入用户补充指示引导重跑（Mixed-initiative）；
+/// - `Timeout(reason)`：**没有收到任何人工决策**——等超时，或审批通道被撤销。
+///
+/// `Skip` 与 `Timeout` 分开是必须的：过去两条都收敛成 `Skip`，于是运行台账里
+/// "用户看了一眼说算了" 和 "没人在线、卡到自动放行/丢弃" 长得一模一样，
+/// 降级原因、复盘、以及"该不该继续烧下一轮 token"三件事都没法分别处置。
+/// 超时按**拒绝**处理并终止本步骤：没人应答时让模型换别的工具接着试，等于无人值守地烧钱。
 #[derive(Debug, Clone)]
 pub enum ApprovalOutcome {
     Approve,
     Skip,
     Takeover(String),
+    Timeout(&'static str),
 }
 
 /// 审批管理器（托管于 Tauri State）。
