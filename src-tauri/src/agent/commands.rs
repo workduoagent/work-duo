@@ -507,6 +507,34 @@ pub struct AgentStatusDetail {
     pub interrupted: bool,
 }
 
+/// 探测某智能体当前任务的人工门禁挂起（tool 审批 / plan 门禁 / recovery 恢复）。
+///
+/// 工作台控制塔与 `build_status_detail` 共用的单一事实源；返回的 JSON 携带
+/// `kind` 字段供前端区分门禁类型。无挂起返回 `None`。
+async fn probe_run_pending(runtime: &AgentRuntime, agent_id: &str) -> Option<serde_json::Value> {
+    let task = runtime.resolve_task_state(Some(agent_id)).ok()?;
+    if task.approval.has_pending().await {
+        return task
+            .approval
+            .current_request()
+            .await
+            .map(|req| serde_json::json!({ "kind": "tool", "request": req }));
+    }
+    if task.plan_approval.is_blocked() {
+        if let Some((goal, step_count)) = task.plan_approval.snapshot() {
+            return Some(
+                serde_json::json!({ "kind": "plan", "goal": goal, "stepCount": step_count }),
+            );
+        }
+    }
+    if task.recovery.is_blocked() {
+        if let Some(req) = task.recovery.snapshot() {
+            return Some(serde_json::json!({ "kind": "recovery", "request": req }));
+        }
+    }
+    None
+}
+
 /// 组装一次状态详情（读 run_registry + 探测审批 Hub）。
 async fn build_status_detail(
     runtime: &AgentRuntime,
@@ -529,28 +557,73 @@ async fn build_status_detail(
         interrupted: false,
     };
     if rec.status == "running" {
-        if let Ok(task) = runtime.resolve_task_state(Some(&rec.agent_id)) {
-            if task.approval.has_pending().await {
-                if let Some(req) = task.approval.current_request().await {
-                    detail.waiting_approval = true;
-                    detail.pending = Some(serde_json::json!({ "kind": "tool", "request": req }));
-                }
-            } else if task.plan_approval.is_blocked() {
-                if let Some((goal, step_count)) = task.plan_approval.snapshot() {
-                    detail.waiting_approval = true;
-                    detail.pending =
-                        Some(serde_json::json!({ "kind": "plan", "goal": goal, "stepCount": step_count }));
-                }
-            } else if task.recovery.is_blocked() {
-                if let Some(req) = task.recovery.snapshot() {
-                    detail.recovery_waiting = true;
-                    detail.pending =
-                        Some(serde_json::json!({ "kind": "recovery", "request": req }));
-                }
+        if let Some(p) = probe_run_pending(runtime, &rec.agent_id).await {
+            if p.get("kind").and_then(|k| k.as_str()) == Some("recovery") {
+                detail.recovery_waiting = true;
+            } else {
+                detail.waiting_approval = true;
             }
+            detail.pending = Some(p);
         }
     }
     Ok(detail)
+}
+
+/// 工作台控制塔的单条运行简报（activeRuns 元素；挂起时含 pending 摘要）。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkbenchRunBrief {
+    pub run_id: String,
+    pub agent_id: String,
+    pub session_id: Option<String>,
+    pub started_at: i64,
+    /// 门禁挂起摘要（`{kind:"tool"|"plan"|"recovery", ...}`），无挂起为 `None`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending: Option<serde_json::Value>,
+}
+
+/// 工作台控制塔总览：全部活跃 run + 跨 run 聚合的待决策挂起。
+///
+/// 运行态在内存 `run_registry`，SQLite 不可见——前端无法遍历，必须经此命令。
+/// 小分队运行态在 `agent_squad_session` 表（status='RUNNING'），由前端 mapper 直查。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkbenchOverview {
+    pub active_runs: Vec<WorkbenchRunBrief>,
+    /// 仅含当前有门禁挂起的 run（按 started_at 升序，先挂起的排前面）。
+    pub pendings: Vec<WorkbenchRunBrief>,
+}
+
+/// 工作台控制塔：列出全部活跃 run 与待决策挂起（供工作台页一屏总览）。
+#[tauri::command]
+pub async fn workbench_overview(
+    runtime: State<'_, AgentRuntime>,
+) -> Result<WorkbenchOverview, String> {
+    let running: Vec<crate::agent::engine::runtime::RunRecord> = {
+        let reg = runtime.run_registry.lock().await;
+        reg.values()
+            .filter(|r| r.status == "running")
+            .cloned()
+            .collect()
+    };
+    let mut active_runs = Vec::with_capacity(running.len());
+    let mut pendings = Vec::new();
+    for rec in &running {
+        let pending = probe_run_pending(&runtime, &rec.agent_id).await;
+        let brief = WorkbenchRunBrief {
+            run_id: rec.run_id.clone(),
+            agent_id: rec.agent_id.clone(),
+            session_id: rec.session_id.clone(),
+            started_at: rec.started_at,
+            pending: pending.clone(),
+        };
+        if pending.is_some() {
+            pendings.push(brief.clone());
+        }
+        active_runs.push(brief);
+    }
+    pendings.sort_by_key(|b| b.started_at);
+    Ok(WorkbenchOverview { active_runs, pendings })
 }
 
 /// 自测闭环：按 `run_id` 查询单次运行状态（含审批挂起详情）。

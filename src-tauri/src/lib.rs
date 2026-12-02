@@ -168,6 +168,7 @@ pub fn run() {
             bun_manager::run_node_script,
             agent::commands::run_agent_task,
             agent::commands::run_task_ex,
+            agent::commands::workbench_overview,
             agent::commands::get_status,
             agent::commands::wait_task,
             agent::commands::run_squad_task,

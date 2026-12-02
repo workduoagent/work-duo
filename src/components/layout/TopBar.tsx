@@ -1,6 +1,7 @@
 import {useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentType} from 'react'
 import {useLocation, useNavigate} from 'react-router-dom'
 import {
+    LayoutDashboard,
     Boxes,
     BookOpen,
     Bot,
@@ -38,6 +39,14 @@ interface MenuNode {
 //   {key: 'home', label: '首页', icon: Home, path: ROUTES.dashboard},
 // 届时 routeToTopKey 的 `pathname === ROUTES.dashboard` 分支也需一并恢复。
 const MENUS: MenuNode[] = [
+    {
+        // 2026-10-13 加回「工作台」菜单（控制塔方案落地，接替 2026-10-08 移除的「首页」）。
+        // path 是 '/'，routeToTopKey 对它做精确匹配（startsWith 会吞掉所有路由）。
+        key: 'workbench',
+        label: '工作台',
+        icon: LayoutDashboard,
+        path: ROUTES.dashboard,
+    },
     {
         key: 'treasure',
         label: '百宝箱',
@@ -77,10 +86,13 @@ MENUS.forEach((m) => (m.children ?? []).forEach((c) => (PARENT_OF[c.key] = m.key
  * 且 `if (!top) return` 会让后续路由变化也不更新选中态。
  * 首页当前是**默认落地页**（hash 为空即渲染它），本就没有菜单入口，不参与高亮。
  */
-function routeToTopKey(pathname: string): string | null {
-    // 叶子菜单：path 前缀匹配（如 /knowledge/:id 仍归属「知识库」）
+export function routeToTopKey(pathname: string): string | null {
+    // 叶子菜单：path 前缀匹配（如 /knowledge/:id 仍归属「知识库」）。
+    // 工作台 path 是 '/'，必须精确匹配——否则 startsWith('/') 会先于其他菜单命中每一条路由，
+    // 全站高亮都被它吞掉（上面的独立精确分支挡不住，循环仍会重复命中同一个 key）。
     for (const m of MENUS) {
-        if (!m.children && m.path && pathname.startsWith(m.path)) return m.key
+        if (m.children || !m.path) continue
+        if (m.path === '/' ? pathname === '/' : pathname.startsWith(m.path)) return m.key
     }
     // 分组：任一子项的 path 命中即高亮该分组（原先这里只硬编码了百宝箱）
     for (const m of MENUS) {

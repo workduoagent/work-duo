@@ -1,6 +1,6 @@
 import { createHashRouter } from 'react-router-dom'
 import { AppLayout } from '@/components/layout/AppLayout'
-import DashboardPage from '@/pages/dashboard'
+import WorkbenchPage from '@/pages/dashboard'
 import ModelSettingsPage from '@/pages/model-settings'
 import KnowledgeListPage from '@/pages/knowledge'
 import KnowledgeDetailPage from '@/pages/knowledge/components/detail.tsx'
@@ -27,7 +27,7 @@ export const router = createHashRouter([
     path: '/',
     element: <AppLayout />,
     children: [
-      { index: true, element: <DashboardPage /> },
+      { index: true, element: <WorkbenchPage /> },
       { path: 'model-settings', element: <ModelSettingsPage /> },
       { path: 'knowledge', element: <KnowledgeListPage /> },
       { path: 'knowledge/:id', element: <KnowledgeDetailPage /> },
