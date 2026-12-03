@@ -2,7 +2,7 @@
 -- Work Duo 本地数据库初始化脚本（DDL 单一事实源）
 -- 当前 schema 版本（台账 S11）：每次 DDL 变更时同步递增（与 updater.sql 末段版本号一致），
 -- SqlService.updateTables 读取此标记作为 user_version 封存目标。
--- SCHEMA_VERSION: 46
+-- SCHEMA_VERSION: 47
 -- 由 InitContext 在「每次启动」时幂等执行：
 --   - CREATE TABLE IF NOT EXISTS：表已存在则跳过，不会重建/丢数据；
 --   - INSERT OR IGNORE：种子已存在则跳过，不会重复插入。
@@ -410,6 +410,11 @@ CREATE TABLE IF NOT EXISTS agent_project
     is_pinned      INTEGER NOT NULL DEFAULT 0,     -- 是否置顶（0: 否, 1: 是）
     is_archived    INTEGER NOT NULL DEFAULT 0,     -- 是否归档（0: 否, 1: 是）
     custom_rules   TEXT,                           -- 项目专属 System Prompt 注入规则
+    -- v47（T2 活体回路）：工程自己声明"怎么算活着"。JSON 数组
+    --   [{kind: build|test|lint|custom, name, command, timeout_sec?}]，命令 cwd 固定为本工程 root_path。
+    --   NULL = 从未声明（引擎不跑任何检查）；"[]" = 显式清空（updateProject 走 COALESCE，
+    --   清空只能写空数组，不能写 NULL——写 NULL 等于"这次没带，别动"）。
+    health_checks  TEXT,
     last_active_at INTEGER NOT NULL,               -- 最后活跃时间戳（用于排序，每次新建/追加轮次都刷新）
     created_at     INTEGER NOT NULL,               -- 创建时间戳（Unix ms）
     updated_at     INTEGER NOT NULL               -- 更新时间戳（Unix ms）
@@ -1092,3 +1097,31 @@ CREATE TABLE IF NOT EXISTS agent_project_ref
     CONSTRAINT uk_agent_project UNIQUE (agent_id, project_id)
 );
 CREATE INDEX IF NOT EXISTS idx_agent_project_ref_project ON agent_project_ref (project_id, agent_id);
+
+-- ---------- v47：AgentStudio 升级 T2——活体回路（工程声明"怎么算活着"） ----------
+-- 修的是审计 §2.2 记的那件事：**跑完 ≠ 干成**。步骤级断言（file_nonempty / text_contains /
+-- command_succeeded）只能证明"这一步跑过一条命令且退出 0"，证明不了整个工程还能构建、
+-- 测试还绿。于是它改坏 20 个文件之后照样报 succeeded，而用户看台账是看不出来的。
+-- 机制：run 收尾时由引擎执行 `agent_project.health_checks` 声明的命令（不过审批——命令是
+-- 用户在工程设置里显式写下的，等价预授权白名单），逐条落一行，任一不通过则
+-- `agent_run.status=failed / ended_reason=health_failed`，失败明细（文件/行/消息）存这里。
+-- 为什么不再给 agent_run 加状态列：通过与否可由本表按 run_id 聚合得出，
+-- 两处记同一个事实迟早不一致（本项目已因"状态词汇分裂"修过一次，见 fb9a91c）。
+CREATE TABLE IF NOT EXISTS agent_run_health
+(
+    run_id        TEXT    NOT NULL,                -- 归属运行（agent_run.run_id）
+    seq           INTEGER NOT NULL,                -- 声明顺序（1 起）：先构建后测试要能按序回看
+    kind          TEXT    NOT NULL,                -- build | test | lint | custom
+    name          TEXT,                            -- 人读名；未填由引擎填 "kind #seq"
+    command       TEXT    NOT NULL,                -- 实际执行的命令原文（留痕，不只是"配置里写过"）
+    cwd           TEXT,                            -- 执行目录（工程根；空=未绑定工作区）
+    exit_code     INTEGER,                         -- NULL = 进程根本没跑成（启动/等待失败），区别于非 0
+    timed_out     INTEGER NOT NULL DEFAULT 0,      -- 1 = 撞超时被 kill（0/1）
+    duration_ms   INTEGER,
+    passed        INTEGER NOT NULL,                -- 1 = 退出码 0 且未超时；其余一律 0
+    failures_json TEXT,                            -- [{file,line,message}]，最多 40 条（超出在 summary 里报数）
+    summary       TEXT,                            -- 人读一句：结果 + 末段输出摘要
+    created_at    INTEGER NOT NULL,
+    -- 主键即 (run_id, seq)：按 run_id 前缀查询已经走这个索引，不再另建冗余索引。
+    PRIMARY KEY (run_id, seq)
+);

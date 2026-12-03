@@ -408,9 +408,40 @@ export interface AgentProjectRow {
   is_pinned: number
   is_archived: number
   custom_rules: string | null
+  /**
+   * v47（T2 活体回路）：工程声明的"怎么算活着"检查，JSON 数组文本
+   * `[{kind:'build'|'test'|'lint'|'custom', name, command, timeout_sec?}]`。
+   * `null` = 从未声明（引擎一条都不跑）；`'[]'` = 显式清空。
+   * 区分这两个值是必要的：`updateProject` 走 COALESCE，写 null 表示"这次没带，别动"。
+   */
+  health_checks: string | null
   last_active_at: number
   created_at: number
   updated_at: number
+}
+
+/**
+ * 活体检查结果表（agent_run_health，v47 / T2）行映射。
+ * 一次运行按声明顺序逐条落行；主键即 (run_id, seq)，按 run_id 前缀查询走同一个索引。
+ */
+export interface AgentRunHealthRow {
+  run_id: string
+  seq: number
+  kind: 'build' | 'test' | 'lint' | 'custom' | string
+  name: string | null
+  command: string
+  cwd: string | null
+  /** `null` = 进程根本没跑成（启动/等待失败），与非 0 退出码是两件事。 */
+  exit_code: number | null
+  /** 1 = 撞超时被 kill */
+  timed_out: number
+  duration_ms: number | null
+  /** 1 = 退出码 0 且未超时；其余一律 0。 */
+  passed: number
+  /** JSON 文本 `[{file, line, message}]`，最多 40 条；被截断的条数写在 summary。 */
+  failures_json: string | null
+  summary: string | null
+  created_at: number
 }
 
 /** 智能体对话轮次表（agent_conversation_round）行映射。 */

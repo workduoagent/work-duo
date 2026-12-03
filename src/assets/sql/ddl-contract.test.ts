@@ -334,9 +334,97 @@ describe('DDL 单一事实源（F019 / F020）', () => {
     const version = /SCHEMA_VERSION:\s*(\d+)/.exec(init)?.[1]
     const updater = readFileSync(join(HERE, 'updater.sql'), 'utf8')
     const sections = [...updater.matchAll(/-{5,}\s*v(\d+)/g)].map((m) => Number(m[1]))
-    expect(version, 'init.sql 没有 SCHEMA_VERSION 标记').toBe('46')
+    expect(version, 'init.sql 没有 SCHEMA_VERSION 标记').toBe('47')
     expect(Math.max(...sections), 'updater.sql 末段版本号与 SCHEMA_VERSION 不一致').toBe(
       Number(version),
     )
+  })
+
+  /**
+   * v47（AgentStudio 升级 T2 活体回路）：工程的"怎么算活着"声明 + 每次运行的检查结果台账。
+   * 同样真执行：这类表引擎侧是 sqlx 直写、前端是 mapper 直读，两边列名靠人记，
+   * 拼错就是"检查跑了但台账永远空"——tsc 与 cargo 都查不出来。
+   */
+  it('v47：活体检查列与结果表建表即就位，写读闭环可执行', () => {
+    const db = buildDb()
+    const projCols = (
+      db.prepare('PRAGMA table_info(agent_project)').all() as Array<{ name: string }>
+    ).map((c) => c.name)
+    expect(projCols, 'agent_project 缺 health_checks').toContain('health_checks')
+
+    const healthCols = (
+      db.prepare('PRAGMA table_info(agent_run_health)').all() as Array<{ name: string }>
+    ).map((c) => c.name)
+    for (const col of [
+      'run_id',
+      'seq',
+      'kind',
+      'name',
+      'command',
+      'cwd',
+      'exit_code',
+      'timed_out',
+      'duration_ms',
+      'passed',
+      'failures_json',
+      'summary',
+      'created_at',
+    ]) {
+      expect(healthCols, `agent_run_health 缺列 ${col}`).toContain(col)
+    }
+
+    db.exec(
+      `INSERT INTO agent_project (id, name, root_path, last_active_at, created_at, updated_at, health_checks)
+       VALUES ('proj_h','靶子工程','E:/h',1,1,1,
+               '[{"kind":"test","name":"单测","command":"npx vitest run"}]')`,
+    )
+    // 引擎写侧（health.rs）同形
+    db.exec(
+      `INSERT INTO agent_run_health
+       (run_id, seq, kind, name, command, cwd, exit_code, timed_out, duration_ms, passed, failures_json, summary, created_at)
+       VALUES ('r-h',1,'test','单测','npx vitest run','E:/h',1,0,4200,0,
+               '[{"file":"src/a.test.ts","line":12,"message":"expected 1 to be 2"}]','1 条失败',1)`,
+    )
+    // 读侧（agent-health-mapper 同形）：按 run 取序 + 带出工程名
+    const rows = db
+      .prepare(
+        `SELECT h.*, p.name AS project_name FROM agent_run_health h
+         LEFT JOIN agent_project p ON p.root_path = h.cwd WHERE h.run_id = ? ORDER BY h.seq`,
+      )
+      .all('r-h') as Array<{ passed: number; exit_code: number; project_name: string }>
+    expect(rows).toHaveLength(1)
+    expect(rows[0].passed).toBe(0)
+    expect(rows[0].exit_code).toBe(1)
+    expect(rows[0].project_name).toBe('靶子工程')
+
+    // 主键防重：同一 run 的同一序号不得落两行（重放/并发写会让"哪条失败"变成猜）
+    expect(() =>
+      db.exec(
+        `INSERT INTO agent_run_health (run_id, seq, kind, command, passed, created_at)
+         VALUES ('r-h',1,'test','again',1,2)`,
+      ),
+    ).toThrow(/UNIQUE|PRIMARY/)
+
+    // 最简写入必须成立：exit_code 允许 NULL（进程没跑成 ≠ 非 0），timed_out 默认 0
+    db.exec(
+      `INSERT INTO agent_run_health (run_id, seq, kind, command, passed, created_at)
+       VALUES ('r-min',1,'build','cargo build',0,2)`,
+    )
+    const minimal = db
+      .prepare('SELECT exit_code, timed_out, failures_json FROM agent_run_health WHERE run_id = ?')
+      .get('r-min') as { exit_code: number | null; timed_out: number; failures_json: string | null }
+    expect(minimal.exit_code).toBeNull()
+    expect(minimal.timed_out).toBe(0)
+    expect(minimal.failures_json).toBeNull()
+  })
+
+  it('v47：updater.sql 建出的活体表与 init.sql 完全一致', () => {
+    const fromInit = buildDb()
+    const fromUpdater = buildUpdaterDb()
+    for (const table of ['agent_project', 'agent_run_health']) {
+      expect(colsByName(fromUpdater, table), `${table} 两路不同形`).toEqual(
+        colsByName(fromInit, table),
+      )
+    }
   })
 })

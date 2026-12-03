@@ -796,3 +796,27 @@ CREATE TABLE IF NOT EXISTS agent_project_ref
     CONSTRAINT uk_agent_project UNIQUE (agent_id, project_id)
 );
 CREATE INDEX IF NOT EXISTS idx_agent_project_ref_project ON agent_project_ref (project_id, agent_id);
+
+-- ---------- v47：AgentStudio 升级 T2——活体回路 ----------
+-- 列与表都与 init.sql v47 段同形（ddl-contract.test.ts 按列名集合比对，不看位置：
+-- ALTER 加列只能落末尾，而所有 SQL 都按列名取，位置不是契约）。
+-- 不回填任何数据：老工程 health_checks 为 NULL = 从未声明，引擎一条都不跑。
+ALTER TABLE agent_project ADD COLUMN health_checks TEXT;
+
+CREATE TABLE IF NOT EXISTS agent_run_health
+(
+    run_id        TEXT    NOT NULL,
+    seq           INTEGER NOT NULL,
+    kind          TEXT    NOT NULL,
+    name          TEXT,
+    command       TEXT    NOT NULL,
+    cwd           TEXT,
+    exit_code     INTEGER,
+    timed_out     INTEGER NOT NULL DEFAULT 0,
+    duration_ms   INTEGER,
+    passed        INTEGER NOT NULL,
+    failures_json TEXT,
+    summary       TEXT,
+    created_at    INTEGER NOT NULL,
+    PRIMARY KEY (run_id, seq)
+);
