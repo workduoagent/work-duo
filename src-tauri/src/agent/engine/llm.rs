@@ -225,14 +225,8 @@ pub(crate) async fn call_llm(
         "messages": messages,
         "stream": false,
     });
-    // 注入智能体私有参数副本（temperature / max_tokens ...）
-    if let Some(obj) = cfg.llm_config.as_object() {
-        for (k, v) in obj {
-            if k != "model" && k != "messages" && k != "stream" {
-                body[k] = v.clone();
-            }
-        }
-    }
+    // 注入智能体私有参数副本（M2-5：按线协议名投递，见 apply_llm_params）
+    apply_llm_params(&mut body, &cfg.llm_config);
     if !tools.is_empty() {
         body["tools"] = json!(tools);
         body["tool_choice"] = json!("auto");
@@ -541,14 +535,8 @@ async fn call_llm_stream_once(
         // 否则部分网关默认不下发，导致前端拿不到真实 token 用量。
         "stream_options": { "include_usage": true },
     });
-    // 注入智能体私有参数副本
-    if let Some(obj) = cfg.llm_config.as_object() {
-        for (k, v) in obj {
-            if k != "model" && k != "messages" && k != "stream" {
-                body[k] = v.clone();
-            }
-        }
-    }
+    // 注入智能体私有参数副本（M2-5：与 call_llm 同一套投递规则）
+    apply_llm_params(&mut body, &cfg.llm_config);
     if !tools.is_empty() {
         body["tools"] = json!(tools);
         body["tool_choice"] = json!("auto");
@@ -899,6 +887,60 @@ fn absorb_stream_delta(
 }
 
 /// 把 base_url 规整为 `/chat/completions` 端点（兼容用户填 `/v1` 或完整地址）。
+/// 把角色/模型的参数副本落到 OpenAI 线协议上（M2-5）。
+///
+/// 为什么不照旧 `body[k] = v` 原样塞：`models.config` 与 `agent_info.llm_config` 存的是
+/// **前端表单的 camelCase 键**（见 `src/components/model/paramFields.ts`），网关认的是 snake_case。
+/// 原写法的结果是：`temperature` 碰巧同名所以生效，`maxTokens` / `topP` 变成两个没人认的字段——
+/// 向导里「最大输出」「Top P」设了等于没设（方案 §2 #10 的另一半，本轮一并治）。
+///
+/// 同时按**白名单**投递，不是黑名单：不在表里的键（`contextLength` 前端算窗口压力用、
+/// `visionDetail` / `supportedInputs` / `maxImages` 多模态装配用、`systemPrompt` 属提示装配）
+/// 一律不进请求体。严格网关会对未知字段直接 400，而且"参数表里多一个键就多发一个键"
+/// 本身就是把 UI 字段名当协议字段名用——那正是这次要修的错。
+/// `model` / `messages` / `stream` 由调用方决定，任何配置都不得覆盖（沿用旧实现的三条屏蔽）。
+fn apply_llm_params(body: &mut serde_json::Value, params: &serde_json::Value) {
+    // 前端 camelCase → OpenAI 线协议名。同名键省略（temperature 已同名）。
+    const RENAME: &[(&str, &str)] = &[
+        ("topP", "top_p"),
+        ("maxTokens", "max_tokens"),
+        ("frequencyPenalty", "frequency_penalty"),
+        ("presencePenalty", "presence_penalty"),
+    ];
+    // 线协议同名直发的键。`reasoning` 的布尔→字典归一化由调用方紧随其后处理。
+    const PASSTHROUGH: &[&str] = &["temperature", "reasoning", "stop"];
+    const RESERVED: &[&str] = &["model", "messages", "stream"];
+
+    let Some(src) = params.as_object() else { return };
+    let Some(obj) = body.as_object_mut() else { return };
+    for (k, v) in src {
+        if RESERVED.contains(&k.as_str()) {
+            continue;
+        }
+        if let Some((_, wire)) = RENAME.iter().find(|(from, _)| from == k) {
+            obj.insert((*wire).to_string(), wire_value(v, *wire));
+            continue;
+        }
+        if PASSTHROUGH.contains(&k.as_str()) {
+            obj.insert(k.clone(), wire_value(v, k));
+        }
+    }
+}
+
+/// 个别键的取值形态需要在线协议侧归一：`stop` 在表单里是「多个用逗号分隔」的单行文本，
+/// 线协议要的是字符串数组。其余键原样透传。
+fn wire_value(v: &serde_json::Value, wire: &str) -> serde_json::Value {
+    if wire == "stop" {
+        if let Some(s) = v.as_str() {
+            let parts: Vec<&str> = s.split(',').map(str::trim).filter(|x| !x.is_empty()).collect();
+            if !parts.is_empty() {
+                return serde_json::json!(parts);
+            }
+        }
+    }
+    v.clone()
+}
+
 fn normalize_chat_url(base: &str) -> String {
     let trimmed = base.trim_end_matches('/');
     if trimmed.ends_with("/chat/completions") {
@@ -989,6 +1031,43 @@ mod tests {
             started.elapsed().as_millis() < 5000,
             "取消置位后应在轮询粒度级延迟内短路"
         );
+    }
+
+    /// M2-5：参数副本必须按线协议名投递。入参取自真库里角色 llm_config 的实际形状
+    /// （camelCase 九个键）。修前这条挂在 max_tokens 上——旧实现发出去的是 maxTokens，网关不认。
+    #[test]
+    fn llm_params_reach_the_wire_with_protocol_names() {
+        let params = serde_json::json!({
+            "temperature": 0.3,
+            "topP": 1,
+            "maxTokens": 1,
+            "contextLength": 1000000,
+            "visionDetail": "auto",
+            "supportedInputs": ["image"],
+            "maxImages": 5,
+            "reasoning": true,
+            "stream": true
+        });
+        let mut body = serde_json::json!({ "model": "m", "messages": [], "stream": false });
+        apply_llm_params(&mut body, &params);
+
+        assert_eq!(body["max_tokens"], serde_json::json!(1), "最大输出必须真的进请求体");
+        assert_eq!(body["top_p"], serde_json::json!(1));
+        assert_eq!(body["temperature"], serde_json::json!(0.3));
+        assert!(body.get("reasoning").is_some(), "reasoning 留给调用方做布尔到字典的归一");
+        for junk in ["maxTokens", "topP", "contextLength", "visionDetail", "supportedInputs", "maxImages"] {
+            assert!(body.get(junk).is_none(), "{} 不该出现在请求体里", junk);
+        }
+        // 角色副本里的 stream=true 不得把非流式调用改成流式（沿用旧实现的三条屏蔽）
+        assert_eq!(body["stream"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn llm_params_normalize_stop_to_array() {
+        let params = serde_json::json!({ "stop": "END, STOP" });
+        let mut body = serde_json::json!({});
+        apply_llm_params(&mut body, &params);
+        assert_eq!(body["stop"], serde_json::json!(["END", "STOP"]));
     }
 }
 

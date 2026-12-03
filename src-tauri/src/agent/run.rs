@@ -68,9 +68,11 @@ pub mod pin_kind {
     pub const PLUGIN: &str = "plugin";
     pub const KNOWLEDGE: &str = "knowledge";
     pub const SERVER: &str = "server";
+    /// M2：起播时装载进系统提示的规矩文件（全局层 / 子目录层），ref_id 是路径、digest 是正文摘要。
+    pub const RULE: &str = "rule";
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -79,9 +81,9 @@ fn now_ms() -> i64 {
 }
 
 /// 内容摘要：SHA-256 前 16 位十六进制。
-/// M0 用它判"定义变没变"（角色正文 / 技能正文 / 插件脚本），
-/// M2 角色版本化落地后 `role` 这一行的 digest 改记版本号，语义不变（都是"钉住当时那一版"）。
-fn digest_of(text: &str) -> String {
+/// M0 用它判"定义变没变"（角色正文 / 技能正文 / 插件脚本）；
+/// M2 起 `role` 这一行改记版本号（`definition::ensure_revision`），技能/插件仍用本函数。
+pub(crate) fn digest_of(text: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(text.as_bytes());
@@ -104,15 +106,18 @@ struct Pin {
     digest: Option<String>,
 }
 
-/// 角色定义的快照输入（名字 + **落库的那份正文**）。
+/// 角色定义的快照输入（名字 + **版本号**）。
 ///
-/// 为什么不能用 `cfg.system_prompt` 算摘要：`load_config` 会在 `agent_info.system_prompt`
-/// 之上追加产物契约、能力大纲等**每轮都不同**的内容（config_loader.rs:591 起）。
-/// 拿装配后的文本做指纹，同一个角色连跑两轮摘要就不一样，"定义变没变"就永远读不出来
-/// ——这条是真机跑出来的第二个反例（fc504951… → 2122ed65…，而定义没动过）。
+/// 版本号从哪来：`definition::ensure_revision` 按**落库那一份定义**导出的聚合文档算指纹，
+/// 与当前最新版比对后给出 `v{N}`（M2 之前这一列放的是 `system_prompt` 的 16 位摘要）。
+///
+/// 为什么不能用 `cfg.system_prompt` 算指纹（M0 立下的铁律，换成版本号后依然适用于文档导出）：
+/// `load_config` 会在 `agent_info.system_prompt` 之上追加产物契约、能力大纲等**每轮都不同**
+/// 的内容（config_loader.rs:591 起）。拿装配后的文本做版本判据，同一个角色连跑两轮就是
+/// 两个版本——"定义变没变"永远读不出来（真机反例：fc504951… → 2122ed65…，而定义没动过）。
 struct RoleSnapshot<'a> {
     name: Option<&'a str>,
-    prompt: Option<&'a str>,
+    version: Option<&'a str>,
 }
 
 /// 从运行配置采集本次实际挂载的能力清单（提示与能力同源——没注册进工具面的就不钉）。
@@ -126,7 +131,7 @@ fn collect_pins(cfg: &AgentRuntimeConfig, role: RoleSnapshot<'_>) -> Vec<Pin> {
         kind: pin_kind::ROLE,
         ref_id: cfg.agent_id.clone(),
         ref_name: role.name.map(str::to_string),
-        digest: role.prompt.map(digest_of),
+        digest: role.version.map(str::to_string),
     });
     for s in &cfg.skill_tools {
         pins.push(Pin {
@@ -178,27 +183,48 @@ fn collect_pins(cfg: &AgentRuntimeConfig, role: RoleSnapshot<'_>) -> Vec<Pin> {
             digest: None,
         });
     }
+    // M2 三层指令：规矩文件也当资产钉。没有这一条，"那次运行到底吃了哪几份规矩"
+    // 就只能靠猜——分层装载是行为差异的来源，归因链不能断在这里。
+    for r in &cfg.rule_sources {
+        pins.push(Pin {
+            kind: pin_kind::RULE,
+            ref_id: r.path.clone(),
+            ref_name: Some(r.layer.clone()),
+            digest: Some(r.digest.clone()),
+        });
+    }
     pins
 }
 
 /// 起播建档可测核心：插入 running 行（`INSERT OR REPLACE` 让重复建档幂等——
 /// 同一 run_id 只会来自同一个入口，重放属异常，覆盖比报错更容易从库里看出来）。
 async fn open_run_in(pool: &sqlx::SqlitePool, o: &OpenRun<'_>, cfg: &AgentRuntimeConfig) -> Result<(), String> {
-    let role_row = sqlx::query("SELECT name, system_prompt FROM agent_info WHERE id = ?")
+    let role_row = sqlx::query("SELECT name FROM agent_info WHERE id = ?")
         .bind(o.agent_id)
         .fetch_optional(pool)
         .await
         .unwrap_or(None);
-    let (agent_name, role_prompt): (Option<String>, Option<String>) = role_row.map_or(
-        (None, None),
-        |r| (r.try_get("name").ok().flatten(), r.try_get("system_prompt").ok().flatten()),
-    );
+    let agent_name: Option<String> =
+        role_row.and_then(|r| r.try_get::<Option<String>, _>("name").ok().flatten());
+
+    // M2：角色定义落版。这一条失败只让「角色钉」退化成无版本号——
+    // 建档整批失败的代价是让用户的运行彻底查不到，二者不对等。
+    let role_version = match crate::agent::definition::ensure_revision(pool, o.agent_id).await {
+        Ok(rev) => Some(rev.label()),
+        Err(e) => {
+            tracing::warn!(
+                "[agent] run: 角色定义落版失败（角色钉无版本号）run_id={}：{e}",
+                o.run_id
+            );
+            None
+        }
+    };
 
     sqlx::query(
         "INSERT OR REPLACE INTO agent_run \
-         (run_id, agent_id, agent_name, session_id, round_id, workspace, llm_model, status, \
-          started_at, owner_pid, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         (run_id, agent_id, agent_name, session_id, round_id, workspace, project_id, llm_model, \
+          status, started_at, owner_pid, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(o.run_id)
     .bind(o.agent_id)
@@ -207,6 +233,8 @@ async fn open_run_in(pool: &sqlx::SqlitePool, o: &OpenRun<'_>, cfg: &AgentRuntim
     .bind(o.session_id)
     .bind(o.round_id)
     .bind(cfg.workspace.as_deref())
+    // v46：本次实际绑定的工程（不是角色的授权清单）。未绑工程写 NULL，不回填猜测值。
+    .bind(cfg.project_id.as_deref())
     .bind(if cfg.llm_model_name.is_empty() { None } else { Some(cfg.llm_model_name.as_str()) })
     .bind(status::RUNNING)
     .bind(now_ms())
@@ -219,7 +247,7 @@ async fn open_run_in(pool: &sqlx::SqlitePool, o: &OpenRun<'_>, cfg: &AgentRuntim
     let pins = {
         let mut ps = collect_pins(
             cfg,
-            RoleSnapshot { name: agent_name.as_deref(), prompt: role_prompt.as_deref() },
+            RoleSnapshot { name: agent_name.as_deref(), version: role_version.as_deref() },
         );
         // 知识库在配置里只有 id，名字回查一次补上——快照读不出人等于没快照（真机走查抓出）。
         for p in ps.iter_mut().filter(|p| p.kind == pin_kind::KNOWLEDGE) {
@@ -470,31 +498,36 @@ mod tests {
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
     use std::str::FromStr;
 
+    /// 测试库直接吃**真实的 init.sql**（而不是手写最小列）。
+    /// 理由：引擎写侧的表名/列名与前端 DDL 一旦漂移，`cargo check` 与 `tsc` 都查不出来
+    /// （SQL 是字符串），但真库第一次建档就炸。让测试建同一份表，漂移当场变红。
+    const INIT_SQL: &str = include_str!("../../../src/assets/sql/init.sql");
+
     async fn pool_with_tables() -> sqlx::SqlitePool {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(SqliteConnectOptions::from_str("sqlite::memory:").unwrap())
             .await
             .unwrap();
-        for ddl in [
-            "CREATE TABLE agent_run (run_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, \
-             agent_name TEXT, session_id TEXT, round_id TEXT, workspace TEXT, llm_model TEXT, \
-             status TEXT NOT NULL, ended_reason TEXT, error TEXT, started_at INTEGER NOT NULL, \
-             finished_at INTEGER, prompt_tokens INTEGER NOT NULL DEFAULT 0, \
-             completion_tokens INTEGER NOT NULL DEFAULT 0, trace_persisted INTEGER NOT NULL DEFAULT 0, \
-             owner_pid INTEGER, created_at INTEGER NOT NULL)",
-            "CREATE TABLE agent_run_asset_pin (run_id TEXT NOT NULL, kind TEXT NOT NULL, \
-             ref_id TEXT NOT NULL, ref_name TEXT, digest TEXT, PRIMARY KEY (run_id, kind, ref_id))",
-            "CREATE TABLE agent_info (id TEXT PRIMARY KEY, name TEXT NOT NULL, system_prompt TEXT)",
-            "CREATE TABLE knowledge_base (id TEXT PRIMARY KEY, name TEXT NOT NULL)",
-        ] {
-            sqlx::query(ddl).execute(&pool).await.unwrap();
+        let mut failures = Vec::new();
+        for stmt in INIT_SQL.split(';') {
+            let s = stmt.trim();
+            // 纯注释块（分号之间的说明文字）交给 sqlite 只会报"无语句"，跳过即可。
+            if s.is_empty() || s.lines().all(|l| l.trim().is_empty() || l.trim_start().starts_with("--")) {
+                continue;
+            }
+            if let Err(e) = sqlx::query(s).execute(&pool).await {
+                failures.push(format!("{}｜{}", e, s.chars().take(60).collect::<String>()));
+            }
         }
-        sqlx::query("INSERT INTO agent_info (id, name, system_prompt) VALUES ('agt-1','测试角色','你是测试角色')")
+        assert!(failures.is_empty(), "init.sql 有语句在 SQLite 上执行失败：{failures:#?}");
+        sqlx::query("INSERT INTO agent_info (id, name, identifier, system_prompt, run_mode, created_at, updated_at) \
+             VALUES ('agt-1','测试角色','t-probe','你是测试角色','controlled',1,1)")
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO knowledge_base (id, name) VALUES ('kb-1','产品资料库')")
+        sqlx::query("INSERT INTO knowledge_base (id, identifier, name, created_at, updated_at) \
+             VALUES ('kb-1','t-kb','产品资料库',1,1)")
             .execute(&pool)
             .await
             .unwrap();
@@ -566,8 +599,27 @@ mod tests {
         assert_eq!(row.try_get::<Option<String>, _>("session_id").unwrap().unwrap(), "s-1");
     }
 
+    async fn revision_count(pool: &sqlx::SqlitePool, agent_id: &str) -> i64 {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM agent_definition_revision WHERE agent_id=?")
+            .bind(agent_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn definition_of(pool: &sqlx::SqlitePool, agent_id: &str, rev: i64) -> String {
+        sqlx::query_scalar::<_, String>(
+            "SELECT definition FROM agent_definition_revision WHERE agent_id=? AND revision=?",
+        )
+        .bind(agent_id)
+        .bind(rev)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
     #[tokio::test]
-    async fn role_digest_ignores_per_run_assembly_and_tracks_definition() {
+    async fn role_version_ignores_per_run_assembly_and_tracks_definition() {
         let pool = pool_with_tables().await;
         // 同一份定义，两轮"装配后"的 system_prompt 不同（产物契约 / 能力大纲每轮都往里追加）。
         open_run_in(
@@ -584,11 +636,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let da = role_digest(&pool, "r-a").await;
-        let db = role_digest(&pool, "r-b").await;
-        assert_eq!(da, db, "装配噪声不得进定义指纹——否则同一角色每轮摘要都不同，指纹就废了");
+        let va = role_digest(&pool, "r-a").await;
+        let vb = role_digest(&pool, "r-b").await;
+        assert_eq!(va, vb, "装配噪声不得进版本判据——否则同一角色每轮都是一个新版本");
+        assert_eq!(va, "v1", "角色钉记的是版本号（首版 v1），不再是 16 位摘要");
+        assert_eq!(revision_count(&pool, "agt-1").await, 1, "反复运行同一版定义不得累积版本");
 
-        // 定义真的改了 → 指纹必须变。
+        // 定义真的改了 → 版本号必须 +1。
         sqlx::query("UPDATE agent_info SET system_prompt = '你是测试角色（已改）' WHERE id = 'agt-1'")
             .execute(&pool)
             .await
@@ -600,9 +654,71 @@ mod tests {
         )
         .await
         .unwrap();
-        let dc = role_digest(&pool, "r-c").await;
-        assert_ne!(dc, da, "落库正文变了就该看出来");
-        assert_eq!(dc.len(), 16);
+        let vc = role_digest(&pool, "r-c").await;
+        assert_eq!(vc, "v2", "落库正文变了就该出新版本：{vc}");
+
+        // M2 的验收句："上周那次用的哪一版定义"——旧版正文必须还读得回来，且不被新版覆盖。
+        let v1 = definition_of(&pool, "agt-1", 1).await;
+        assert!(v1.contains("你是测试角色"), "v1 正文应含当时的系统提示原文");
+        assert!(!v1.contains("已改"), "v1 必须是改动前那一版，不能被最新定义覆盖");
+        // 四格齐备（缺格 = 版本还原不完整，"当时怎么配的"答不全）
+        for grid in ["## 身份", "## 任务与产物", "## 门禁", "## 能力引用"] {
+            assert!(v1.contains(grid), "聚合文档缺少一格 {grid}：{v1}");
+        }
+        assert!(v1.contains("受控执行"), "门禁格应带运行模式的人读说法");
+    }
+
+    /// 版本判据取的是**设计时的绑定关系**，不是 cfg 里的装配结果（definition.rs 口径 3）。
+    /// 反例锚：会话内临时启用一个技能（`@` 提及，不写库）若被算进指纹，
+    /// 用户只是临时开关一下就多出一个"角色版本"，归因链当场作废。
+    #[tokio::test]
+    async fn session_toggle_does_not_bump_version_but_real_mount_does() {
+        let pool = pool_with_tables().await;
+        open_run_in(
+            &pool,
+            &OpenRun { run_id: "t-1", agent_id: "agt-1", session_id: None, round_id: None },
+            &cfg("你是测试角色"),
+        )
+        .await
+        .unwrap();
+
+        // 本轮 cfg 里多挂了一个技能（模拟 @ 提及临时启用，库里没有这条绑定）。
+        let mut toggled = cfg("你是测试角色");
+        toggled.skill_tools.push(crate::agent::plugins::skill_adapter::SkillToolWrapper {
+            skill_id: "sk-temp".into(),
+            skill_name: "临时启用的技能".into(),
+            skill_description: "仅本轮生效".into(),
+            skill_markdown: "# 正文".into(),
+            skill_path: String::new(),
+        });
+        open_run_in(
+            &pool,
+            &OpenRun { run_id: "t-2", agent_id: "agt-1", session_id: None, round_id: None },
+            &toggled,
+        )
+        .await
+        .unwrap();
+        assert_eq!(role_digest(&pool, "t-2").await, "v1", "会话内临时启停不得产生新版本");
+
+        // 真绑定（写进 agent_skill_ref）→ 定义变了，该出新版。
+        sqlx::query("INSERT INTO skill_info (id, identifier, name, instruction, created_at, updated_at) \
+             VALUES ('sk-1','t-skill','正式技能','x',1,1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO agent_skill_ref (id, agent_id, skill_id, is_active, created_at, updated_at) VALUES ('asr-1','agt-1','sk-1',1,1,1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        open_run_in(
+            &pool,
+            &OpenRun { run_id: "t-3", agent_id: "agt-1", session_id: None, round_id: None },
+            &cfg("你是测试角色"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(role_digest(&pool, "t-3").await, "v2", "能力引用（绑定关系）变更就是定义变更");
+        assert!(definition_of(&pool, "agt-1", 2).await.contains("正式技能"), "能力引用格要列出挂了什么");
     }
 
     #[tokio::test]

@@ -157,6 +157,41 @@ export interface AgentKbRefRow {
   updated_at: number
 }
 
+/**
+ * 智能体 × 工程关联表（agent_project_ref，M2）行映射。
+ * 存的是「授权集合」——这个角色被允许进哪几个工程根，1:N。
+ * 与 agent_run.project_id（本次绑定）是两件事，不可互相顶替：
+ * 拿授权清单当本次根，会让一次运行写脏另一个仓库。
+ * 空集合 = 不限定（存量角色一律如此，行为零变化）。
+ */
+export interface AgentProjectRefRow {
+  id: string
+  agent_id: string
+  project_id: string
+  created_at: number
+  updated_at: number
+}
+
+/**
+ * 角色定义版本表（agent_definition_revision，M2）行映射。
+ * 只在「被某次运行引用」且定义相对上一版有变化时落一行，草稿不落版。
+ * definition 是聚合定义文档正文（四格：身份 / 任务与产物 / 门禁 / 能力引用），
+ * 由 agent_info 平铺列与四张 *_ref 表现场导出；**平铺列仍是运行时真源**（本轮双写不删列）。
+ */
+export interface AgentDefinitionRevisionRow {
+  id: string
+  agent_id: string
+  /** 同一角色内单调递增，从 1 起；台账里以 "v{revision}" 出现在角色钉的 digest 上。 */
+  revision: number
+  definition: string
+  /** definition 正文的 SHA-256 前 16 位（与 agent_run_asset_pin.digest 同口径）。 */
+  digest: string
+  /** run（被运行引用时落版）/ ui（用户显式存版，M2 暂未开放写入）。 */
+  source: 'run' | 'ui' | string
+  created_at: number
+  updated_at: number
+}
+
 /** 小分队定义表（agent_squad）行映射。
  * - logo：团队头像 Base64 字符串（可空）；
  * - mode：协作模式 orchestrator / pipeline / chat；
@@ -600,6 +635,8 @@ export interface AgentRunRow {
   session_id: string | null
   round_id: string | null
   workspace: string | null
+  /** v46：本次实际绑定的工程 id（agent_project.id）；未绑工程为 NULL。 */
+  project_id: string | null
   llm_model: string | null
   status: AgentRunStatus
   ended_reason: AgentRunEndedReason | null

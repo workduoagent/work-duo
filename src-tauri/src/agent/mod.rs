@@ -18,6 +18,7 @@
 //!  - `types`：前后端事件契约与共享类型（全域引用）；
 //!  - `events`：事件发射总线（全域引用）；
 //!  - `run`：运行实体落库（一次运行的身份与状态机，AgentStudio 升级 M0）；
+//!  - `definition`：角色定义版本化（四格聚合文档 + 被引用时落版，AgentStudio 升级 M2）；
 //!  - `commands`：Tauri 接口层（lib.rs generate_handler 注册入口）。
 //!
 //! 设计原则（与项目约定一致）：
@@ -28,6 +29,7 @@
 
 pub mod artifact;
 pub mod commands;
+pub mod definition;
 pub mod delivery;
 pub mod engine;
 pub mod events;

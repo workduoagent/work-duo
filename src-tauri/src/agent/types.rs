@@ -193,6 +193,16 @@ pub struct MountedUserPlugin {
     pub timeout_sec: u64,
 }
 
+/// 一份被装载进系统提示的规矩文件（M2 三层指令）。
+/// `layer` 是人读层名（全局 / 子目录），`path` 是展示路径（子目录层为相对工程根的斜杠路径）。
+#[derive(Debug, Clone, Default)]
+pub struct MountedRule {
+    pub layer: String,
+    pub path: String,
+    /// 正文物质的 SHA-256 前 16 位（与资产钉同口径）。
+    pub digest: String,
+}
+
 /// 单个 agent 运行配置（由前端 run_agent_task 传入，或从 agent_info 读取）。
 #[derive(Debug, Clone, Default)]
 pub struct AgentRuntimeConfig {
@@ -214,6 +224,14 @@ pub struct AgentRuntimeConfig {
     /// - "never"：复合任务一律不审批，规划后直接执行。
     pub plan_auto_approve_mode: String,
     pub workspace: Option<String>,
+    /// 本次运行实际绑定的工程 id（M2，来自会话的 `agent_conversation_session.project_id`）。
+    /// 与 `workspace` 分开是有意的：角色的授权工程是 1:N 清单，台账要记的是**这一轮真正
+    /// 在哪个工程里跑**，写清单等于把归因做假。未绑工程（日常会话）为 None。
+    pub project_id: Option<String>,
+    /// M2：本次起播实际装载进系统提示的规矩文件清单（全局层 + 子目录层）。
+    /// 起播建档时逐条钉进 `agent_run_asset_pin`（kind='rule'），台账因此能答
+    /// "那次运行吃的是哪几份规矩、各是哪一版"。文本本身已拼进 `system_prompt`，不单独留字段。
+    pub rule_sources: Vec<MountedRule>,
     pub mcp_tools: Vec<MountedMcpTool>, // 已挂载 MCP 工具（含真实 tool_code 与描述）
     pub skill_tools: Vec<SkillToolWrapper>, // 已绑定技能包装
     pub session_id: Option<String>, // 前端建好的会话 id（用于累计 input_token 与上下文压缩）

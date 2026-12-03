@@ -54,6 +54,8 @@ export const PIN_KIND_LABELS: Record<string, string> = {
   plugin: '本地插件',
   knowledge: '知识库',
   server: '服务器',
+  /** M2 三层指令：起播时装载进系统提示的规矩文件（全局层 / 子目录层），ref_name 是层名。 */
+  rule: '规矩文件',
 }
 
 export function endedReasonLabel(reason: string | undefined): string {

@@ -76,6 +76,13 @@ const AGENT_UPSERT: FieldSpec = {
   allowSandbox: 'b?',
   memoryMode: 's?',
   planAutoApproveMode: 's?',
+  // 原先这三条没登记：runMode 是 M1 的审批主判据、serverIds / projectIds 是绑定关系。
+  // 未登记不等于不允许传（checkShape 只校验列出的键），而是**不校验**——
+  // 外部把 runMode 传成数字也会被原样写库，判定时才落回默认档，等于静默错配。
+  runMode: 's?',
+  serverIds: 's[]?',
+  /** 授权工程（M2，agent_project_ref）。三态见 AgentUpsertInput.projectIds 注释。 */
+  projectIds: 's[]?',
   mcpTools: 'o[]?',
   skillIds: 's[]?',
   pluginIds: 's[]?',

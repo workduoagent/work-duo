@@ -24,10 +24,35 @@ use crate::agent::types::MountedUserPlugin;
 use crate::agent::types::AgentRuntimeConfig;
 use crate::agent::knowledge::memory;
 
-/// 运行时单轮能力上限（与前端 draft.ts 创建约束一致）：技能数、MCP 服务数。
-/// `@` 临时启用的能力并入后同样受此上限兜底，超出部分按"先绑定后启用"顺序截断。
-const MAX_SKILLS: usize = 3;
-const MAX_MCP_SERVERS: usize = 3;
+// M2-5（方案 §2 #11）：原先这里写死 `MAX_SKILLS = 3` / `MAX_MCP_SERVERS = 3`，
+// 与前端 `draft.ts` 的同名约束成对，超出部分**静默截断**——用户挂了 5 个技能，
+// 运行时无声只用 3 个，查不到原因。现已解除：
+//  - 技能是懒加载（`skill_adapter.rs:86` 只在被调用时返回正文），多挂不线性撑爆提示；
+//  - MCP 服务数由用户自己决定，上下文压力交给 `round_compactor` 的预算链路，不靠数量闸。
+// 若将来要做预算化裁剪，那属于支柱五「技能懒加载并解除上限」的另一半，别再用固定条数冒充。
+
+
+/// 把角色的私有参数副本逐键覆盖到模型默认之上。
+/// 任一侧不是 JSON 对象就退回另一侧：空串 / `null` / 坏 JSON 一律按"没设"处理，
+/// 不做半吊子合并——把坏数据当参数发给网关，比丢一次覆盖更难查。
+fn overlay_json(base: &str, over: &str) -> serde_json::Value {
+    let parse = |s: &str| -> Option<serde_json::Map<String, serde_json::Value>> {
+        serde_json::from_str::<serde_json::Value>(s.trim())
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+    };
+    match (parse(base), parse(over)) {
+        (Some(mut b), Some(o)) => {
+            for (k, v) in o {
+                b.insert(k, v);
+            }
+            serde_json::Value::Object(b)
+        }
+        (Some(b), None) => serde_json::Value::Object(b),
+        (None, Some(o)) => serde_json::Value::Object(o),
+        (None, None) => serde_json::Value::Null,
+    }
+}
 
 /// 从 SQLite 读取智能体配置（agent_info + 关联表），组装运行配置。
 ///
@@ -101,13 +126,31 @@ pub async fn load_config(
                 let base = get_str(&m, "base_url");
                 let key = get_str(&m, "api_key");
                 let name = get_str(&m, "model_name");
-                let cfg = get_str(&m, "config");
-                let cfg_val = serde_json::from_str::<serde_json::Value>(&cfg)
-                    .unwrap_or(serde_json::Value::Null);
-                (base, key, name, cfg_val)
+                // M2-5（方案 §2 #10 的正面修法）：`agent_info.llm_config` 是模型参数的
+                // 「智能体私有副本」（口径见 database.d.ts:89 的注释）。旧实现只取 models.config，
+                // 角色那份从来没进过请求——向导里给某个角色调的温度等于没调。
+                // 合并规则：**私有副本逐键覆盖模型默认**。这样
+                //  - 角色显式设过的键跟着角色走（含被改成 0 / false 这种"假值"，不能按真值判断）；
+                //  - 角色没设过的键仍随模型表变化（模型页改了立刻对所有未覆盖的角色生效）。
+                let merged = overlay_json(&get_str(&m, "config"), &get_str(&row, "llm_config"));
+                (base, key, name, merged)
             }
             _ => (String::new(), String::new(), String::new(), serde_json::Value::Null),
         }
+    };
+
+    // M2：本次绑定工程。真源只有一个——会话行的 `project_id`（前端选目录时写的）。
+    // 刻意不去查角色的授权清单（那是 1:N 集合，答的是"能进哪几个"，不是"这次在哪个"）。
+    let project_id: Option<String> = match &session_id {
+        Some(sid) => sqlx::query("SELECT project_id FROM agent_conversation_session WHERE id = ?")
+            .bind(sid)
+            .fetch_optional(&pool)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|r| r.try_get::<Option<String>, _>("project_id").ok().flatten())
+            .filter(|s| !s.trim().is_empty()),
+        None => None,
     };
 
     let mcp_rows = sqlx::query(
@@ -179,7 +222,7 @@ pub async fn load_config(
         .collect();
 
     // 临时启用（`@` 提及触发）：把「智能体未绑定」的 MCP 服务整体并入工具集。
-    // 受 MAX_MCP_SERVERS 兜底；已绑定（mcp_tools 已含）或本轮回禁用的服务/工具跳过。
+    // M2-5 起不再按服务条数截断；已绑定（mcp_tools 已含）或本轮回禁用的服务/工具跳过。
     if let Some(enabled_mcp) = &enabled_mcp_ids {
         let en_set: std::collections::HashSet<String> = enabled_mcp.iter().cloned().collect();
         if !en_set.is_empty() {
@@ -213,9 +256,6 @@ pub async fn load_config(
                         continue;
                     }
                     if !servers.contains(&mcp_id) {
-                        if servers.len() >= MAX_MCP_SERVERS {
-                            continue; // 已达 MCP 服务上限，不再并入新服务
-                        }
                         servers.insert(mcp_id.clone());
                     }
                     let tool_code = r.try_get::<Option<String>, _>("tool_code").ok().flatten().unwrap_or_default();
@@ -310,7 +350,7 @@ pub async fn load_config(
         .collect();
 
     // 临时启用（`@` 提及触发）：把「智能体未绑定」的技能临时并入工具集。
-    // enabled 优先于 disabled（本轮显式 @ 启用即覆盖临时移除）；受 MAX_SKILLS 兜底。
+    // enabled 优先于 disabled（本轮显式 @ 启用即覆盖临时移除）；M2-5 起不再按条数截断。
     if let Some(enabled_skill) = &enabled_skill_ids {
         let en_set: std::collections::HashSet<String> = enabled_skill.iter().cloned().collect();
         if !en_set.is_empty() {
@@ -332,9 +372,6 @@ pub async fn load_config(
                     // 已绑定（skill_tools 已含）的技能跳过；enabled 覆盖 disabled，故不判 disabled
                     if skill_tools.iter().any(|s| s.skill_id == sid) {
                         continue;
-                    }
-                    if skill_tools.len() >= MAX_SKILLS {
-                        break; // 已达技能上限，不再并入
                     }
                     let name = r.try_get::<Option<String>, _>("name").ok().flatten().unwrap_or_default();
                     let desc = r.try_get::<Option<String>, _>("description").ok().flatten().unwrap_or_default();
@@ -682,6 +719,31 @@ pub async fn load_config(
         }
     }
 
+    // M2 三层指令：补上**全局层**（`~/.workduo/rules.md`）与**子目录层**（工程内嵌套的 MEMORY.md）。
+    // 仓库层就是上面那份「项目长期记忆（.wd_mem/MEMORY.md）」，通道与文案一律不动，这里也不重注。
+    // 装载点选在 config_loader 而不是 context.rs：仓库层就在这儿拼进 Slot 0，分两处装会让
+    // "三层"在系统提示里被拆成互不相邻的两段，优先级声明就读不出先后了。
+    // 只在起播时装一次并固化进 cfg.system_prompt——运行中途改文件不该悄悄改写本轮的系统提示。
+    let rules = crate::agent::engine::rules::load(app.path().home_dir().ok().as_deref(), workspace.as_deref());
+    let rule_sources: Vec<crate::agent::types::MountedRule> = rules
+        .hits
+        .iter()
+        .map(|h| crate::agent::types::MountedRule {
+            layer: h.layer.to_string(),
+            path: h.path.clone(),
+            digest: h.digest.clone(),
+        })
+        .collect();
+    if !rules.is_empty() {
+        system_prompt.push_str(&rules.block);
+        tracing::info!(
+            "[agent] load_config: 分层指令已注入 份数={} 跳过={} 字符={}",
+            rule_sources.len(),
+            rules.skipped,
+            rules.block.chars().count(),
+        );
+    }
+
     // 本地插件使用规则（P2 纯增量）：仅在确有插件挂载时追加，无插件时系统提示不变。
     if !plugin_tools.is_empty() {
         let plugin_list = plugin_tools
@@ -818,6 +880,8 @@ category 取值：decision（决策）/ code_pattern（代码模式）/ user_pre
         memory_mode,
         plan_auto_approve_mode,
         workspace,
+        project_id,
+        rule_sources,
         mcp_tools,
         skill_tools,
         session_id,
@@ -830,4 +894,49 @@ category 取值：decision（决策）/ code_pattern（代码模式）/ user_pre
         server_bindings,
         image_gen_enabled,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::overlay_json;
+
+    /// M2-5：角色的私有参数副本必须逐键压过模型默认——这是向导里那块
+    /// 「模型参数（智能体私有副本）」存在的唯一理由（旧实现只读 models.config，
+    /// 角色那份连读都没读过，方案 §2 #10）。
+    #[test]
+    fn agent_llm_config_overrides_model_defaults() {
+        let merged = overlay_json(
+            r#"{"temperature":0.7,"maxTokens":8192,"topP":1}"#,
+            r#"{"temperature":0.1}"#,
+        );
+        assert_eq!(merged["temperature"], serde_json::json!(0.1), "角色设过的键跟着角色走");
+        assert_eq!(merged["maxTokens"], serde_json::json!(8192), "角色没设的键仍随模型表");
+        assert_eq!(merged["topP"], serde_json::json!(1));
+    }
+
+    /// 假值必须算「设过」：temperature=0 / reasoning=false 若被当成缺省，
+    /// 用户显式关掉的开关就被模型默认偷偷打开了。
+    #[test]
+    fn zero_and_false_are_explicit_not_absent() {
+        let merged = overlay_json(
+            r#"{"temperature":0.7,"reasoning":true}"#,
+            r#"{"temperature":0,"reasoning":false}"#,
+        );
+        assert_eq!(merged["temperature"], serde_json::json!(0));
+        assert_eq!(merged["reasoning"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn broken_or_empty_config_falls_back_instead_of_merging_garbage() {
+        // 角色那份为空 / 坏 JSON → 退回模型默认（不能把坏值当成「清空所有参数」）
+        assert_eq!(overlay_json(r#"{"temperature":0.7}"#, "")["temperature"], serde_json::json!(0.7));
+        assert_eq!(
+            overlay_json(r#"{"temperature":0.7}"#, "not-json")["temperature"],
+            serde_json::json!(0.7)
+        );
+        // 模型那份坏 → 角色那份照用
+        assert_eq!(overlay_json("", r#"{"temperature":0.2}"#)["temperature"], serde_json::json!(0.2));
+        // 两边都坏 → Null，llm.rs 拿不到对象，请求体不带任何参数
+        assert!(overlay_json("", "").is_null());
+    }
 }

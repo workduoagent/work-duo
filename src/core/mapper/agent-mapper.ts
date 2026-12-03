@@ -28,6 +28,7 @@ import type {
   RunMode,
 } from '@/types/core'
 import type {
+  AgentDefinitionRevisionRow,
   AgentInfoRow,
   AgentKbRefRow,
   AgentMcpRefRow,
@@ -146,6 +147,29 @@ export async function listServerRefsByAgent(agentId: string): Promise<{ serverId
     [agentId],
   )
   return (rows ?? []).map((r) => ({ serverId: r.server_id, role: r.role }))
+}
+
+/**
+ * 读取某智能体的授权工程（agent_project_ref，M2）。
+ * 存的是「这个角色被允许进哪几个工程」，不是「这次运行在哪个工程」——后者在 agent_run.project_id。
+ * LEFT JOIN 取名字：工程记录被删后授权行会残留成孤儿，这里宁可显示空名字也不让列表整条查不出来，
+ * 孤儿清理由 deleteProject 负责。
+ */
+export async function listProjectRefsByAgent(
+  agentId: string,
+): Promise<{ projectId: string; name?: string; rootPath?: string }[]> {
+  const db = await getDb()
+  const rows = await db.select<{ project_id: string; name: string | null; root_path: string | null }[]>(
+    `SELECT r.project_id, p.name, p.root_path
+     FROM agent_project_ref r LEFT JOIN agent_project p ON p.id = r.project_id
+     WHERE r.agent_id = ? ORDER BY r.created_at ASC`,
+    [agentId],
+  )
+  return (rows ?? []).map((r) => ({
+    projectId: r.project_id,
+    name: r.name ?? undefined,
+    rootPath: r.root_path ?? undefined,
+  }))
 }
 
 export async function listAgents(scenarioFilter?: string): Promise<AgentInfo[]> {
@@ -365,7 +389,14 @@ export async function upsertAgent(input: AgentUpsertInput): Promise<AgentInfo[]>
         system_prompt       = excluded.system_prompt,
         welcome_message     = excluded.welcome_message,
         llm_id              = excluded.llm_id,
-        llm_config          = excluded.llm_config,
+        /*
+         * M2-5：COALESCE 而不是直接覆盖。toJson(undefined) 返回 null，于是任何
+         * 不带 llmConfig 的 upsert（外部 agent_ui_update 就是这条路径，
+         * mcpBridge-validate.ts:69 把它当可选字段）都会把角色的私有参数副本整列写成 NULL——
+         * 用户只是用外部工具改了个模型，温度/最大输出悄悄回到默认。
+         * 区分口径：字段缺省＝这次没带，别动；空对象＝显式清空（向导里"沿用模型默认"就是这个值）。
+         */
+        llm_config          = COALESCE(excluded.llm_config, agent_info.llm_config),
         tts_id              = excluded.tts_id,
         tts_config          = excluded.tts_config,
         stt_id              = excluded.stt_id,
@@ -462,10 +493,43 @@ export async function upsertAgent(input: AgentUpsertInput): Promise<AgentInfo[]>
     }
   }
 
+  // 授权工程（M2）：先删后插，与向导勾选一致。
+  // 同 kbIds/serverIds 的教训：调用方没带这个字段时保留现有绑定，不许静默清空。
+  if (Array.isArray(input.projectIds)) {
+    await db.execute('DELETE FROM agent_project_ref WHERE agent_id = ?', [id])
+    for (const projectId of input.projectIds) {
+      await db.execute(
+        `INSERT INTO agent_project_ref (id, agent_id, project_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)`,
+        [crypto.randomUUID(), id, projectId, now, now],
+      )
+    }
+  }
+
   return listAgents()
 }
 
-/** 删除智能体（级联清理两张关联表）。返回最新列表。 */
+/**
+ * 读取角色定义的某一版正文（agent_definition_revision，M2）。
+ * 版本行由引擎在起播建档时写入（见 src-tauri/src/agent/definition.rs），前端只读。
+ * 返回 undefined 表示那一版不存在（老运行只有 16 位摘要、没有版本号）。
+ */
+export async function getDefinitionRevision(
+  agentId: string,
+  revision: number,
+): Promise<{ revision: number; definition: string; digest: string; createdAt: number } | undefined> {
+  const db = await getDb()
+  const rows = await db.select<AgentDefinitionRevisionRow[]>(
+    'SELECT id, agent_id, revision, definition, digest, source, created_at, updated_at \
+     FROM agent_definition_revision WHERE agent_id = ? AND revision = ?',
+    [agentId, revision],
+  )
+  const r = rows[0]
+  return r
+    ? { revision: r.revision, definition: r.definition, digest: r.digest, createdAt: r.created_at }
+    : undefined
+}
+/** 删除智能体（级联清理各张关联表，含 M2 的授权工程）。返回最新列表。 */
 export async function deleteAgent(id: string): Promise<AgentInfo[]> {
   if (!isTauri) {
     lsWrite(
@@ -492,6 +556,11 @@ export async function deleteAgent(id: string): Promise<AgentInfo[]> {
   await db.execute('DELETE FROM agent_skill_ref WHERE agent_id = ?', [id])
   await db.execute('DELETE FROM agent_plugin_ref WHERE agent_id = ?', [id])
   await db.execute('DELETE FROM agent_kb_ref WHERE agent_id = ?', [id])
+  // M2：授权工程绑定同样级联清理，否则工程页按 project_id 反查角色时会带出已删角色。
+  await db.execute('DELETE FROM agent_project_ref WHERE agent_id = ?', [id])
+  // M2：角色版本正文同样级联——它只服务于"那次运行用的是哪一版"，角色没了这些行就没人再读，
+  // 但留着一堆孤儿 TEXT 会让库只涨不消（一次运行最多 3KB）。
+  await db.execute('DELETE FROM agent_definition_revision WHERE agent_id = ?', [id])
   await db.execute('DELETE FROM agent_info WHERE id = ?', [id])
   return listAgents()
 }

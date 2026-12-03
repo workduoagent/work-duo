@@ -19,12 +19,17 @@ import type {
 } from '@/types/core'
 import type { PixelAgentAppearance } from '@/components/ui/pixel-agent'
 
-/** 智能体配置上限（新建 / 编辑统一校验，选择时实时拦截 + 保存时硬校验共用） */
-export const MAX_MCP_SERVERS = 3
+/**
+ * 智能体配置上限。
+ *
+ * M2-5 解除两条：`MAX_MCP_SERVERS = 3` 与 `MAX_SKILLS = 3`（方案 §2 #11）。
+ * 原来这里是"选择时实时拦截 + 保存时硬校验"，Rust 侧再静默截断一道——挂了 5 个技能，
+ * 界面不让挂，绕过界面（外部工具写库）后运行时无声只用 3 个，两头都查不到原因。
+ * 现在数量由用户决定：技能是懒加载（正文只在被调用时才进上下文），MCP 服务数不影响提示长度；
+ * 上下文压力交给 round_compactor 的预算链路，不靠固定条数冒充。
+ */
 /** 已绑定 MCP 服务的总工具数量上限 */
 export const MAX_MCP_TOOLS = 10
-/** 编排 Skill 数量上限 */
-export const MAX_SKILLS = 3
 /** 挂载本地插件数量上限（P2 新增） */
 export const MAX_PLUGINS = 10
 
@@ -75,6 +80,12 @@ export interface AgentDraft {
   /** 已绑定的知识库 id（第四期 K2，保存写入 agent_kb_ref） */
   kbIds: string[]
   serverIds: string[]
+  /**
+   * 授权的工程 id（M2，保存写入 agent_project_ref）。
+   * 这是「这个角色能进哪几个工程」的清单；一次运行实际在哪个工程仍由会话决定。
+   * 空数组 = 未限定（存量角色一律如此，行为与升级前一致）。
+   */
+  projectIds: string[]
 }
 
 /** 新建时的空草稿（identifier 由调用方预先随机生成，便于用户直接看到可改） */
@@ -93,6 +104,7 @@ export function createEmptyDraft(identifier: string): AgentDraft {
     pluginIds: [],
     kbIds: [],
     serverIds: [],
+    projectIds: [],
   }
 }
 
@@ -104,6 +116,7 @@ export function draftFromAgent(
   pluginIds: string[] = [],
   kbIds: string[] = [],
   serverIds: string[] = [],
+  projectIds: string[] = [],
 ): AgentDraft {
   return {
     name: agent.name,
@@ -131,6 +144,7 @@ export function draftFromAgent(
     pluginIds,
     kbIds,
     serverIds,
+    projectIds,
   }
 }
 
@@ -166,5 +180,7 @@ export function draftToInput(draft: AgentDraft, id?: string): AgentUpsertInput {
     pluginIds: draft.pluginIds,
     kbIds: draft.kbIds,
     serverIds: draft.serverIds,
+    // 授权工程同上：漏带会让每次保存把清单清空（mapper 侧对缺省字段是"别动"，但向导必须带上）。
+    projectIds: draft.projectIds,
   }
 }

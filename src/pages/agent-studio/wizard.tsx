@@ -1,9 +1,9 @@
 /**
  * 智能体新建 / 编辑向导（路由 /agent-studio/new 与 /agent-studio/:id/edit 共用）。
  *
- * 按用户设计：新建与编辑都不再用弹窗表单，而是「像详情页一样的整页向导」，共 4 步：
- *   1 基本信息 → 2 选择模型 → 3 配置 MCP → 4 编排 Skill
- * 四个步骤只改同一份草稿（draft.ts），点保存时一次性写主表 + 两张关联表。
+ * 按用户设计：新建与编辑都不再用弹窗表单，而是「像详情页一样的整页向导」，共 7 步：
+ *   1 基本信息 → 2 选择模型 → 3 配置 MCP → 4 编排 Skill → 5 本地插件 → 6 绑定知识库 → 7 绑定服务器
+ * 全部步骤只改同一份草稿（draft.ts），点保存时一次性写主表 + 各张关联表。
  */
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
@@ -15,13 +15,16 @@ import {
   listAgentMcpTools,
   listAgentSkills,
   listAgentKbs,
+  listProjectRefsByAgent,
   listServerRefsByAgent,
   upsertAgent,
   generateAgentIdentifier,
 } from '@/core/mapper/agent-mapper'
+import { listProjects } from '@/core/mapper/agent-project-mapper'
 import { listAgentPlugins } from '@/core/mapper/plugin-mapper'
 import { listModels } from '@/core/mapper/model-mapper'
 import type { ModelConfig } from '@/core/file/model-file'
+import type { AgentProject } from '@/types/core'
 import { StepBasic } from './components/StepBasic'
 import { StepModel } from './components/StepModel'
 import { StepMcp } from './components/StepMcp'
@@ -29,7 +32,7 @@ import { StepSkill } from './components/StepSkill'
 import { StepPlugin } from './components/StepPlugin'
 import { StepKnowledge } from './components/StepKnowledge'
 import { StepServer } from './components/StepServer'
-import { createEmptyDraft, draftFromAgent, draftToInput, type AgentDraft, MAX_MCP_SERVERS, MAX_MCP_TOOLS, MAX_SKILLS, MAX_PLUGINS } from './draft'
+import { createEmptyDraft, draftFromAgent, draftToInput, type AgentDraft, MAX_MCP_TOOLS, MAX_PLUGINS } from './draft'
 import './wizard.scss'
 
 const STEPS = [
@@ -54,6 +57,8 @@ export default function AgentWizardPage() {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [models, setModels] = useState<ModelConfig[]>([])
+  /** 全部工程档案（第 1 步「授权工程」候选，M2） */
+  const [projects, setProjects] = useState<AgentProject[]>([])
   const [draft, setDraft] = useState<AgentDraft>(() =>
     createEmptyDraft(generateAgentIdentifier()),
   )
@@ -77,18 +82,20 @@ export default function AgentWizardPage() {
     let alive = true
     void (async () => {
       try {
-        const [modelList] = await Promise.all([listModels()])
+        const [modelList, projectList] = await Promise.all([listModels(), listProjects()])
         if (!alive) return
         setModels(modelList)
+        setProjects(projectList)
 
         if (id) {
-          const [agent, mcpRefs, skillRefs, pluginRefs, kbRefs, serverRefs] = await Promise.all([
+          const [agent, mcpRefs, skillRefs, pluginRefs, kbRefs, serverRefs, projectRefs] = await Promise.all([
             getAgent(id),
             listAgentMcpTools(id),
             listAgentSkills(id),
             listAgentPlugins(id),
             listAgentKbs(id),
             listServerRefsByAgent(id),
+            listProjectRefsByAgent(id),
           ])
           if (!alive) return
           if (!agent) {
@@ -96,7 +103,15 @@ export default function AgentWizardPage() {
             navigate('/agent-studio', { replace: true })
             return
           }
-          setDraft(draftFromAgent(agent, mcpRefs, skillRefs, pluginRefs.map((p) => p.id), kbRefs.map((k) => k.kbId), serverRefs.map((r) => r.serverId)))
+          setDraft(draftFromAgent(
+            agent,
+            mcpRefs,
+            skillRefs,
+            pluginRefs.map((p) => p.id),
+            kbRefs.map((k) => k.kbId),
+            serverRefs.map((r) => r.serverId),
+            projectRefs.map((r) => r.projectId),
+          ))
         }
       } catch (e) {
         message.error(`加载失败：${e instanceof Error ? e.message : String(e)}`)
@@ -119,18 +134,10 @@ export default function AgentWizardPage() {
       if (identifier !== draft.identifier) patch({ identifier })
     }
     if (target > 1 && !draft.llmId) errs.llm = '请先选择大脑（LLM 模型）'
-    // MCP 约束：绑定服务数 ≤ 3，总工具数 ≤ 10（target>2 表示已到达/越过 MCP 步骤）
-    if (target > 2) {
-      const mcpServers = new Set(draft.mcpTools.map((t) => t.mcpId)).size
-      if (mcpServers > MAX_MCP_SERVERS) {
-        errs.mcp = `配置的 MCP 服务不能超过 ${MAX_MCP_SERVERS} 个`
-      } else if (draft.mcpTools.length > MAX_MCP_TOOLS) {
-        errs.mcp = `MCP 工具总数量不能超过 ${MAX_MCP_TOOLS} 个`
-      }
-    }
-    // Skill 约束：编排数量 ≤ 3（target>3 表示已到达/越过 Skill 步骤）
-    if (target > 3 && draft.skillIds.length > MAX_SKILLS) {
-      errs.skill = `编排的 Skill 不能超过 ${MAX_SKILLS} 个`
+    // MCP 约束（M2-5 起只保留"工具总数"这一条）：服务数上限 3 已解除——
+    // 那条限制既不告诉用户为什么被挡，Rust 侧还有一道静默截断，两头都查不到原因。
+    if (target > 2 && draft.mcpTools.length > MAX_MCP_TOOLS) {
+      errs.mcp = `MCP 工具总数量不能超过 ${MAX_MCP_TOOLS} 个`
     }
     // 插件约束（P2 新增）：挂载数量 ≤ 10（target>4 表示已到达/越过插件步骤）
     if (target > 4 && draft.pluginIds.length > MAX_PLUGINS) {
@@ -231,7 +238,7 @@ export default function AgentWizardPage() {
 
       <div className="agent-wizard__body">
         {step === 0 && (
-          <StepBasic draft={draft} patch={patch} errors={errors} clearError={clearError} />
+          <StepBasic draft={draft} patch={patch} errors={errors} clearError={clearError} projects={projects} />
         )}
         {step === 1 && (
           <StepModel

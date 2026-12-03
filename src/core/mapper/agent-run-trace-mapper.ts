@@ -16,7 +16,11 @@ import { getDb } from '@/core/db/SqlService'
 import { invoke } from '@tauri-apps/api/core'
 import type { AgentRunEndedReason, AgentRunRow, AgentRunStatus } from '@/types/database'
 
-/** 一次运行（领域模型，camelCase）。 */
+/**
+ * 一次运行（领域模型，camelCase）。
+ * 刻意不叫 `RunDetail`：列表与详情共用同一行形状（列表点进去就是详情抽屉），
+ * 分成两个类型只会让"列表有的字段详情没有"这类问题悄悄出现。
+ */
 export interface RunItem {
   runId: string
   agentId: string
@@ -24,6 +28,9 @@ export interface RunItem {
   sessionId?: string
   roundId?: string
   workspace?: string
+  /** 本次绑定（M2）：工程 id 与名字。名字是 LEFT JOIN 出来的——工程记录可能已被删。 */
+  projectId?: string
+  projectName?: string
   llmModel?: string
   status: AgentRunStatus
   endedReason?: AgentRunEndedReason
@@ -46,7 +53,7 @@ export interface RunAssetPin {
   digest?: string
 }
 
-function runFromRow(r: AgentRunRow): RunItem {
+function runFromRow(r: RunRowWithProject): RunItem {
   const end = r.finished_at ?? Date.now()
   return {
     runId: r.run_id,
@@ -55,6 +62,8 @@ function runFromRow(r: AgentRunRow): RunItem {
     sessionId: r.session_id ?? undefined,
     roundId: r.round_id ?? undefined,
     workspace: r.workspace ?? undefined,
+    projectId: r.project_id ?? undefined,
+    projectName: r.project_name ?? undefined,
     llmModel: r.llm_model ?? undefined,
     status: r.status,
     endedReason: r.ended_reason ?? undefined,
@@ -68,6 +77,13 @@ function runFromRow(r: AgentRunRow): RunItem {
   }
 }
 
+/**
+ * 查询行 = 表行 + LEFT JOIN 带出的工程名。
+ * 单独拼类型而不是往 `AgentRunRow` 里塞 `project_name`：那个接口是 agent_run 的**表列**镜像，
+ * 混进连接产物会让"这列到底存不存在于表里"重新变成猜谜。
+ */
+type RunRowWithProject = AgentRunRow & { project_name?: string | null }
+
 /** 运行列表：按智能体/会话/状态过滤，started_at 倒序，默认最近 50 条。 */
 export async function listRuns(
   filter: { agentId?: string; sessionId?: string; status?: AgentRunStatus; limit?: number } = {},
@@ -77,21 +93,23 @@ export async function listRuns(
   const conditions: string[] = []
   const params: unknown[] = []
   if (filter.agentId) {
-    conditions.push('agent_id = ?')
+    conditions.push('r.agent_id = ?')
     params.push(filter.agentId)
   }
   if (filter.sessionId) {
-    conditions.push('session_id = ?')
+    conditions.push('r.session_id = ?')
     params.push(filter.sessionId)
   }
   if (filter.status) {
-    conditions.push('status = ?')
+    conditions.push('r.status = ?')
     params.push(filter.status)
   }
   const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
   const db = await getDb()
-  const rows = await db.select<AgentRunRow[]>(
-    `SELECT * FROM agent_run ${where} ORDER BY started_at DESC LIMIT ${limit}`,
+  const rows = await db.select<RunRowWithProject[]>(
+    `SELECT r.*, p.name AS project_name
+     FROM agent_run r LEFT JOIN agent_project p ON p.id = r.project_id
+     ${where} ORDER BY r.started_at DESC LIMIT ${limit}`,
     params,
   )
   return rows.map(runFromRow)
@@ -101,11 +119,16 @@ export async function listRuns(
 export async function getRun(runId: string): Promise<RunItem | null> {
   if (!isTauri) return null
   const db = await getDb()
-  const rows = await db.select<AgentRunRow[]>('SELECT * FROM agent_run WHERE run_id = ?', [runId])
+  const rows = await db.select<RunRowWithProject[]>(
+    `SELECT r.*, p.name AS project_name
+     FROM agent_run r LEFT JOIN agent_project p ON p.id = r.project_id
+     WHERE r.run_id = ?`,
+    [runId],
+  )
   return rows[0] ? runFromRow(rows[0]) : null
 }
 
-/** 该次运行钉住的资产清单（role / skill / mcp_server / mcp_tool / plugin / knowledge / server）。 */
+/** 该次运行钉住的资产清单（role / skill / mcp_server / mcp_tool / plugin / knowledge / server / rule）。 */
 export async function getRunAssetPins(runId: string): Promise<RunAssetPin[]> {
   if (!isTauri) return []
   const db = await getDb()

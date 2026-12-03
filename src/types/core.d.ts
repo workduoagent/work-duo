@@ -343,6 +343,14 @@ export interface AgentUpsertInput {
   kbIds?: string[]
   /** 绑定的服务器（agent_server_ref；第一个为 primary/默认 Host） */
   serverIds?: string[]
+  /**
+   * 授权的工程 id（agent_project_ref，M2）。三态要分清：
+   *  - 缺省（undefined）＝这次没带这块，保留现有授权（外部 agent_ui_update 走这条）；
+   *  - 空数组＝显式清空授权；
+   *  - 非空＝只允许进这几个工程。
+   * 注意这是「能进哪几个」的清单，不是「这次在哪个」——后者记在 agent_run.project_id。
+   */
+  projectIds?: string[]
 }
 
 /**

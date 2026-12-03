@@ -11,7 +11,6 @@ import { useNotify } from '@/components/ui/notify'
 import { listSkills } from '@/core/mapper/skill-mapper'
 import type { SkillInfo } from '@/core/file/skill-file'
 import type { AgentDraft } from '../draft'
-import { MAX_SKILLS } from '../draft'
 
 export interface StepSkillProps {
   draft: AgentDraft
@@ -43,10 +42,8 @@ export function StepSkill({ draft, patch }: StepSkillProps) {
   const selected = new Set(draft.skillIds)
 
   function toggle(skillId: string) {
-    if (!selected.has(skillId) && draft.skillIds.length >= MAX_SKILLS) {
-      message.warning(`编排的 Skill 最多 ${MAX_SKILLS} 个`)
-      return
-    }
+    // M2-5：原先在这里拦「最多 3 个」。解除数量闸的理由见 draft.ts 注释——
+    // 技能正文是懒加载（调用时才进上下文），多挂几个不会把提示撑爆。
     patch({
       skillIds: selected.has(skillId)
         ? draft.skillIds.filter((id) => id !== skillId)
@@ -90,10 +87,6 @@ export function StepSkill({ draft, patch }: StepSkillProps) {
               skills.some((s) => selected.has(s.id)) && !skills.every((s) => selected.has(s.id))
             }
             onChange={(e) => {
-              if (e.target.checked && skills.length > MAX_SKILLS) {
-                message.warning(`编排的 Skill 最多 ${MAX_SKILLS} 个`)
-                return
-              }
               patch({ skillIds: e.target.checked ? skills.map((s) => s.id) : [] })
             }}
           >
@@ -124,7 +117,7 @@ export function StepSkill({ draft, patch }: StepSkillProps) {
 
       <aside className="agent-wizard__picker-aside agent-wizard__picker-aside--right">
         <div className="agent-wizard__picker-title">
-          <span>已编排技能（{draft.skillIds.length}/{MAX_SKILLS}）</span>
+          <span>已编排技能（{draft.skillIds.length}）</span>
           {draft.skillIds.length > 0 && (
             <Button variant="ghost" size="sm" onClick={() => patch({ skillIds: [] })}>
               清空

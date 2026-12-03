@@ -36,6 +36,7 @@ import {
   listProjects,
   updateProject,
 } from '@/core/mapper/agent-project-mapper'
+import { listProjectRefsByAgent } from '@/core/mapper/agent-mapper'
 import { readProjectMemory, writeProjectMemory } from '@/core/mapper/wd-mem-mapper'
 import { isSessionRunning } from '../session/runtimeStore'
 import type { AgentInfo, AgentConversationSession, AgentProject } from '@/types/core'
@@ -375,6 +376,18 @@ export function useSessionWorkspace(opts: {
       const selected = await open({ directory: true, multiple: false, recursive: true, title: '选择工作空间目录' })
       if (!selected || typeof selected !== 'string') return
       const proj = await ensureProjectByPath(selected)
+      /*
+       * M2 授权清单：越界**不拦**，只说一声。理由——真正的边界是 workspace（PathGuard），
+       * 授权清单不增加任何安全边界；硬拦会让"拿同一个角色去一个新工程"变成
+       * 先改定义才能干活，摩擦正好落在最常用的一步上。运行记录里 project_id 照实写，事后查得到。
+       * 空清单 = 不限定（存量角色一律如此，一句都不会弹）。
+       */
+      if (agent?.id) {
+        const allowed = await listProjectRefsByAgent(agent.id)
+        if (allowed.length && !allowed.some((r) => r.projectId === proj.id)) {
+          message.info(`本次工程「${proj.name}」不在该角色的授权清单里（不影响运行，运行记录会照实标注）`)
+        }
+      }
       // F003 follow-up：为工程根签发跨重启授权凭据（手选目录已由 dialog 自动授权本次会话）。
       // 失败不阻断绑定：重启后重新选择目录即可补签。
       try {
@@ -389,7 +402,7 @@ export function useSessionWorkspace(opts: {
     } catch (err) {
       message.error(`目录不可用：${err instanceof Error ? err.message : String(err)}`)
     }
-  }, [isTauri, activeSessionId, refreshProjects, refreshSessions, message])
+  }, [isTauri, activeSessionId, refreshProjects, refreshSessions, message, agent])
 
   /** 输入框工作空间胶囊：清除绑定（回到自由对话）。 */
   const clearWorkspaceBinding = useCallback(async () => {

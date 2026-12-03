@@ -766,3 +766,33 @@ UPDATE agent_info SET run_mode = 'workspace_auto' WHERE auto_tool_exec_mode = 1;
 -- 幂等靠 SqlService 新增的「语句是 DROP COLUMN 且报 no such column 则安全跳过」分支：
 -- 封版键含 updater.sql 内容指纹，以后任何人再改这份文件都会让整份重放一次，届时列已不在。
 ALTER TABLE server_host DROP COLUMN allow_grant_memory;
+
+-- ---------- v46：AgentStudio 升级 M2——定义层三件（角色版本 / 角色挂工程 / 运行归属工程） ----------
+-- 建表语句与 init.sql v46 段同形（ddl-contract.test.ts 会比对两份建出的表是否一致）。
+-- 存量库只多一个 agent_run.project_id 列，历史行留 NULL＝"升级前那轮没有工程归属"，
+-- 不回填：workspace 是当时的真值，猜一个 project_id 反而把台账写脏。
+ALTER TABLE agent_run ADD COLUMN project_id TEXT;
+
+CREATE TABLE IF NOT EXISTS agent_definition_revision
+(
+    id         TEXT    PRIMARY KEY,
+    agent_id   TEXT    NOT NULL,
+    revision   INTEGER NOT NULL,
+    definition TEXT    NOT NULL,
+    digest     TEXT    NOT NULL,
+    source     TEXT    NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    CONSTRAINT uk_agent_definition_revision UNIQUE (agent_id, revision)
+);
+
+CREATE TABLE IF NOT EXISTS agent_project_ref
+(
+    id         TEXT    PRIMARY KEY,
+    agent_id   TEXT    NOT NULL,
+    project_id TEXT    NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    CONSTRAINT uk_agent_project UNIQUE (agent_id, project_id)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_project_ref_project ON agent_project_ref (project_id, agent_id);

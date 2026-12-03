@@ -8,15 +8,16 @@
  *  - 欢迎消息（welcome_message）；
  *  - 形象设计（Pixel Agent）：点击打开设计弹窗，保存时生成 PNG 快照写 logo
  *    （展示源）+ 结构化配置写 appearance（再编辑源）；未设计过时预览按场景预设渲染；
- *  - 行为策略卡片：启用 / 运行模式（四档，审批判据唯一来源）/ 沙箱 / 记忆模式 / 步骤失败时。
+ *  - 行为策略卡片：启用 / 运行模式（四档，审批判据唯一来源）/ 沙箱 / 记忆模式 / 步骤失败时 /
+ *    授权工程（M2，写 agent_project_ref——是「能进哪几个」的清单，不是「这次在哪个」）。
  *
  * 必填项（名称、唯一标识）标 *，并提供内联校验错误（errors / clearError 由向导下发）。
  */
 import { useState } from 'react'
 import { RefreshCw } from 'lucide-react'
-import { Button, Field, FieldLabel, Input, Segmented, Switch } from '@/components/ui'
+import { Button, Checkbox, Field, FieldLabel, Input, Segmented, Switch } from '@/components/ui'
 import { AppearanceModal, PixelAgent, generateAvatarByScenario } from '@/components/ui/pixel-agent'
-import type { MemoryMode, PlanApprovalMode, RunMode } from '@/types/core'
+import type { AgentProject, MemoryMode, PlanApprovalMode, RunMode } from '@/types/core'
 import { ScenarioSelect } from '@/components/scenario'
 import { MarkdownEditor } from '@/components/markdown/MarkdownEditor'
 import { generateAgentIdentifier } from '@/core/mapper/agent-mapper'
@@ -29,9 +30,11 @@ export interface StepBasicProps {
   errors?: Record<string, string>
   /** 清除某个字段的校验错误，输入时调用 */
   clearError?: (key: string) => void
+  /** 全部工程档案（M2 授权工程候选，由向导加载） */
+  projects?: AgentProject[]
 }
 
-export function StepBasic({ draft, patch, errors, clearError }: StepBasicProps) {
+export function StepBasic({ draft, patch, errors, clearError, projects = [] }: StepBasicProps) {
   const [designerOpen, setDesignerOpen] = useState(false)
   // 预览 / 弹窗初始配置：优先草稿已保存的 appearance（再编辑源），
   // 否则按场景预设 + identifier 稳定生成（同一智能体可复现）
@@ -241,6 +244,47 @@ export function StepBasic({ draft, patch, errors, clearError }: StepBasicProps) 
             这一档只管失败，不管危不危险——要不要点头由上面的「运行模式」决定。
             停下来问我＝步骤失败后挂起，由你选重试／跳过／改计划；
             自动接管重试＝失败不打断，带诊断回灌让智能体自己修，同因再失败或达上限才跳过（无人值守任务用这档）。
+          </p>
+        </div>
+
+        {/* 授权工程（M2，agent_project_ref）：清单语义，不是本次绑定——两者混淆会让一次运行写脏别的仓库 */}
+        <div className="agent-wizard__option-card agent-wizard__option-card--wide">
+          <div className="agent-wizard__option-head">
+            <span className="agent-wizard__option-title">授权工程</span>
+            <span className="agent-wizard__hint">
+              {draft.projectIds.length ? `已授权 ${draft.projectIds.length} 个` : '未限定'}
+            </span>
+          </div>
+          {projects.length === 0 ? (
+            <p className="agent-wizard__option-hint">
+              还没有工程档案。工程是在对话页选工作目录时自动建档的，先建一个再回来勾选。
+            </p>
+          ) : (
+            <div className="agent-wizard__project-refs">
+              {projects.map((p) => {
+                const checked = draft.projectIds.includes(p.id)
+                return (
+                  <label key={p.id} className={`agent-wizard__project-ref${checked ? ' is-checked' : ''}`}>
+                    <Checkbox
+                      checked={checked}
+                      onChange={() =>
+                        patch({
+                          projectIds: checked
+                            ? draft.projectIds.filter((x) => x !== p.id)
+                            : [...draft.projectIds, p.id],
+                        })
+                      }
+                    />
+                    <span className="agent-wizard__project-ref-name">{p.name}</span>
+                    <code className="agent-wizard__project-ref-path">{p.rootPath}</code>
+                  </label>
+                )
+              })}
+            </div>
+          )}
+          <p className="agent-wizard__option-hint">
+            这里勾的是「这个角色能进哪几个工程」的清单，不是「这次在哪个工程跑」——后者由对话页选的目录决定，
+            运行记录里两条都留。一个都不勾＝不限定（存量角色的默认，行为与升级前完全一致）。
           </p>
         </div>
       </section>

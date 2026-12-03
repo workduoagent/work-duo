@@ -12,7 +12,7 @@ import { useNotify } from '@/components/ui/notify'
 import { listMcps, listMcpTools } from '@/core/mapper/mcp-mapper'
 import type { McpInfo, McpToolDefinition } from '@/core/file/mcp-file'
 import type { AgentDraft } from '../draft'
-import { MAX_MCP_SERVERS, MAX_MCP_TOOLS } from '../draft'
+import { MAX_MCP_TOOLS } from '../draft'
 
 export interface StepMcpProps {
   draft: AgentDraft
@@ -80,12 +80,9 @@ export function StepMcp({ draft, patch }: StepMcpProps) {
   function toggleTool(mcpId: string, toolId: string) {
     const exists = selectedIds.has(toolId)
     if (!exists) {
-      // 实时拦截：超过上限不给勾选（保存时还有兜底校验）
-      const alreadyBound = draft.mcpTools.some((t) => t.mcpId === mcpId)
-      if (!alreadyBound && boundServers >= MAX_MCP_SERVERS) {
-        message.warning(`最多绑定 ${MAX_MCP_SERVERS} 个 MCP 服务`)
-        return
-      }
+      // 实时拦截：超过上限不给勾选（保存时还有兜底校验）。
+      // M2-5：原先这里还拦「最多 3 个服务」，已解除——理由见 draft.ts；工具总数这条保留，
+      // 因为它限制的是真正进上下文的工具 schema 条数，且文案说清了拦的是哪一个字段。
       if (draft.mcpTools.length >= MAX_MCP_TOOLS) {
         message.warning(`MCP 工具总数量不能超过 ${MAX_MCP_TOOLS} 个`)
         return
@@ -167,7 +164,7 @@ export function StepMcp({ draft, patch }: StepMcpProps) {
             </div>
             <div className="agent-wizard__picker-head-desc">
               {activeMcpId
-                ? `${STATUS_TEXT[mcps.find((m) => m.id === activeMcpId)?.status ?? 0]} · 已选 ${boundServers}/${MAX_MCP_SERVERS} 服务 · 勾选需要开放给智能体的工具`
+                ? `${STATUS_TEXT[mcps.find((m) => m.id === activeMcpId)?.status ?? 0]} · 已选 ${boundServers} 个服务 · 勾选需要开放给智能体的工具`
                 : '从左侧选择一个 MCP 服务'}
             </div>
           </div>
@@ -181,12 +178,7 @@ export function StepMcp({ draft, patch }: StepMcpProps) {
               const checked = e.target.checked
               const rest = draft.mcpTools.filter((t) => t.mcpId !== activeMcpId)
               if (checked) {
-                // 实时拦截：全选本服务不得突破绑定服务数 / 总工具数上限
-                const restServers = new Set(rest.map((t) => t.mcpId)).size
-                if (!draft.mcpTools.some((t) => t.mcpId === activeMcpId) && restServers >= MAX_MCP_SERVERS) {
-                  message.warning(`最多绑定 ${MAX_MCP_SERVERS} 个 MCP 服务`)
-                  return
-                }
+                // 实时拦截：全选本服务不得突破总工具数上限（M2-5 起服务数不再设限）
                 if (rest.length + activeTools.length > MAX_MCP_TOOLS) {
                   message.warning(`MCP 工具总数量不能超过 ${MAX_MCP_TOOLS} 个`)
                   return

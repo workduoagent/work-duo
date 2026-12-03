@@ -137,7 +137,7 @@ curl -s -X POST http://127.0.0.1:18755/mcp \
 ### C. UI 意图层 — Agent 与会话（派发前端真实 handler）
 | 工具 | 作用 | 关键入参 |
 |---|---|---|
-| `agent_ui_create` / `agent_ui_update` | 创建/更新 Agent（须先调各 `agent_list_*` 取真实可选集） | `payload`(AgentUpsertInput) |
+| `agent_ui_create` / `agent_ui_update` | 创建/更新 Agent（须先调各 `agent_list_*` 取真实可选集）。M2 起 `payload.projectIds` 写授权工程（缺省=不动 / `[]`=清空 / 非空=只授权这几个），`runMode`、`serverIds` 也进了载荷校验白名单（原先不校验类型） | `payload`(AgentUpsertInput) |
 | `agent_ui_delete` / `agent_ui_get` / `agent_ui_list` | 删除/查询/列出 Agent | `id` / 无 |
 | `agent_session_create` | 新建会话（=对话页「新建对话」） | `payload={agentIdentifier, sessionName?, projectId?}` |
 | `agent_round_create` | 追加一轮（=对话页「发送」） | `payload={sessionId, llmCode?, roundIndex, userQuestion?, startTime?}` |
@@ -338,6 +338,41 @@ npm run squad:gate   # 同 gate
    另有一层**意图收紧**：分类器判定 `requires_approval` 或高风险时，比 controlled 更宽的档
    会被收紧成 controlled（`runtime.rs`）。所以"给了 full_access 却仍弹卡"先去看日志
    `模式由 … 收紧为 controlled`，别直接怀疑门禁。
+
+#### 2026-12-03 起（M2 定义层，外部驱动必读）
+
+1. **角色钉的 `digest` 换形态了**：`agent_run_asset_pin` 里 `kind='role'` 那一行，
+   过去是正文的 SHA-256 前 16 位，现在是人读的**版本号 `v3`**（其余 kind 仍是 16 位摘要）。
+   按 `len==16` 校验 digest 的脚本会当场失效——判"定义变没变"请改读版本号，
+   要正文去 `agent_definition_revision`（见下条）。老账不回填，v42~v45 那些 run 记的还是摘要。
+2. **角色定义可还原**：新表 `agent_definition_revision(agent_id, revision, definition, digest, source)`。
+   起播建档时若定义相对最新版有变才落一行（草稿不落，反复跑同一版不累积）。
+   `definition` 是四格聚合文档（身份 / 任务与产物 / 门禁 / 能力引用），
+   取的是**落库列与绑定关系**，不是装配后的系统提示。运行时真源仍是 `agent_info` 平铺列，
+   旧列一列未删（本轮双写，删列要用户点头）。
+3. **`kind='rule'` 是新钉**：本次起播实际装载进系统提示的规矩文件，
+   `ref_id` 是路径（子目录层为相对工程根的斜杠路径），`ref_name` 是层名（全局 / 子目录），
+   `digest` 是正文摘要。没有它，"这轮到底吃了哪几份规矩"只能靠猜。
+4. **三层指令**：全局层 `~/.workduo/rules.md`、仓库层 `.wd_mem/knowledge/MEMORY.md`（既有通道，未动）、
+   子目录层为工程内嵌套的 `MEMORY.md`。冲突裁决 **子目录 > 仓库 > 全局**（追加 + 声明，不是文本替换）。
+   装载发生在**起播那一刻**：驱动方改了规矩文件，必须起一轮新 run 才生效，
+   正在跑的那轮不受影响（这是有意的，否则台账里的定义解释不了当轮行为）。
+   有界：深度 ≤3、子目录文件 ≤8、单文件 ≤4000 字、总量 ≤12000 字，
+   被挤掉的会在注入块末尾写"另有 N 份未注入"，不静默丢。
+5. **`agent_run` 多了 `project_id`（v46）**：本次**实际绑定**的工程，取自会话行
+   `agent_conversation_session.project_id`；未绑工程为 NULL，不回填猜测值。
+   角色的授权清单是另一张表 `agent_project_ref`（1 角色 : N 工程），
+   写它走 `agent_ui_update` 的 `payload.projectIds`：**缺省＝不动，空数组＝清空，非空＝只授权这几个**。
+   越界**不拦**（真边界是 workspace/PathGuard，硬拦只会逼人先改定义才能干活），
+   但清单非空且本次工程不在其中时，对话页会提示一句、台账照实记。
+6. **上限 3 解除**：Rust 侧 `MAX_SKILLS` / `MAX_MCP_SERVERS` 已删（原先超出部分**静默截断**，
+   挂 5 个技能运行时只用 3 个且无处可查）。MCP 工具总数 ≤10、插件 ≤10 两条不变。
+7. **模型参数这条链路修好了**（方案 §2 #10）：`agent_info.llm_config` 现在逐键覆盖
+   `models.config`（假值 `0`/`false` 算"显式设过"）；投递前按 OpenAI 线协议改名
+   （`maxTokens→max_tokens`、`topP→top_p`、`frequencyPenalty→frequency_penalty`、
+   `presencePenalty→presence_penalty`，`stop` 逗号串转数组），
+   非请求字段（`contextLength`/`visionDetail`/`supportedInputs`/`maxImages`）**不再发给网关**。
+   判据：日志 `call_llm: 请求体预览` 里出现的是 `max_tokens` 而不是 `maxTokens`。
 
 ### 标准驱动循环（无人值守推荐形态）
 

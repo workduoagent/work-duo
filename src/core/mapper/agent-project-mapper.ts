@@ -263,6 +263,9 @@ export async function deleteProject(id: string): Promise<void> {
       await db.execute('DELETE FROM agent_conversation_round WHERE session_id = ?', [row.id])
     }
     await db.execute('DELETE FROM agent_conversation_session WHERE project_id = ?', [id])
+    // M2：角色的授权工程清单同样连带清掉——留着就是指向已删工程的孤儿授权，
+    // 向导里会显示一个名字为空的工程，且引擎按 root_path 取规矩时会落空。
+    await db.execute('DELETE FROM agent_project_ref WHERE project_id = ?', [id])
     await db.execute('DELETE FROM agent_project WHERE id = ?', [id])
     await db.execute('COMMIT')
   } catch (err) {

@@ -405,6 +405,47 @@
     color: var(--color-foreground-muted);
   }
 
+  /* 授权工程（M2）：紧凑清单一行一个，路径等宽小字超出即省略号 */
+  &__project-refs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  &__project-ref {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    max-width: 100%;
+    padding: 6px 10px;
+    border: 1px solid var(--color-border);
+    border-radius: 8px;
+    background-color: var(--color-background);
+    cursor: pointer;
+    transition: border-color 0.18s ease, background-color 0.18s ease;
+
+    &:hover,
+    &.is-checked {
+      border-color: var(--color-brand-600);
+    }
+  }
+
+  &__project-ref-name {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--color-foreground-intense);
+    white-space: nowrap;
+  }
+
+  &__project-ref-path {
+    font-size: 11px;
+    color: var(--color-foreground-muted);
+    max-width: 320px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   /* Segmented 在卡片内占满一行，避免和标题挤在同一行 */
   &__option-card .ant-segmented {
     width: 100%;

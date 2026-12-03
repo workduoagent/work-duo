@@ -2,7 +2,7 @@
 -- Work Duo 本地数据库初始化脚本（DDL 单一事实源）
 -- 当前 schema 版本（台账 S11）：每次 DDL 变更时同步递增（与 updater.sql 末段版本号一致），
 -- SqlService.updateTables 读取此标记作为 user_version 封存目标。
--- SCHEMA_VERSION: 45
+-- SCHEMA_VERSION: 46
 -- 由 InitContext 在「每次启动」时幂等执行：
 --   - CREATE TABLE IF NOT EXISTS：表已存在则跳过，不会重建/丢数据；
 --   - INSERT OR IGNORE：种子已存在则跳过，不会重复插入。
@@ -1004,6 +1004,10 @@ CREATE TABLE IF NOT EXISTS agent_run
     round_id          TEXT,
     -- 本次运行的工作目录与模型（回看与成本归因的最小必要项）。
     workspace         TEXT,
+    -- v46：本次实际绑定的工程 id（agent_project.id）。与 workspace 分开放是刻意的：
+    -- 角色的授权集合是 1:N，台账要记的是"这一轮真正在哪个工程里跑"，不是那份清单。
+    -- 未绑工程（日常会话）为 NULL。
+    project_id        TEXT,
     llm_model         TEXT,
     status            TEXT    NOT NULL,
     -- 终态原因码：user_cancel | run_budget_exhausted | panic | llm_error | done。
@@ -1041,3 +1045,48 @@ CREATE TABLE IF NOT EXISTS agent_run_asset_pin
     PRIMARY KEY (run_id, kind, ref_id)
 );
 CREATE INDEX IF NOT EXISTS idx_agent_run_asset_pin_ref ON agent_run_asset_pin (kind, ref_id);
+
+-- ---------- v46：AgentStudio 升级 M2——定义层（角色版本 / 角色挂工程 / 运行归属工程） ----------
+-- 立项目标见 .workspace/.future/AgentStudio升级/AgentStudio升级方案-v1.md §3 支柱三 + §4 M2 行。
+-- 三件事都挂"定义"这一层，不动运行时行为：
+--   ① 角色定义有了版本，历史运行能还原当时那一版（此前只有 digest，只能判"变没变"）；
+--   ② 角色与工程是 1:N 授权集合，与"本次运行在哪个根"分开记（混淆两者 = 一次运行写脏别的仓库）；
+--   ③ 运行台账补记本次绑定的工程 id（workspace 继续单记实际用的那个根）。
+
+-- 角色定义版本：一次运行引用到某个角色时，若定义文档变了才落一新版。
+-- 为什么"只在被引用时落版"：没人用的草稿不存，否则库随编辑无限膨胀（方案 §M2 输入 #3）。
+-- definition：聚合定义文档（markdown 四格：身份 / 任务与产物 / 门禁 / 能力引用），
+--   由 agent_info 平铺列 + 四张 *_ref 关联表现场导出。**平铺列仍是运行真源**（本轮双写，
+--   旧列一列不删；删旧列属不可逆动作，要用户点头，见方案决定 #7 的可逆性列）。
+-- digest：definition 正文的 SHA-256 前 16 位（与 agent_run_asset_pin.digest 同口径）。
+--   注意：这里算的是"定义文档"，不是装配后的 cfg.system_prompt——后者每轮追加产物契约/能力大纲会漂
+--   （方案 M0 落地实况第 3 条真机反例）。
+-- source：run（被某次运行引用）| ui（用户显式存版）——M2 只有 run 会写。
+CREATE TABLE IF NOT EXISTS agent_definition_revision
+(
+    id         TEXT    PRIMARY KEY,
+    agent_id   TEXT    NOT NULL,
+    -- 同一角色内单调递增，从 1 起；agent_run_asset_pin 的 role 行 digest 记 "v{revision}"。
+    revision   INTEGER NOT NULL,
+    definition TEXT    NOT NULL,
+    digest     TEXT    NOT NULL,
+    source     TEXT    NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    CONSTRAINT uk_agent_definition_revision UNIQUE (agent_id, revision)
+);
+
+-- 角色 × 工程关联表（授权集合）：与 agent_skill_ref / agent_kb_ref 同构
+-- （代理主键 + 唯一约束，无外键——清理由 mapper 显式删，沿用本库既有约定）。
+-- 语义边界：本表答"这个角色被授权进哪几个工程"，agent_run.project_id 答"这次实际在哪个工程"。
+-- **空集合 = 不限定**（存量 13 个角色都没配，硬拦会让升级当天全部跑不起来）。
+CREATE TABLE IF NOT EXISTS agent_project_ref
+(
+    id         TEXT    PRIMARY KEY,
+    agent_id   TEXT    NOT NULL,
+    project_id TEXT    NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    CONSTRAINT uk_agent_project UNIQUE (agent_id, project_id)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_project_ref_project ON agent_project_ref (project_id, agent_id);

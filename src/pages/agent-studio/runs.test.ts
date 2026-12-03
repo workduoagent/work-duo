@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   ENDED_REASON_LABELS,
   PIN_KIND_LABELS,
@@ -44,8 +47,20 @@ describe('运行记录状态口径', () => {
     expect(endedReasonLabel(undefined)).toBe('—')
   })
 
-  it('资产快照的每种 kind 都有标题', () => {
-    for (const kind of ['role', 'skill', 'mcp_server', 'mcp_tool', 'plugin', 'knowledge', 'server']) {
+  /**
+   * 资产快照的每种 kind 都要有中文标题。
+   * kind 清单**从 Rust 源里抠**（`run.rs::pin_kind`），不再手抄一份——
+   * 手抄的那份永远绿：后端加了 kind，测试里的数组不会自己变长，漏配要到页面上才看见。
+   */
+  it('资产快照的每种 kind 都有标题（清单取自 Rust 源，不靠手抄）', () => {
+    const here = dirname(fileURLToPath(import.meta.url))
+    const src = readFileSync(join(here, '../../../src-tauri/src/agent/run.rs'), 'utf8')
+    const block = /pub mod pin_kind \{([\s\S]*?)\n\}/.exec(src)?.[1] ?? ''
+    const kinds = [...block.matchAll(/pub const \w+: &str = "([^"]+)"/g)].map((m) => m[1])
+    // 抠不到东西就是解析崩了（改了格式），必须让这一条变红而不是"零个 kind 全通过"
+    expect(kinds.length, '没能从 run.rs 里解析出 pin_kind 常量').toBeGreaterThan(5)
+    expect(kinds).toContain('rule')
+    for (const kind of kinds) {
       expect(PIN_KIND_LABELS[kind], `kind ${kind} 缺标题`).toBeTruthy()
     }
   })

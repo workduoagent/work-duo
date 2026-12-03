@@ -198,6 +198,36 @@
     border-radius: var(--radius-sm);
   }
 
+  /* M2 角色版本号（v3）可点：视觉仍是那枚摘要，只加一层「能点」的暗示 */
+  &__pin-digest--link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-family: inherit;
+    cursor: pointer;
+    transition: border-color 0.16s ease, background-color 0.16s ease;
+
+    &:hover {
+      border-color: var(--color-brand-600);
+      background: var(--color-background);
+    }
+  }
+
+  /* 定义正文弹窗：限高滚动，长 prompt 不把弹窗撑到整屏 */
+  &__definition-body {
+    max-height: min(62vh, 560px);
+    overflow-y: auto;
+    padding-right: 4px;
+    font-size: 13px;
+  }
+
+  &__definition-missing {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.6;
+    color: var(--color-foreground-muted);
+  }
+
   &__detail-actions {
     display: flex;
     gap: 10px;

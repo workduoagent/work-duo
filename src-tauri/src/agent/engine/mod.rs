@@ -12,6 +12,8 @@ pub mod protocol;
 pub mod planner;
 pub mod policy;
 pub mod round_compactor;
+/// 三层指令装载（全局 / 仓库 / 子目录），AgentStudio 升级 M2。仅起播时装一次，见模块注释。
+pub mod rules;
 pub mod runtime;
 pub mod simple_chat;
 pub mod tool_round;

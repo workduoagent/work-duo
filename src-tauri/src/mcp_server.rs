@@ -1691,17 +1691,22 @@ step/totalSteps 来自规划事件（未规划或 SIMPLE_CHAT 为 0/0）；lastT
 【payload = AgentUpsertInput 字段】\n\
 - name(必填) 智能体名；identifier(必填, 须匹配 ^[a-zA-Z0-9_-]+$) 唯一标识；scenario 场景 value（来自 agent_list_scenarios 的 value）；description 描述；systemPrompt 人设与指令(markdown)；welcomeMessage 欢迎语。\n\
 - llmId(必填) 大脑模型 id（来自 agent_list_models，category∈{text,multimodal} 且 enabled=1）；llmConfig 可选参数副本(JSON)；ttsId/sttId 可选（嘴巴/耳朵，category 分别为 tts/stt）。\n\
-- mcpTools: 数组，元素 {mcpId, toolId}，toolId 来自 agent_list_mcp_tools（服务数≤3、工具总数≤10）。\n\
-- skillIds: 技能 id 数组（≤3，来自 agent_list_skills）。\n\
+- mcpTools: 数组，元素 {mcpId, toolId}，toolId 来自 agent_list_mcp_tools（服务数 M2 起不限、工具总数≤10）。\n\
+- skillIds: 技能 id 数组（数量 M2 起不限，来自 agent_list_skills；原先的 3 个上限已解除，见 agent_ui_create 末尾说明）。\n\
 - pluginIds: 本地插件 id 数组（≤10，来自 agent_list_plugins）。\n\
 - kbIds: 知识库 id 数组（无上限，来自 agent_list_kbs）。\n\
+- projectIds: 授权工程 id 数组（M2，写 agent_project_ref；id 来自 agent_project_ensure / 工程列表）。\
+**三态必须分清：缺省＝不动现有授权，空数组＝清空，非空＝只授权这几个工程**。\
+它答的是「这个角色能进哪几个工程」，不是「这次在哪个工程跑」——后者由会话的 projectId 决定并记进 agent_run.project_id。\
+授权清单**不做硬拦**（真边界是 workspace/PathGuard），越界时运行记录照实标注、对话页提示一句。\n\
 - runMode: **决定要不要弹卡的唯一开关**，'plan_only'(只读规划，除只读外一律拒绝) | 'controlled'(受控执行，缺省/无法识别都落这档) | 'workspace_auto'(工作区自治) | 'full_access'(完全权限)。判据 = 运行模式 × 工具副作用档位（见 gate.rs decide），不是扫文本关键词。\n\
 - isActive 默认 true；autoToolExecMode 默认 false；allowSandbox 默认 true；memoryMode 默认 'off'('off'|'active'|'forced')；planAutoApproveMode 默认 'always'，语义：'always'=每次计划都人工确认（最严格）/ 'sensitive'=仅含敏感操作的计划需确认 / 'never'=计划自动放行全自动执行（外部无人值守驱动推荐；高危工具审批与恢复门禁仍独立生效）。\n\
 【选值启发-合同/文档审计类】大脑优先选 tool_calls=1 的强推理模型；MCP 选文件/文档类并挑 read/write/search/extract 工具；Skill 选文档分析/法律类；KB 绑定合同语料库；scenario 选 'office-efficiency' 或 'data-analysis'。\n\
 【必做-步骤2模型参数副本】选中 llmId 后，必须取 agent_list_models 返回的对应行 config（JSON 字符串），解析为对象后原样写入 llmConfig；ttsId/sttId 同理写入 ttsConfig/sttConfig。漏写 llmConfig 等价于 UI 未展开参数卡，模型无参调用，属漏配。\n\
 【必做-行为策略字段】isActive/runMode/allowSandbox/memoryMode/planAutoApproveMode 必须在 payload 中**显式赋值**，不要省略（省略会落到 upsertAgent 的兜底默认，可能与 UI 向导默认值不一致：UI 向导默认 allowSandbox=true，而 upsertAgent 默认 false）。外部无人值守驱动建议：isActive=true、runMode='workspace_auto'（工作区内的写与命令自己干，出网/远程仍要点头）或 'full_access'（全放行只留痕）、allowSandbox=true、memoryMode='off'、planAutoApproveMode='never'（否则每轮复合任务都会卡计划门禁等确认）。\n\
-注意 `autoToolExecMode` 已无消费者（v43 起由 runMode 取代，schema 迁移已把旧布尔为 1 的角色回填成 workspace_auto），传它不产生任何效果；照旧只传 autoToolExecMode=true 装配出来的 Agent 仍落在默认档 controlled。\n\
-【必做-MCP 工具选择】凡 mcpTools 挂载了 MCP 服务，必须再经 agent_list_mcp_tools(mcp_id) 选出具体工具，以 {mcpId, toolId} 写入 mcpTools（服务≤3、工具≤10），不能只挂服务不勾工具。",
+注意 `autoToolExecMode` 已无消费者（v44 起由 runMode 取代，schema 迁移已把旧布尔为 1 的角色回填成 workspace_auto），传它不产生任何效果；照旧只传 autoToolExecMode=true 装配出来的 Agent 仍落在默认档 controlled。\n\
+【M2 两处口径变更】1) 技能数与 MCP 服务数的 3 个上限已解除：Rust 侧原先超出即**静默截断**（挂 5 个只用 3 个且无处可查），现按绑定关系全量装配；MCP 工具总数 ≤10 与插件 ≤10 不变。2) `llmConfig` 现在真的生效：它逐键覆盖 `models.config`（0 与 false 算显式设过），投递前按 OpenAI 线协议改名（maxTokens→max_tokens、topP→top_p、frequencyPenalty→frequency_penalty、presencePenalty→presence_penalty、stop 逗号串转数组），非请求字段（contextLength/visionDetail/supportedInputs/maxImages）不再发给网关。\n\
+【必做-MCP 工具选择】凡 mcpTools 挂载了 MCP 服务，必须再经 agent_list_mcp_tools(mcp_id) 选出具体工具，以 {mcpId, toolId} 写入 mcpTools（工具≤10；服务数 M2 起不限），不能只挂服务不勾工具。",
             json!({ "type": "object", "properties": { "payload": { "type": "object", "description": "AgentUpsertInput 字段（装配规则见 description）" } }, "required": ["payload"] }),
         ),
         tool(
@@ -1789,12 +1794,12 @@ step/totalSteps 来自规划事件（未规划或 SIMPLE_CHAT 为 0/0）；lastT
         ),
         tool(
             "agent_list_skills",
-            "【模块发现】读取 skill_info，列出全部可用技能。返回 id/identifier/name/description/scenario/status/tags。\n用途：为 agent_ui_create 的 skillIds 选值（数组，≤3）。优先选 status=1、description 与任务语义匹配的技能。返回 {rows:[...], count}。",
+            "【模块发现】读取 skill_info，列出全部可用技能。返回 id/identifier/name/description/scenario/status/tags。\n用途：为 agent_ui_create 的 skillIds 选值（数组，M2 起数量不限）。优先选 status=1、description 与任务语义匹配的技能。返回 {rows:[...], count}。",
             json!({ "type": "object", "properties": {} }),
         ),
         tool(
             "agent_list_mcps",
-            "【模块发现】读取 mcp_info，列出全部已接入 MCP 服务。返回 id/alias_name/mcp_name/protocol_type/status/is_active/scenario/description。\n用途：先在此找到目标 MCP 服务的 id，再调用 agent_list_mcp_tools 取其工具。agent_ui_create 的 mcpTools 以工具为最小单元 {mcpId, toolId}，服务数≤3。返回 {rows:[...], count}。",
+            "【模块发现】读取 mcp_info，列出全部已接入 MCP 服务。返回 id/alias_name/mcp_name/protocol_type/status/is_active/scenario/description。\n用途：先在此找到目标 MCP 服务的 id，再调用 agent_list_mcp_tools 取其工具。agent_ui_create 的 mcpTools 以工具为最小单元 {mcpId, toolId}，服务数 M2 起不限。返回 {rows:[...], count}。",
             json!({ "type": "object", "properties": {} }),
         ),
         tool(

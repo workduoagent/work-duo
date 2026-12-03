@@ -6,13 +6,17 @@
  * 「被杀的运行」在库里根本没有痕迹，用户只能刷新页面赌它还在。
  * v42 起每次运行起播即建档，本页就是那份账：状态、耗时、token、当时用了哪些能力、为什么没跑完。
  *
+ * M2（定义层）在这一页加了三处：本次绑定的工程、角色钉从「16 位摘要」换成可点的版本号
+ * （点开就是**那一版**的角色定义正文）、以及起播时装载的规矩文件清单（kind=rule）。
+ *
  * 数据全部经 `@/core/mapper/agent-run-trace-mapper`（写入方在 Rust 引擎侧，本页只读）。
  */
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { listen } from '@tauri-apps/api/event'
-import { CircleStop, RefreshCw, Rows3, Sparkles, Wrench, FileText, Radio } from 'lucide-react'
-import { Button, Tag, Drawer, Descriptions, ListState, Segmented, Select } from '@/components/ui'
+import { CircleStop, RefreshCw, Rows3, Sparkles, Wrench, FileText, Radio, ScrollText } from 'lucide-react'
+import { Button, Tag, Drawer, Descriptions, ListState, Modal, Segmented, Select } from '@/components/ui'
+import { MarkdownRenderer } from '@/components/markdown/MarkdownRenderer'
 import {
   countRunsByStatus,
   getRunAssetPins,
@@ -20,7 +24,7 @@ import {
   type RunAssetPin,
   type RunItem,
 } from '@/core/mapper/agent-run-trace-mapper'
-import { listAgents } from '@/core/mapper/agent-mapper'
+import { getDefinitionRevision, listAgents } from '@/core/mapper/agent-mapper'
 import { agentEditPath } from '@/core/router/paths'
 import { isTauri } from '@/core/config'
 import { formatDateTime, formatDuration, formatRelativeTime } from '@/utils/format'
@@ -56,6 +60,29 @@ export default function RunRecordsPage() {
   const [counts, setCounts] = useState<Record<AgentRunStatus, number> | null>(null)
   const [detail, setDetail] = useState<RunItem | null>(null)
   const [pins, setPins] = useState<RunAssetPin[]>([])
+  /**
+   * M2 角色定义还原：点角色钉上的 `v3` 才去库里取那一版正文（不在列表里预取，
+   * 一条定义文档 1~3KB，200 条运行全取就是白烧一次查询）。
+   * null = 没打开；loading 用于区分"还在查"与"那一版不存在"。
+   */
+  const [definition, setDefinition] = useState<{
+    revision: number
+    text: string
+  } | null>(null)
+  const [definitionLoading, setDefinitionLoading] = useState(false)
+  const [definitionMissing, setDefinitionMissing] = useState<number | null>(null)
+
+  const openDefinition = useCallback(async (agentId: string, revision: number) => {
+    setDefinitionLoading(true)
+    setDefinitionMissing(null)
+    try {
+      const rev = await getDefinitionRevision(agentId, revision)
+      if (rev) setDefinition({ revision, text: rev.definition })
+      else setDefinitionMissing(revision)
+    } finally {
+      setDefinitionLoading(false)
+    }
+  }, [])
 
   const reload = useCallback(async () => {
     setLoading(true)
@@ -215,7 +242,12 @@ export default function RunRecordsPage() {
         open={!!detail}
         width={620}
         title={detail ? `运行 ${detail.runId}` : ''}
-        onClose={() => setDetail(null)}
+        onClose={() => {
+          setDetail(null)
+          // 关抽屉顺手关定义弹窗：否则画面没了、弹窗还浮着，点进去的是一轮的旧数据
+          setDefinition(null)
+          setDefinitionMissing(null)
+        }}
       >
         {detail && (
           <div className="runs__detail">
@@ -231,6 +263,15 @@ export default function RunRecordsPage() {
               <Descriptions.Item label="模型">{detail.llmModel ?? '未记录'}</Descriptions.Item>
               <Descriptions.Item label="工作区">
                 {detail.workspace ?? '未指定'}
+              </Descriptions.Item>
+              {/*
+                M2：本次绑定的工程与上一行的「工作区」并排是有意的——
+                工程是角色授权清单里被选中的那一个，工作区是这一轮真正用的根目录。
+                两者混成一个字段，就没法回答"那次是不是写脏了别的仓库"。
+              */}
+              <Descriptions.Item label="工程">
+                {detail.projectName
+                  ?? (detail.projectId ? `工程记录已删除（${detail.projectId}）` : '未绑定工程')}
               </Descriptions.Item>
               <Descriptions.Item label="token">
                 输入 {detail.promptTokens.toLocaleString()} / 输出{' '}
@@ -257,13 +298,30 @@ export default function RunRecordsPage() {
               <p className="runs__detail-empty">没有快照记录。</p>
             ) : (
               <ul className="runs__pins">
-                {pins.map((p) => (
-                  <li key={`${p.kind}-${p.refId}`} className="runs__pin">
-                    <span className="runs__pin-kind">{PIN_KIND_LABELS[p.kind] ?? p.kind}</span>
-                    <span className="runs__pin-name">{p.refName || p.refId}</span>
-                    {p.digest && <code className="runs__pin-digest">{p.digest}</code>}
-                  </li>
-                ))}
+                {pins.map((p) => {
+                  // M2：角色钉的 digest 从"16 位摘要"换成"版本号 v3"，点它就能取回那一版正文。
+                  // M0 之前跑的运行记的是摘要（老账不回填，猜不出来就别装得像能）。
+                  const rev = p.kind === 'role' ? /^v(\d+)$/.exec(p.digest ?? '')?.[1] : undefined
+                  return (
+                    <li key={`${p.kind}-${p.refId}`} className="runs__pin">
+                      <span className="runs__pin-kind">{PIN_KIND_LABELS[p.kind] ?? p.kind}</span>
+                      <span className="runs__pin-name">{p.refName || p.refId}</span>
+                      {rev ? (
+                        <button
+                          type="button"
+                          className="runs__pin-digest runs__pin-digest--link"
+                          title="查看这一次运行所用版的角色定义"
+                          onClick={() => void openDefinition(detail.agentId, Number(rev))}
+                        >
+                          <ScrollText size={12} />
+                          {p.digest}
+                        </button>
+                      ) : (
+                        p.digest && <code className="runs__pin-digest">{p.digest}</code>
+                      )}
+                    </li>
+                  )
+                })}
               </ul>
             )}
 
@@ -281,6 +339,8 @@ export default function RunRecordsPage() {
                 size="sm"
                 onClick={() => {
                   setDetail(null)
+                  setDefinition(null)
+                  setDefinitionMissing(null)
                   void reload()
                 }}
               >
@@ -291,6 +351,43 @@ export default function RunRecordsPage() {
           </div>
         )}
       </Drawer>
+
+      {/*
+        M2 的验收面：给定一次历史运行，能答出「当时那个角色是怎么配的」。
+        取的是 agent_definition_revision 里那一版的聚合文档（身份 / 任务与产物 / 门禁 / 能力引用），
+        不是当前角色——当前角色改过多少次都不影响这里读回来的内容。
+      */}
+      <Modal
+        open={definition !== null || definitionMissing !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setDefinition(null)
+            setDefinitionMissing(null)
+          }
+        }}
+        width={760}
+        title={
+          definitionMissing !== null
+            ? `角色定义 v${definitionMissing} 取不到正文`
+            : `角色定义 v${definition?.revision} · ${detail?.agentName ?? detail?.agentId ?? ''}`
+        }
+      >
+        {definitionMissing !== null && (
+          <p className="runs__definition-missing">
+            库里没有 v{definitionMissing} 这一版的正文。M2 之前的运行钉的是 16
+            位正文摘要（只能判「变没变」，答不出「那一版写了什么」），
+            版本正文是从这次升级之后开始记录的，旧账不做回填。
+          </p>
+        )}
+        {definitionLoading && definition === null && (
+          <p className="runs__definition-missing">读取中…</p>
+        )}
+        {definition && (
+          <div className="runs__definition-body">
+            <MarkdownRenderer content={definition.text} />
+          </div>
+        )}
+      </Modal>
     </div>
   )
 }

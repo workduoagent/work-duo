@@ -90,6 +90,31 @@ function buildDb(): DatabaseSync {
   return db
 }
 
+/**
+ * 按列名排序取表结构（去掉 cid）。
+ * 为什么不直接比 PRAGMA 原序：存量库走 `ALTER TABLE ADD COLUMN`，新列只能落在末尾，
+ * 新库走 init.sql 的建表序——两路的**列集与列定义**必须相同，
+ * **位置（cid）不是契约**（所有 SQL 都按列名取，没有按位取）。
+ */
+function colsByName(db: DatabaseSync, table: string): Array<Record<string, unknown>> {
+  const rows = db.prepare(`PRAGMA table_info(${table})`).all() as Array<Record<string, unknown>>
+  return rows
+    .map(({ cid: _cid, ...rest }) => rest)
+    .sort((a, b) => String(a.name).localeCompare(String(b.name)))
+}
+
+function buildUpdaterDb(): DatabaseSync {
+  const db = new DatabaseSync(':memory:')
+  for (const s of splitStatements(readFileSync(join(HERE, 'updater.sql'), 'utf8'))) {
+    try {
+      db.exec(s)
+    } catch {
+      /* 历史 ALTER 在未建表的空库上必然失败，幂等跳过即可 */
+    }
+  }
+  return db
+}
+
 describe('DDL 单一事实源（F019 / F020）', () => {
   it('init.sql 可在空库上无错执行', () => {
     const stmts = splitStatements(readFileSync(INIT_SQL, 'utf8'))
@@ -222,19 +247,96 @@ describe('DDL 单一事实源（F019 / F020）', () => {
   it('v42：updater.sql 建出的 agent_run 列集与 init.sql 完全一致', () => {
     // 存量库走 updater.sql、新库走 init.sql，两条路建出的表必须同形，
     // 否则升级用户会缺列（Rust INSERT 整条失败 → 运行记录对老库永远为空）。
-    const fromInit = buildDb().prepare('PRAGMA table_info(agent_run)').all()
-    const db = new DatabaseSync(':memory:')
-    for (const s of splitStatements(readFileSync(join(HERE, 'updater.sql'), 'utf8'))) {
-      try {
-        db.exec(s)
-      } catch {
-        /* 历史 ALTER 在未建表的空库上必然失败，幂等跳过即可 */
-      }
+    const fromInit = buildDb()
+    const fromUpdater = buildUpdaterDb()
+    for (const table of ['agent_run', 'agent_run_asset_pin']) {
+      expect(colsByName(fromUpdater, table), `${table} 两路列集不同形`).toEqual(
+        colsByName(fromInit, table),
+      )
     }
-    const fromUpdater = db.prepare('PRAGMA table_info(agent_run)').all()
-    expect(fromUpdater).toEqual(fromInit)
-    expect(db.prepare('PRAGMA table_info(agent_run_asset_pin)').all()).toEqual(
-      buildDb().prepare('PRAGMA table_info(agent_run_asset_pin)').all(),
+  })
+
+  /**
+   * v46（AgentStudio 升级 M2 定义层）：角色版本表 / 角色×工程授权表 / 运行归属工程列。
+   * 与 v42 同法——真执行，抓"代码里写的列名 DDL 里没有"这类 tsc 与 cargo 都查不出的错。
+   */
+  it('v46：定义层三件套建表即就位，写侧与读侧 SQL 同形可执行', () => {
+    const db = buildDb()
+
+    // ① agent_run.project_id 建表即存在（Rust 写侧多一个绑定，缺列则整条 INSERT 失败 ⇒ 运行列表对老库为空）
+    const runCols = (db.prepare('PRAGMA table_info(agent_run)').all() as Array<{ name: string }>).map(
+      (c) => c.name,
+    )
+    expect(runCols, 'agent_run 缺 project_id').toContain('project_id')
+
+    // ② 两张新表随 init.sql 建出
+    for (const table of ['agent_definition_revision', 'agent_project_ref']) {
+      const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>
+      expect(cols.length, `${table} 未随 init.sql 建出`).toBeGreaterThan(0)
+    }
+
+    // ③ 唯一约束真的挡得住重复落版（agent_definition_revision 靠它保证"一版一行"）
+    db.exec(
+      `INSERT INTO agent_definition_revision (id, agent_id, revision, definition, digest, source, created_at, updated_at)
+       VALUES ('rev-1','agt-1',1,'# 角色定义','abcd1234ef567890','run',10,10)`,
+    )
+    expect(() =>
+      db.exec(
+        `INSERT INTO agent_definition_revision (id, agent_id, revision, definition, digest, source, created_at, updated_at)
+         VALUES ('rev-2','agt-1',1,'# 角色定义','ffff1111eeee2222','run',11,11)`,
+      ),
+    ).toThrow(/UNIQUE/)
+
+    // ④ 授权集合：写侧（mapper delete-then-insert）与读侧（带工程名回显）闭环
+    db.exec(
+      `INSERT INTO agent_project (id, name, root_path, last_active_at, created_at, updated_at)
+       VALUES ('proj_a','后端','E:/api',10,10,10)`,
+    )
+    db.exec(
+      `INSERT INTO agent_project_ref (id, agent_id, project_id, created_at, updated_at)
+       VALUES ('apr-1','agt-1','proj_a',10,10)`,
+    )
+    const refs = db
+      .prepare(
+        `SELECT r.project_id, p.name AS project_name, p.root_path
+         FROM agent_project_ref r LEFT JOIN agent_project p ON p.id = r.project_id
+         WHERE r.agent_id = ? ORDER BY r.created_at DESC`,
+      )
+      .all('agt-1') as Array<{ project_id: string; project_name: string }>
+    expect(refs).toEqual([{ project_id: 'proj_a', project_name: '后端', root_path: 'E:/api' }])
+
+    // ⑤ 孤儿防护：工程被删后授权行必须能按 project_id 清掉（读侧 LEFT JOIN 会把孤儿显式暴露出来）
+    db.exec(`DELETE FROM agent_project WHERE id = 'proj_a'`)
+    const orphan = db
+      .prepare(
+        `SELECT r.project_id, p.id AS live FROM agent_project_ref r
+         LEFT JOIN agent_project p ON p.id = r.project_id WHERE r.agent_id = ?`,
+      )
+      .all('agt-1') as Array<{ live: string | null }>
+    expect(orphan[0].live, '工程已删但授权行还在——deleteProject 必须连带清理').toBeNull()
+  })
+
+  it('v46：updater.sql 建出的定义层表与 init.sql 完全一致', () => {
+    // 同 v42 的理由：存量库只跑 updater.sql，两路不同形 = 升级用户缺表/缺列。
+    const fromInit = buildDb()
+    const fromUpdater = buildUpdaterDb()
+    for (const table of ['agent_run', 'agent_definition_revision', 'agent_project_ref']) {
+      expect(colsByName(fromUpdater, table), `${table} 两路不同形`).toEqual(
+        colsByName(fromInit, table),
+      )
+    }
+  })
+
+  it('v46：SCHEMA_VERSION 与 updater.sql 末段版本号一致', () => {
+    // SqlService.updateTables 拿 init.sql 的 SCHEMA_VERSION 当封存目标；
+    // 末段版本落后 = 新写的 DDL 永远不会被重放到封版库上（v43 那次就是这么漏的）。
+    const init = readFileSync(INIT_SQL, 'utf8')
+    const version = /SCHEMA_VERSION:\s*(\d+)/.exec(init)?.[1]
+    const updater = readFileSync(join(HERE, 'updater.sql'), 'utf8')
+    const sections = [...updater.matchAll(/-{5,}\s*v(\d+)/g)].map((m) => Number(m[1]))
+    expect(version, 'init.sql 没有 SCHEMA_VERSION 标记').toBe('46')
+    expect(Math.max(...sections), 'updater.sql 末段版本号与 SCHEMA_VERSION 不一致').toBe(
+      Number(version),
     )
   })
 })
