@@ -536,17 +536,26 @@ pub async fn run_pipeline(
                     // 烧钱护栏（2026-09-18 审计）：同因失败检测——上次失败签名与本次一致，
                     // 说明重试后模型走了同样的老路（诊断回灌对同因无效），继续重试只是
                     // 成倍白烧 token。同因且已有过 1 次重试 → 直接跳过止损。
-                    // 签名 = 失败摘要去空白前 120 字符（诊断回灌的是同一 summary，同因即同签名）。
-                    let fail_sig = |s: &str| {
-                        let norm: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-                        norm.chars().take(120).collect::<String>()
-                    };
+                    //
+                    // T1③（2026-12-03）：签名换成**动作**，不再用散文。原实现取
+                    // 「失败摘要去空白前 120 字符」，而摘要是模型自己写的中文句子：
+                    // 同一个失败换个说法（"权限不足" vs "无法访问该目录"）就判成不同因
+                    // ⇒ 止损失效、继续成倍重试烧钱；反过来两次无关失败只要措辞雷同
+                    // 就会被判同因 ⇒ 该重试的直接被跳过。两个方向都错，而且错向哪边
+                    // 取决于措辞——与 T1①② 是同一条病根。
+                    // 现在优先用 `failed_command`：失败工具的真实入参（命令文本 / 脚本路径 /
+                    // 序列化 args，见 `tool_round::tool_command`），与措辞无关。
+                    // 仅在本轮没有任何工具失败（纯回答错、校验降级）时才退回摘要，并加
+                    // `ans:` 前缀——让"文字相同的两次无工具失败"永远不会被当成"同一命令失败"。
+                    // 已知不足（要多打穿一层字段，本轮不做）：退出码没进 `SubTaskOutput`，
+                    // 所以"同一条命令但这次错在不同处"仍判同因。这个偏差是**偏保守**的
+                    // （宁可早止损，不空烧），写在这里是为了下轮能看出来该补哪。
                     let last_sig = graph
                         .get_node(&task_node_id)
                         .and_then(|n| n.props.get("failSig").and_then(|v| v.as_str()))
                         .unwrap_or("")
                         .to_string();
-                    let cur_sig = fail_sig(&out.summary);
+                    let cur_sig = fail_sig(&out);
                     let same_cause = !last_sig.is_empty() && last_sig == cur_sig;
                     if (same_cause && attempts > 1) || attempts > MAX_TASK_RECOVERY_ATTEMPTS {
                         let reason = if same_cause {
@@ -1033,6 +1042,25 @@ fn node_step_title(graph: &KnowledgeGraph, id: &str) -> (usize, String) {
                 .to_string(),
         ),
         None => (0, String::new()),
+    }
+}
+
+/// T1③：同因失败签名——**看动作，不看散文**。优先级：
+/// 1. `failed_command`：失败工具的真实入参（命令文本 / 脚本路径 / 序列化 args，见 `tool_round::tool_command`）；
+/// 2. 只有本轮没有任何工具失败时，才退回失败摘要，并加 `ans:` 前缀与命令类签名隔离。
+///
+/// 归一化只折叠空白：命令里的大小写与参数本来就是不同动作，归一过头（比如转小写）
+/// 会把 `pytest` 与 `PYTEST_IGNORE=1 pytest` 判成同因，那是另一种误杀。
+fn fail_sig(out: &SubTaskOutput) -> String {
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    match out.failed_command.as_deref().map(str::trim) {
+        Some(cmd) if !cmd.is_empty() => {
+            format!("cmd:{}", norm(cmd).chars().take(160).collect::<String>())
+        }
+        _ => format!(
+            "ans:{}",
+            norm(&out.summary).chars().take(120).collect::<String>()
+        ),
     }
 }
 
@@ -2114,5 +2142,58 @@ mod f014_tests {
         }
         // 不存在的节点：update_node no-op，不新建（graph 无副作用）
         assert!(g.get_node("ghost-node").is_none());
+    }
+
+    /* ---------------- T1③：同因签名换源（动作，不是散文） ---------------- */
+
+    fn probe_task() -> PlanSubTask {
+        PlanSubTask {
+            step: 1,
+            task_id: "t1".into(),
+            title: "跑测试".into(),
+            description: String::new(),
+            success_criteria: vec![],
+            depends_on: vec![],
+        }
+    }
+
+    /// **反例锚 A**：同一动作 + 不同措辞 ⇒ 仍判同因。
+    /// 修前签名取摘要前 120 字符，模型换个说法就判"不同因"，止损失效、成倍空烧。
+    #[test]
+    fn same_command_different_prose_is_still_same_cause() {
+        let mut a = SubTaskOutput::base(&probe_task(), "权限不足，无法继续", false, &[], &[]);
+        a.failed_command = Some("pytest tests/test_pay.py".into());
+        let mut b = SubTaskOutput::base(
+            &probe_task(),
+            "啊，运行失败了，报告说是 Permission denied 呢",
+            false,
+            &[],
+            &[],
+        );
+        b.failed_command = Some("  pytest    tests/test_pay.py ".into());
+        assert_eq!(fail_sig(&a), fail_sig(&b), "命令一致就该同因——摘要措辞不得参与判定");
+        assert!(fail_sig(&a).starts_with("cmd:"));
+    }
+
+    /// **反例锚 B（要能给出不同答案）**：不同动作 + 完全相同措辞 ⇒ 必须判不同因。
+    /// 修前两者签名相同 ⇒ 第二次失败直接被"同因止损"跳过，等于把还有救的步骤判死。
+    #[test]
+    fn different_command_with_identical_prose_is_not_same_cause() {
+        let mut a = SubTaskOutput::base(&probe_task(), "命令执行失败", false, &[], &[]);
+        a.failed_command = Some("pytest tests/test_pay.py".into());
+        let mut b = SubTaskOutput::base(&probe_task(), "命令执行失败", false, &[], &[]);
+        b.failed_command = Some("pytest tests/test_refund.py".into());
+        assert_ne!(fail_sig(&a), fail_sig(&b), "动作不同而文字相同，绝不能止损跳过");
+    }
+
+    /// 只有"本轮没有失败工具"时才回退摘要，且带 `ans:` 前缀与命令类签名物理隔离。
+    #[test]
+    fn prose_fallback_is_namespaced_away_from_command_signatures() {
+        let a = SubTaskOutput::base(&probe_task(), "模型自称已完成但产物缺失", false, &[], &[]);
+        let sig = fail_sig(&a);
+        assert!(sig.starts_with("ans:"), "{sig}");
+        let mut b = SubTaskOutput::base(&probe_task(), "模型自称已完成但产物缺失", false, &[], &[]);
+        b.failed_command = Some("模型自称已完成但产物缺失".into());
+        assert_ne!(sig, fail_sig(&b), "同一串文字落在动作位与文字位，签名必须不同");
     }
 }
