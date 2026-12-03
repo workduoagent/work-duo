@@ -343,9 +343,9 @@ export interface ApprovalDecision {
   decision: 'approve' | 'skip' | 'takeover'
   /** 接管时携带的用户补充指示（takeover 时有效，空等价于 approve）。 */
   guidance?: string
-  /** 15007 边审批策略：「本任务内记住该授权」勾选（默认 false；勾选时须带 grantKey）。 */
+  /** 「本任务内记住该授权」勾选。**仅 host 域有效**：本地任务级授权集已撤销。 */
   remember?: boolean
-  /** 策略授权 key（与 ApprovalRequest.grantKey 回传配对；Rust 侧写入 grants）。 */
+  /** 授权 key（与 ApprovalRequest.grantKey 配对）。本地域恒为 null，只有 host 域带值得回传。 */
   grantKey?: string | null
 }
 

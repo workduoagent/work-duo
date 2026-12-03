@@ -10,7 +10,7 @@
  *
  * 决策语义（零变化）：
  *  - approval: approve=放行 / skip=跳过 / takeover=放行+补充指示；15007 策略命中时
- *    卡片渲染命中原因 + 「本任务内记住」勾选（remember+grantKey 回传写入 grants）
+ *    卡片渲染命中原因；「本任务内记住」勾选仅 host 卡出现（本地授权集已撤销）
  *  - recovery: retry / skip / takeover / change-approach（后两者携带 guidance）
  *  - choice: optionId（或 __custom__ + customText）
  *  - planApproval: approve=批准 / reject=拒绝 / revise=按意见重规划（携带 guidance）；
@@ -260,7 +260,8 @@ export function ApprovalContent({
         value={guidance}
         onChange={(e) => setGuidance((e.target as HTMLInputElement).value)}
       />
-      {/* 「记住」依赖策略授权 key（同信号放行）：静态门禁卡没有 grantKey，勾选无从生效，不渲染；
+      {/* 「记住」只在 host 域存在：本地域的任务级授权集已撤销，Rust 侧本地卡的
+          grantKey 恒为 null，于是这里天然不渲染（不是前端另加开关）。
           host 域：L3 禁止记住（设计稿 §7.3）；L2 记住需勾选「确认知悉生产影响」二级确认 */}
       {approval.grantKey && (!hostMeta || !hostMeta.l3) && (
         <Checkbox
