@@ -14,7 +14,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { listen } from '@tauri-apps/api/event'
-import { CircleStop, RefreshCw, Rows3, Sparkles, Wrench, FileText, Radio, ScrollText } from 'lucide-react'
+import { CircleStop, RefreshCw, Rows3, Sparkles, Wrench, FileText, Radio, ScrollText, Activity } from 'lucide-react'
 import { Button, Tag, Drawer, Descriptions, ListState, Modal, Segmented, Select } from '@/components/ui'
 import { MarkdownRenderer } from '@/components/markdown/MarkdownRenderer'
 import {
@@ -25,6 +25,7 @@ import {
   type RunItem,
 } from '@/core/mapper/agent-run-trace-mapper'
 import { getDefinitionRevision, listAgents } from '@/core/mapper/agent-mapper'
+import { listRunHealth, type RunHealthCheck } from '@/core/mapper/agent-health-mapper'
 import { agentEditPath } from '@/core/router/paths'
 import { isTauri } from '@/core/config'
 import { formatDateTime, formatDuration, formatRelativeTime } from '@/utils/format'
@@ -60,6 +61,8 @@ export default function RunRecordsPage() {
   const [counts, setCounts] = useState<Record<AgentRunStatus, number> | null>(null)
   const [detail, setDetail] = useState<RunItem | null>(null)
   const [pins, setPins] = useState<RunAssetPin[]>([])
+  /** T2 活体检查结果（agent_run_health）。空数组 = 这个工程没声明检查，或全部未跑。 */
+  const [health, setHealth] = useState<RunHealthCheck[]>([])
   /**
    * M2 角色定义还原：点角色钉上的 `v3` 才去库里取那一版正文（不在列表里预取，
    * 一条定义文档 1~3KB，200 条运行全取就是白烧一次查询）。
@@ -133,6 +136,7 @@ export default function RunRecordsPage() {
   const openDetail = useCallback((run: RunItem) => {
     setDetail(run)
     getRunAssetPins(run.runId).then(setPins).catch(() => setPins([]))
+    listRunHealth(run.runId).then(setHealth).catch(() => setHealth([]))
   }, [])
 
   const agentLabel = useCallback(
@@ -244,6 +248,7 @@ export default function RunRecordsPage() {
         title={detail ? `运行 ${detail.runId}` : ''}
         onClose={() => {
           setDetail(null)
+          setHealth([])
           // 关抽屉顺手关定义弹窗：否则画面没了、弹窗还浮着，点进去的是一轮的旧数据
           setDefinition(null)
           setDefinitionMissing(null)
@@ -325,6 +330,58 @@ export default function RunRecordsPage() {
               </ul>
             )}
 
+            {/*
+              T2 活体回路：工程自己声明的"怎么算活着"这次跑出了什么。
+              没声明过检查就不摆这一区——放个空壳会让人以为"跑过了、没问题"。
+              "进程未跑成"与"退出码非 0"分开展示：前者是环境/命令本身有问题，
+              后者是代码真的不绿，两者的下一步动作完全不同。
+            */}
+            {health.length > 0 && (
+              <>
+                <h4 className="runs__detail-sub">
+                  <Activity size={14} />
+                  活体检查（{health.filter((h) => h.passed).length}/{health.length} 通过）
+                </h4>
+                <ul className="runs__health">
+                  {health.map((h) => (
+                    <li key={h.seq} className={`runs__health-row${h.passed ? '' : ' is-failed'}`}>
+                      <div className="runs__health-head">
+                        <span className="runs__health-name">{h.name ?? h.kind}</span>
+                        <span className="runs__health-state">
+                          {h.timedOut
+                            ? '超时被终止'
+                            : h.exitCode === undefined
+                              ? '进程未跑成'
+                              : h.passed
+                                ? `通过 · ${Math.round((h.durationMs ?? 0) / 1000)}s`
+                                : `退出码 ${h.exitCode}`}
+                        </span>
+                      </div>
+                      <code className="runs__health-cmd">{h.command}</code>
+                      {h.failures.length > 0 && (
+                        <ul className="runs__health-failures">
+                          {h.failures.slice(0, 8).map((f, i) => (
+                            <li key={`${f.file}-${f.line}-${i}`}>
+                              <code>
+                                {f.file}:{f.line}
+                              </code>
+                              <span>{f.message}</span>
+                            </li>
+                          ))}
+                          {h.failures.length > 8 && (
+                            <li className="runs__health-more">…另有 {h.failures.length - 8} 处</li>
+                          )}
+                        </ul>
+                      )}
+                      {!h.passed && h.summary && (
+                        <p className="runs__health-summary">{h.summary}</p>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+
             <div className="runs__detail-actions">
               <Button
                 variant="soft"
@@ -339,6 +396,7 @@ export default function RunRecordsPage() {
                 size="sm"
                 onClick={() => {
                   setDetail(null)
+                  setHealth([])
                   setDefinition(null)
                   setDefinitionMissing(null)
                   void reload()

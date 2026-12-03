@@ -42,9 +42,27 @@ describe('运行记录状态口径', () => {
 
   it('终态原因有标签，未知原因原样暴露而不是兜成"未知"', () => {
     expect(ENDED_REASON_LABELS.orphaned).toContain('进程中断')
+    expect(ENDED_REASON_LABELS.health_failed).toContain('活体检查')
     expect(endedReasonLabel('user_cancel')).toBe('用户取消')
     expect(endedReasonLabel('brand_new_reason')).toBe('brand_new_reason')
     expect(endedReasonLabel(undefined)).toBe('—')
+  })
+
+  /**
+   * 原因码清单同样**从 Rust 源里抠**（`run.rs::reason`），不手抄——
+   * 手抄的那份永远绿：后端加一档（如 T2 的 health_failed），这里不会自己变长，
+   * 要等到用户在页面上看到一个裸码才被发现。
+   */
+  it('Rust 侧每个终态原因都有中文标签（清单取自源码，不靠手抄）', () => {
+    const here = dirname(fileURLToPath(import.meta.url))
+    const src = readFileSync(join(here, '../../../src-tauri/src/agent/run.rs'), 'utf8')
+    const block = /pub mod reason \{([\s\S]*?)\n\}/.exec(src)?.[1] ?? ''
+    const codes = [...block.matchAll(/pub const \w+: &str = "([^"]+)"/g)].map((m) => m[1])
+    expect(codes.length, '没能从 run.rs 里解析出 reason 常量').toBeGreaterThan(5)
+    expect(codes).toContain('health_failed')
+    for (const code of codes) {
+      expect(ENDED_REASON_LABELS[code], `原因码 ${code} 缺中文标签`).toBeTruthy()
+    }
   })
 
   /**

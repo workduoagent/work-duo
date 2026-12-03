@@ -119,6 +119,8 @@ export function useSessionWorkspace(opts: {
 
   // 工程记忆编辑器（.wd_mem/MEMORY.md）
   const [memoEditor, setMemoEditor] = useState<{ open: boolean; rootPath: string; name: string } | null>(null)
+  /** T2 活体检查设置弹窗的目标工程（null = 未打开）。 */
+  const [healthTarget, setHealthTarget] = useState<{ id: string; name: string; rootPath: string } | null>(null)
   const [memoContent, setMemoContent] = useState('')
   const [memoSaving, setMemoSaving] = useState(false)
 
@@ -443,6 +445,13 @@ export function useSessionWorkspace(opts: {
   )
 
   /* ---------------- 工程头操作：新增子对话 / 重命名 / 置顶 / 归档 / 删除 ---------------- */
+  /**
+   * 打开工程活体检查设置（T2）。这里只带定位用的 id/name/rootPath——
+   * 清单本身由弹窗按 id 现读，避免树分组里的旧值覆盖刚保存的结果。
+   */
+  const openHealthHandler = useCallback((group: SessionTreeGroup) => {
+    setHealthTarget({ id: group.groupId, name: group.projectName, rootPath: group.rootPath ?? '' })
+  }, [])
   const openMemoEditor = useCallback(async (group: SessionTreeGroup) => {
     const rootPath = group.rootPath ?? ''
     if (!rootPath) return
@@ -597,6 +606,9 @@ export function useSessionWorkspace(opts: {
     memoSaving,
     saveMemoEditor,
     openMemoEditor,
+    healthTarget,
+    setHealthTarget,
+    openHealthHandler,
     openSession,
     newChat,
     removeSession,

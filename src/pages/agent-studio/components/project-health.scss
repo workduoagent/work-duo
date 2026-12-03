@@ -1,0 +1,50 @@
+/* 工程活体检查设置（T2）：行式增删，命令独占一行（命令比名称长，挤在一行会看不全） */
+.project-health__note {
+  margin: 0 0 6px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--color-foreground-muted);
+
+  code {
+    padding: 0 4px;
+    border-radius: var(--radius-sm);
+    background: var(--color-code-bg);
+    color: var(--color-code-fg);
+  }
+
+  &--warn {
+    color: var(--color-warning);
+  }
+}
+
+.project-health__empty {
+  margin: 10px 0;
+  font-size: 12px;
+  color: var(--color-foreground-muted);
+}
+
+.project-health__list {
+  margin: 8px 0 12px;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.project-health__row {
+  padding: 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  background: var(--color-background-subtle);
+}
+
+.project-health__row-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.project-health__cmd {
+  margin-top: 8px;
+}

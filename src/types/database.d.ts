@@ -656,6 +656,8 @@ export type AgentRunEndedReason =
   | 'llm_error'
   /** 上一进程遗留的 running（进程被杀/崩溃/断电），启动清扫置位，终态由 blocked 承载。 */
   | 'orphaned'
+  /** T2 活体检查未通过（工程声明的构建/测试/lint 不绿），终态由 failed 承载。 */
+  | 'health_failed'
 
 /** 运行实体表（agent_run）行映射。一次运行的身份与状态机，起播即建档。 */
 export interface AgentRunRow {

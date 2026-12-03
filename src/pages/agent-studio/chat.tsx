@@ -30,6 +30,7 @@ import {
   Paperclip,
 } from 'lucide-react'
 import { Modal } from '@/components/ui'
+import { ProjectHealthModal } from './components/ProjectHealthModal'
 import { getNotifyApi } from '@/components/ui/notifyBridge'
 import { useNotify } from '@/components/ui/notify'
 import { useTauriEvent } from '@/hooks/useTauriEvent'
@@ -375,6 +376,9 @@ export default function AgentChatPage() {
     memoSaving,
     saveMemoEditor,
     openMemoEditor,
+    healthTarget,
+    setHealthTarget,
+    openHealthHandler,
     openSession,
     newChat,
     removeSession,
@@ -682,6 +686,7 @@ commandActionRef.current = (key: string) => {
         planApproval={!!planApproval}
         startProjectSession={startProjectSession}
         openMemoEditor={openMemoEditor}
+        openHealth={openHealthHandler}
         pinProjectHandler={pinProjectHandler}
         renameProjectHandler={renameProjectHandler}
         archiveProjectHandler={archiveProjectHandler}
@@ -690,6 +695,15 @@ commandActionRef.current = (key: string) => {
         renameSessionHandler={renameSessionHandler}
         toggleSessionTopHandler={toggleSessionTopHandler}
         archiveSessionHandler={archiveSessionHandler}
+      />
+
+      {/* T2 活体检查设置：声明完，下一次在该工程下的运行收尾就会执行这些命令 */}
+      <ProjectHealthModal
+        project={healthTarget}
+        open={!!healthTarget}
+        onOpenChange={(o) => {
+          if (!o) setHealthTarget(null)
+        }}
       />
 
       {/* 中间会话区 */}

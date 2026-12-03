@@ -43,6 +43,8 @@ export const ENDED_REASON_LABELS: Record<string, string> = {
   panic: '引擎内部异常',
   llm_error: '模型调用报错',
   orphaned: '进程中断（无归属遗留）',
+  /** T2：跑完了，但工程自己声明的构建/测试/lint 不绿——"这次交付能用"不成立。 */
+  health_failed: '活体检查未通过（构建/测试不绿）',
 }
 
 /** 资产快照分组标题（`kind` 与 Rust `agent/run.rs::pin_kind` 同源）。 */

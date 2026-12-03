@@ -12,14 +12,50 @@
 import { isTauri } from '@/core/config'
 import { getDb } from '@/core/db/SqlService'
 import { invoke } from '@tauri-apps/api/core'
-import type { AgentProject } from '@/types/core'
+import type { AgentProject, HealthCheck } from '@/types/core'
 import type { AgentProjectRow } from '@/types/database'
 // F024：localStorage 降级读写收敛到共享实现
-import { lsList, lsSave } from './localFallback'
+import { lsList, lsSave, safeParse } from './localFallback'
 
 /* ------------------------------------------------------------------ *
  * 行 <-> 领域模型 转换
  * ---------------------------------------------------------------- */
+
+/**
+ * 解析 `agent_project.health_checks`（T2 活体回路）。
+ * 容错口径与引擎侧 `health::parse_checks` 一致：**坏的一条丢掉，好的一条不留，绝不猜补**——
+ * 命令猜错就等于跑错东西，比不跑危险得多。
+ */
+export function parseHealthChecks(raw?: string | null): HealthCheck[] {
+  if (!raw || !raw.trim()) return []
+  const arr = safeParse<unknown>(raw, [])
+  if (!Array.isArray(arr)) return []
+  const out: HealthCheck[] = []
+  arr.forEach((item, idx) => {
+    if (!item || typeof item !== 'object') return
+    const o = item as Record<string, unknown>
+    const command = typeof o.command === 'string' ? o.command.trim() : ''
+    if (!command) return
+    const kind = (typeof o.kind === 'string' && o.kind.trim()) || 'custom'
+    const name = (typeof o.name === 'string' && o.name.trim()) || `${kind} #${idx + 1}`
+    const timeout = typeof o.timeout_sec === 'number' && o.timeout_sec > 0 ? Math.min(o.timeout_sec, 1800) : undefined
+    out.push({ kind, name, command, timeoutSec: timeout })
+  })
+  return out
+}
+
+/** 序列化成落库文本（`null` = 从未声明；`'[]'` = 显式清空，两者语义不同，见 UpdateProjectPatch）。 */
+export function serializeHealthChecks(list: HealthCheck[]): string {
+  return JSON.stringify(
+    list.map((c) => ({
+      kind: c.kind,
+      name: c.name,
+      command: c.command,
+      ...(c.timeoutSec ? { timeout_sec: c.timeoutSec } : {}),
+    })),
+  )
+}
+
 function rowToProject(r: AgentProjectRow): AgentProject {
   return {
     id: r.id,
@@ -30,6 +66,7 @@ function rowToProject(r: AgentProjectRow): AgentProject {
     isPinned: r.is_pinned === 1,
     isArchived: r.is_archived === 1,
     customRules: r.custom_rules ?? undefined,
+    healthChecks: parseHealthChecks(r.health_checks),
     lastActiveAt: r.last_active_at,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
@@ -178,10 +215,17 @@ export interface UpdateProjectPatch {
   isPinned?: boolean
   isArchived?: boolean
   customRules?: string
+  /**
+   * 活体检查（T2）。**三态要分清**：
+   *  - `undefined` = 这次没带，保留现有声明（COALESCE 语义）；
+   *  - `[]` = 显式清空（落 `'[]'`，不是 NULL——NULL 在这套 COALESCE 里表示"别动"）；
+   *  - 非空 = 覆盖为该清单。
+   */
+  healthChecks?: HealthCheck[]
   lastActiveAt?: number
 }
 
-/** 更新工程档案（名称 / 说明 / 图标 / 置顶 / 归档 / 专属规则）。 */
+/** 更新工程档案（名称 / 说明 / 图标 / 置顶 / 归档 / 专属规则 / 活体检查）。 */
 export async function updateProject(id: string, patch: UpdateProjectPatch): Promise<void> {
   const now = Date.now()
   if (!isTauri) {
@@ -195,6 +239,7 @@ export async function updateProject(id: string, patch: UpdateProjectPatch): Prom
             isPinned: patch.isPinned ?? p.isPinned,
             isArchived: patch.isArchived ?? p.isArchived,
             customRules: patch.customRules ?? p.customRules,
+            healthChecks: patch.healthChecks ?? p.healthChecks,
             lastActiveAt: patch.lastActiveAt ?? p.lastActiveAt,
             updatedAt: now,
           }
@@ -212,6 +257,7 @@ export async function updateProject(id: string, patch: UpdateProjectPatch): Prom
         is_pinned = COALESCE(?, is_pinned),
         is_archived = COALESCE(?, is_archived),
         custom_rules = COALESCE(?, custom_rules),
+        health_checks = COALESCE(?, health_checks),
         last_active_at = COALESCE(?, last_active_at),
         updated_at = ?
      WHERE id = ?`,
@@ -222,6 +268,9 @@ export async function updateProject(id: string, patch: UpdateProjectPatch): Prom
       patch.isPinned === undefined ? null : patch.isPinned ? 1 : 0,
       patch.isArchived === undefined ? null : patch.isArchived ? 1 : 0,
       patch.customRules ?? null,
+      // 三态（见 UpdateProjectPatch.healthChecks）：undefined→null=别动；[]→'[]'=显式清空。
+      // 用 `=== undefined` 而不是真值判断——空数组是合法值，不能被判成"没带"。
+      patch.healthChecks === undefined ? null : serializeHealthChecks(patch.healthChecks),
       patch.lastActiveAt ?? now,
       now,
       id,

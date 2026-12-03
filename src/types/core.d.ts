@@ -411,6 +411,20 @@ export interface AgentConversationSession {
 }
 
 /**
+ * 一条活体检查声明（T2「工程怎么算活着」）。
+ * 落库为 `agent_project.health_checks` 的 JSON 数组元素 `{kind,name,command,timeout_sec?}`。
+ */
+export interface HealthCheck {
+  /** build=构建 / test=测试 / lint=静态检查 / custom=其它（如 `docker compose ps`）。 */
+  kind: 'build' | 'test' | 'lint' | 'custom' | string
+  /** 人读名，运行记录与台账里显示的就是它；留空由引擎补 "kind #序号"。 */
+  name: string
+  /** 命令原文，cwd 固定为工程根（`rootPath`）；引擎按 native__execute_command 同一条边界规则执行。 */
+  command: string
+  /** 单条超时（秒）。留空用默认 600，上限 1800——再长该交给 CI，不该让 run 等。 */
+  timeoutSec?: number
+}
+/**
  * 工程档案（对应 agent_project 表）。
  * - id：工程 UUID（"proj_xxx"）；
  * - name：工程名（默认取目录名，可重命名）；
@@ -426,6 +440,11 @@ export interface AgentProject {
   isPinned: boolean
   isArchived: boolean
   customRules?: string
+  /**
+   * 活体检查声明（v47 / T2）：run 收尾由引擎逐条执行，任一不通过则该次运行记
+   * `failed / health_failed`。空数组 = 未声明（与 `undefined` 同义，落库用 NULL / '[]' 区分写入语义）。
+   */
+  healthChecks?: HealthCheck[]
   lastActiveAt: number
   createdAt: number
   updatedAt: number

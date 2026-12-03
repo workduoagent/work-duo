@@ -3,7 +3,7 @@
  * 含：顶部导航（返回/编辑/新建）+ 记忆编辑/重命名/帮助三个 Modal + 搜索/归档开关 +
  * 工程分组树（折叠/置顶/归档/删除等操作菜单）+ 会话项（活动态/运行态/挂起徽标）。
  */
-import { ArrowLeft, Pencil, Plus, Search, ChevronRight, ChevronDown, Folder, MessageSquarePlus, FilePen, PinOff, Pin, ArchiveRestore, Archive, MessageSquare, Star, Trash2, MoreVertical, Loader2 } from 'lucide-react'
+import { ArrowLeft, Pencil, Plus, Search, ChevronRight, ChevronDown, Folder, MessageSquarePlus, FilePen, PinOff, Pin, ArchiveRestore, Archive, MessageSquare, Star, Trash2, MoreVertical, Loader2, Activity } from 'lucide-react'
 import { Button, Input, Modal } from '@/components/ui'
 import { DropdownMenu } from './mention-ui'
 import { agentEditPath } from '@/core/router/paths'
@@ -65,6 +65,8 @@ interface SessionSidebarProps {
   /* 操作回调 */
   startProjectSession: (groupId: string) => void
   openMemoEditor: (group: SessionTreeGroup) => void
+  /** 打开工程活体检查设置（T2）。 */
+  openHealth: (group: SessionTreeGroup) => void
   pinProjectHandler: (p: AgentProject) => void
   renameProjectHandler: (p: AgentProject) => void
   archiveProjectHandler: (p: AgentProject) => void
@@ -107,6 +109,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
     planApproval,
     startProjectSession,
     openMemoEditor,
+    openHealth,
     pinProjectHandler,
     renameProjectHandler,
     archiveProjectHandler,
@@ -284,6 +287,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
                   items={[
                     { label: '新增子对话', icon: <MessageSquarePlus size={13} />, onClick: () => void startProjectSession(group.groupId) },
                     { label: '编辑项目记忆', icon: <FilePen size={13} />, onClick: () => void openMemoEditor(group) },
+                    { label: '活体检查（怎么算活着）', icon: <Activity size={13} />, onClick: () => openHealth(group) },
                     { label: group.isPinned ? '取消置顶' : '置顶工程', icon: group.isPinned ? <PinOff size={13} /> : <Pin size={13} />, onClick: () => void pinProjectHandler({ id: group.groupId, name: group.projectName, rootPath: group.rootPath ?? '', isPinned: !!group.isPinned, isArchived: false, lastActiveAt: 0, createdAt: 0, updatedAt: 0 } as AgentProject) },
                     { label: '重命名工程', icon: <Pencil size={13} />, onClick: () => void renameProjectHandler({ id: group.groupId, name: group.projectName, rootPath: group.rootPath ?? '', isPinned: !!group.isPinned, isArchived: !!group.isArchived, lastActiveAt: 0, createdAt: 0, updatedAt: 0 } as AgentProject) },
                     { label: group.isArchived ? '取消归档工程' : '归档工程', icon: group.isArchived ? <ArchiveRestore size={13} /> : <Archive size={13} />, onClick: () => void archiveProjectHandler({ id: group.groupId, name: group.projectName, rootPath: group.rootPath ?? '', isPinned: !!group.isPinned, isArchived: !!group.isArchived, lastActiveAt: 0, createdAt: 0, updatedAt: 0 } as AgentProject) },
