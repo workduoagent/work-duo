@@ -345,37 +345,26 @@ impl AgentRuntime {
             intent.requires_approval,
         );
 
-        // Intent→模式收紧（M1-2）：高风险或声明需人工审批的任务，最宽也只到「受控执行」——
-        // 越界写与外部系统写必须过目。取代原先"覆盖 auto_tool_exec_mode"的写法：
-        // 那个布尔在 v43 起被 run_mode 取代，再留着就是一条没人消费的死配置。
-        let effective_mode = if intent.requires_approval || intent.is_high_risk() {
-            match cfg.run_mode {
-                crate::agent::hitl::gate::RunMode::PlanOnly
-                | crate::agent::hitl::gate::RunMode::Controlled => cfg.run_mode,
-                looser => {
-                    tracing::info!(
-                        "[agent] run_task: 风险={} requires_approval={} → 模式由 {} 收紧为 controlled",
-                        intent.risk_level,
-                        intent.requires_approval,
-                        looser.as_str(),
-                    );
-                    crate::agent::hitl::gate::RunMode::Controlled
-                }
-            }
-        } else {
-            cfg.run_mode
-        };
+        // T1（2026-12-03）：**剥夺意图分类影响门禁的权力**。
+        // 原先这里会在 `requires_approval || is_high_risk()` 时把 workspace_auto / full_access
+        // 拉回 controlled。而那两个输入的来源是：模型自报的 `risk_level` + 一张扫用户原话的
+        // 关键词表（`intent::RISK_HINTS`）。于是"安全收紧"的可信度取决于措辞——
+        // 用户写「帮我整理一下配置」不收紧，写「部署一下」白收紧，而两者真正做的事可能完全相反。
+        // 审批判据在 M1 已经收成一条链：**能力档位（gate::decide）× 现场目标位置（gate::escalate）**，
+        // 两条读的都是动作（工具档位、真实路径、退出码）而不是文本；越界写与出网在自治档照样问人。
+        // ⇒ 这层既冗余又不可靠，删除。真实放宽只有一处：显式选了自治/完全权限的角色
+        //   不再被文本拉回受控档——那一档本来就是用户自己选的。
+        // 回退：恢复此处对 cfg.run_mode 的一次改写即可（一个 if），不涉及其他模块。
         // 注：不再向前端推送意图分类状态（技术细节，用户不需要）；仅保留后端日志便于排查。
         tracing::info!(
-            "[agent] run_task: 意图 = {} 风险={} 需规划={} 需工具={}（不推送前端）",
+            "[agent] run_task: 意图 = {} 风险={} 需规划={} 需工具={}（不推送前端；风险与需审批**不参与门禁判定**）",
             intent.intent_type,
             intent.risk_level,
             intent.requires_planning,
             intent.requires_tool,
         );
-        // 将判定输入固化进配置：流水线执行工具轮时据此与工具档位共同决定是否挂起审批。
+        // 判定输入固化进配置：流水线执行工具轮时据此与工具档位、目标位置决定是否挂起审批。
         let mut cfg = cfg;
-        cfg.run_mode = effective_mode;
         tracing::info!(
             "[agent] run_task: 核心参数 agent={} mode={} allow_sandbox={} memory_mode={:?} workspace={:?} intent={} risk={}",
             cfg.agent_id, cfg.run_mode.as_str(), cfg.allow_sandbox, cfg.memory_mode, cfg.workspace, intent.intent_type, intent.risk_level,
@@ -1049,4 +1038,38 @@ mod tests {
         drop(_gb);
     }
 
+    /// **T1 回归锚（2026-12-03）**：意图分类的任何字段都不得再流进 `run_mode`。
+    ///
+    /// 删掉的耦合长这样：`cfg.run_mode = if intent.requires_approval || intent.is_high_risk() {…}`
+    /// ——判据来自模型自报文本 + 一张扫用户原话的关键词表，于是"安全收紧"取决于措辞。
+    /// 现在的门禁只读两样东西：能力档位（`gate::decide`）与现场目标位置（`gate::escalate`），
+    /// 二者看的都是动作。本测试是**源码级**的防线（源码扫描能挡"有人把那个 if 加回来"，
+    /// 而行为级测试在这条链上需要 AppHandle，做不到单元化）。
+    /// 允许保留的唯一 `cfg.run_mode =` 赋值是「只读规划档批准计划后升为受控执行」——
+    /// 那是用户点头的结果，不是文本推断。
+    #[test]
+    fn intent_fields_never_write_run_mode() {
+        // 只扫生产代码段：本测试自身的源码里就带着 "cfg.run_mode =" 与 "intent." 这两个字面量，
+        // 全文扫会自己撞上自己（假红）。截到 #[cfg(test)] 之前，测的就是被测对象。
+        let shipped = include_str!("runtime.rs").split("#[cfg(test)]").next().unwrap_or("");
+        let offenders: Vec<&str> = shipped
+            .lines()
+            .filter(|l| l.contains("cfg.run_mode =") && l.contains("intent."))
+            .collect();
+        assert!(offenders.is_empty(), "意图字段又成了门禁输入：{offenders:?}");
+        assert!(
+            !shipped.contains("effective_mode"),
+            "又出现了「意图 → 模式」的收紧中间量（T1 已删除该耦合，见本测试注释）"
+        );
+        // 正面确认：档位仍由配置决定，且 plan_only 批准后升 controlled 这条**用户点头**的路径还在
+        // （它不是文本推断，删了它会让"批准计划"变成空承诺，见方案 §7.5 待确认 #2）。
+        assert_eq!(
+            shipped
+                .lines()
+                .filter(|l| l.contains("cfg.run_mode =") && l.contains("RunMode::Controlled"))
+                .count(),
+            2,
+            "计划批准后的受控升级应正好两处（审批与修改各一处）；数量变了说明耦合回来了或升级丢了"
+        );
+    }
 }
