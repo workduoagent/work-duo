@@ -39,17 +39,12 @@ const WEAK_TASK_HINTS: &[&str] = &[
     "analy",
 ];
 
-/// 高风险信号关键词（命中即视为 HIGH 风险，强制走人工审批，哪怕开启自动执行）。
-/// 2026-09-18 误伤收窄：原表含「覆盖/改名/移除/删除/格式化/部署/发布/上线」等
-/// 高频技术词（子串匹配），「list 被 override 覆盖」「删除重复行」「格式化字符串」
-/// 这类正常开发表述全部被误判 HIGH → 敏感工具逐个弹审批卡（实测一次任务弹 13 次）。
-/// 现只保留**低误伤、高置信**的破坏性组合词；其余风险交由 LLM 分类与工具级审批兜底。
-const RISK_HINTS: &[&str] = &[
-    "删除文件", "删除目录", "删除数据库", "删除整个", "格式化磁盘", "格式化硬盘",
-    "清空数据库", "清空目录", "清空磁盘", "清空全部", "rm -rf", "drop table",
-    "drop database", "truncate table", "reboot", "shutdown", "杀进程", "kill -9",
-    "卸载系统", "改密码", "提权", "付款", "转账", "关机",
-];
+// T1（2026-12-03）删掉了这里的第三张表 `RISK_HINTS`。它原先的语义是
+// 「命中即视为 HIGH 风险，强制走人工审批，哪怕开启自动执行」——拿用户原话的子串匹配
+// 决定要不要审批，与 runtime 的模式收紧是一体的两面。M1 之后审批判据是
+// **能力档位 × 现场目标位置**（`gate::decide` / `gate::escalate`），读的是动作不是文本；
+// 这张表还误伤过一轮（2026-09-18 实测一次任务弹 13 张卡）。
+// 上面 STRONG/WEAK 两张表留下：它们决定的是**走不走规划链**（调度），不是要不要放行。
 
 /// 意图分类入口：规则短路优先，灰色地带走 LLM 轻量分类。
 ///
@@ -74,7 +69,7 @@ pub async fn classify_intent(
     // 含弱信号但无强工具的短消息（如「帮我分析一下」）仍走 LLM，避免误判闲聊漏掉复合任务。
     if len <= 20 && !has_strong && !has_weak {
         tracing::info!("[agent] intent: 规则短路 → SIMPLE_CHAT（len={len} 无强/弱工具信号）");
-        return profile("SIMPLE_CHAT", "规则短路：短消息且无工具关键词", prompt);
+        return profile("SIMPLE_CHAT", "规则短路：短消息且无工具关键词");
     }
     // 短路 1.5（v2-F2，2026-09-27）：纯输出格式约束问答 → SIMPLE_CHAT。
     // 用户明确「只输出 X、禁止解释」且全句无文件/执行动词时，句中的 json/代码 等
@@ -91,12 +86,12 @@ pub async fn classify_intent(
     .any(|k| lower.contains(k));
     if wants_pure_output && !mentions_file_or_exec {
         tracing::info!("[agent] intent: 规则短路 → SIMPLE_CHAT（纯输出格式问答，无文件/执行动词）");
-        return profile("SIMPLE_CHAT", "规则短路：纯输出格式问答（无文件/执行动词）", prompt);
+        return profile("SIMPLE_CHAT", "规则短路：纯输出格式问答（无文件/执行动词）");
     }
     // 短路 2：命中强工具信号且描述较长 → 明显复合任务，直接判。
     if has_strong && len >= 30 {
         tracing::info!("[agent] intent: 规则短路 → COMPOSITE_TASK（命中强工具关键词）");
-        return profile("COMPOSITE_TASK", "规则短路：命中强工具任务关键词", prompt);
+        return profile("COMPOSITE_TASK", "规则短路：命中强工具任务关键词");
     }
 
     // 灰色地带 → LLM 轻量分类（非流式、0 工具）。
@@ -143,7 +138,7 @@ risk_level（low/medium/high/critical，涉及删除/安装/执行/改系统/部
                 let content = extract_content(&resp);
                 match parse_intent_json(&content) {
                     Some(mut p) => {
-                        enrich(&mut p, prompt);
+                        enrich(&mut p);
                         tracing::info!(
                             "[agent] intent: LLM 分类 → {}（第{attempt}次尝试，{}ms）reason={} risk={} approval={}",
                             p.intent_type,
@@ -176,34 +171,30 @@ risk_level（low/medium/high/critical，涉及删除/安装/执行/改系统/部
 }
 
 /// 规则短路 / 降级时直接构造一份「执行策略」一致的意图档案：
-/// - SIMPLE_CHAT：无需规划、无需工具、低风险、无需审批、无产物；
-/// - COMPOSITE_TASK：需规划、需工具、中等风险（命中高风险信号则 high）、命中高风险强制审批、需产物。
-fn profile(intent_type: &str, reason: &str, prompt: &str) -> IntentProfile {
+/// - SIMPLE_CHAT：无需规划、无需工具、低风险、无产物；
+/// - COMPOSITE_TASK：需规划、需工具、需产物，风险 **medium（= 未评估）**。
+///
+/// T1（2026-12-03）：短路路径**不再评估风险**——这里能看到的只有用户措辞，而措辞不决定门禁。
+/// `risk_level` / `requires_approval` 现在只是展示与统计字段（轨迹面板的风险角标、事件载荷），
+/// 真正的放行/挂起由 `gate::decide`（能力档位）与 `gate::escalate`（现场目标位置）按动作判定。
+fn profile(intent_type: &str, reason: &str) -> IntentProfile {
     let simple = intent_type.eq_ignore_ascii_case("SIMPLE_CHAT");
-    let high = has_risk_hint(prompt);
-    let risk = if simple {
-        "low"
-    } else if high {
-        "high"
-    } else {
-        "medium"
-    };
     IntentProfile {
         intent_type: if simple { "SIMPLE_CHAT" } else { "COMPOSITE_TASK" }.into(),
         reason: reason.into(),
         requires_planning: !simple,
         requires_tool: !simple,
-        risk_level: risk.into(),
-        requires_approval: !simple && high,
+        risk_level: (if simple { "low" } else { "medium" }).into(),
+        requires_approval: false,
         requires_artifact: !simple,
     }
 }
 
-/// LLM 解析结果补全：保证意图与策略自洽（不让 Planner 自己重新判断权限/风险）。
-/// - 复合任务强制 requires_planning/requires_tool/requires_artifact；
-/// - 风险等级缺失时按 prompt 高风险信号推导；
-/// - 高风险的任务一律 requires_approval（即便 LLM 未显式要求）。
-fn enrich(p: &mut IntentProfile, prompt: &str) {
+/// LLM 解析结果补全：只补**自洽性**，不做风险推断。
+/// - 复合任务强制 requires_planning / requires_tool / requires_artifact；
+/// - 风险等级缺失时按任务类型补 low / medium（T1：不再扫关键词）；
+/// - `requires_approval` 保留模型自报值，仅供展示与统计，**不参与任何门禁判定**。
+fn enrich(p: &mut IntentProfile) {
     if p.is_simple_chat() {
         p.requires_planning = false;
         p.requires_tool = false;
@@ -216,20 +207,9 @@ fn enrich(p: &mut IntentProfile, prompt: &str) {
         p.requires_tool = true;
         p.requires_artifact = true;
         if p.risk_level.trim().is_empty() {
-            p.risk_level = if has_risk_hint(prompt) {
-                "high"
-            } else {
-                "medium"
-            }
-            .into();
+            p.risk_level = "medium".into();
         }
     }
-    p.requires_approval = p.requires_approval || p.is_high_risk();
-}
-
-fn has_risk_hint(prompt: &str) -> bool {
-    let lower = prompt.to_lowercase();
-    RISK_HINTS.iter().any(|k| lower.contains(&k.to_lowercase()))
 }
 
 fn fallback(reason: &str, prompt: &str) -> IntentProfile {
@@ -239,13 +219,14 @@ fn fallback(reason: &str, prompt: &str) -> IntentProfile {
     // - 无强工具信号（纯问答/闲聊/润色，Q1 实证的事实问答即此类）→ 降级 SIMPLE_CHAT：
     //   误规划的代价（规划+写文件+多轮执行，单次白烧约 5 万 tokens）远大于裸答——会话历史、
     //   记忆与 .wd_mem 片段注入仍可供答，且 0 工具绝无文件写入/命令执行风险。
-    // 风险轴安全：SIMPLE=low/0 工具；COMPOSITE 且命中 RISK_HINTS 仍经 profile() 强制 requires_approval。
+    // 风险轴（T1 之后）：SIMPLE=low 且 0 工具；COMPOSITE=medium 且**不评估风险**——
+    // 原先"命中 RISK_HINTS 就强制 requires_approval"那张表已删，措辞不再决定门禁。
     let lower = prompt.to_lowercase();
     let has_strong = STRONG_TOOL_HINTS.iter().any(|k| lower.contains(&k.to_lowercase()));
     if has_strong {
-        profile("COMPOSITE_TASK", reason, prompt)
+        profile("COMPOSITE_TASK", reason)
     } else {
-        profile("SIMPLE_CHAT", reason, prompt)
+        profile("SIMPLE_CHAT", reason)
     }
 }
 
@@ -277,28 +258,42 @@ fn parse_intent_json(s: &str) -> Option<IntentProfile> {
 mod tests {
     use super::*;
 
-    /// 误伤回归（2026-09-18 外部评审链）：正常开发表述不得判 HIGH——
-    /// 此前「覆盖/删除/格式化/移除」子串误伤，导致 auto_exec 被强制覆盖、敏感工具逐个弹卡。
+    /// **T1（2026-12-03）**：措辞不再决定门禁。取代原先两条 `has_risk_hint` 测试
+    /// （"误伤回归" 与 "破坏性必须命中"）——那张关键词表已删：拿用户原话的子串匹配
+    /// 决定要不要审批，安全就取决于措辞（写「整理配置」不触发、写「rm -rf」触发，
+    /// 而真正危险的是执行期那个参数，不是这句话）。
+    /// 现在断言的是**同一批措辞得到同一个门禁输入**：风险恒 medium（= 未评估）、需审批恒 false。
+    /// 拦住破坏性动作的是 `gate::decide`（能力档位）+ `gate::escalate`（目标位置），见 `hitl/gate.rs` 的测试。
     #[test]
-    fn risk_hints_not_triggered_by_common_dev_phrases() {
-        assert!(!has_risk_hint(
-            "list 和标量直接以 override 整体覆盖；断言嵌套 dict 合并正确、list 被 override 覆盖"
-        ));
-        assert!(!has_risk_hint("删除重复行与空行，清理格式化字符串占位符"));
-        assert!(!has_risk_hint("删除 __pycache__ 目录后重跑测试"));
-        assert!(!has_risk_hint("发布前先跑 deploy 脚本的 dry-run（不实际上线）"));
-        assert!(!has_risk_hint("remove duplicates from the list"));
+    fn wording_no_longer_produces_gate_inputs() {
+        for phrase in [
+            "list 被 override 覆盖",
+            "删除重复行与空行，清理格式化字符串占位符",
+            "rm -rf 清空 /data 整个目录",
+            "drop table users",
+            "格式化磁盘后重装系统",
+        ] {
+            let p = profile("COMPOSITE_TASK", phrase);
+            assert_eq!(p.risk_level, "medium", "{phrase}：措辞不该推出风险");
+            assert!(!p.requires_approval, "{phrase}：措辞不该要求审批");
+        }
     }
 
-    /// 真破坏性表述必须命中（强制人工审批的设计语义保留）。
+    /// 降级路径同样不产出风险；`fallback` 里保留的只是"走不走规划链"这种**调度**判断。
     #[test]
-    fn risk_hints_still_catch_destructive_phrases() {
-        assert!(has_risk_hint("rm -rf C:\\WorkDuoTest"));
-        assert!(has_risk_hint("格式化磁盘后重装系统"));
-        assert!(has_risk_hint("drop table users"));
-        assert!(has_risk_hint("清空数据库重新导入"));
-        assert!(has_risk_hint("删除文件后再重建"));
-        assert!(has_risk_hint("帮我重启服务器 reboot"));
+    fn fallback_never_claims_risk() {
+        let destructive = fallback("解析失败", "清空数据库并 drop table users");
+        let benign = fallback("解析失败", "帮我写一句新年祝福");
+        assert_eq!(destructive.risk_level, "medium");
+        assert_eq!(benign.risk_level, "low", "无强工具信号 → SIMPLE_CHAT → low");
+        assert!(
+            !destructive.requires_approval && !benign.requires_approval,
+            "requires_approval 只能来自模型自报，规则路径一律 false"
+        );
+        assert!(
+            destructive.requires_planning,
+            "强信号仍应进规划链——那是调度，不是门禁"
+        );
     }
 
     /// 空响应根现象（Q1 两次实证 MiniMax-M3 偶发空 content）：空文本必须解析失败，

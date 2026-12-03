@@ -266,8 +266,12 @@ pub struct AgentRuntimeConfig {
 ///
 /// 意图不再只是「是不是复杂任务」的二分类，而是告诉 Runtime「该用什么执行策略」：
 /// - `requires_planning` / `requires_tool`：是否进入规划链、是否需要工具（驱动 Planner，不让 Planner 自判）；
-/// - `risk_level`：LOW / MEDIUM / HIGH / CRITICAL，高风险任务把运行模式收紧到受控执行；
-/// - `requires_approval` / `requires_artifact`：本次任务是否必须经过人工审批、是否应沉淀产物。
+/// - `risk_level` / `requires_approval`：**T1（2026-12-03）起降级为展示与统计**。
+///   此前它们会经 `runtime.rs` 把运行模式收紧到受控执行——等于让模型自报文本决定门禁，
+///   措辞一换安全性就换。现在放行/挂起只看**动作**：`gate::decide`（能力档位）
+///   与 `gate::escalate`（现场目标位置）。字段保留是因为它在
+///   `agent-intent-classified` 事件载荷里已对外可见（契约只增不改），前端轨迹仍会展示。
+/// - `requires_artifact`：是否应沉淀产物。
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct IntentProfile {
     /// "SIMPLE_CHAT" | "COMPOSITE_TASK"（向后兼容既有意图值）。
@@ -280,10 +284,11 @@ pub struct IntentProfile {
     /// 是否涉及工具调用（驱动能力层是否挂载工具、Planner 是否输出工具型子任务）。
     #[serde(default)]
     pub requires_tool: bool,
-    /// 风险等级：low | medium | high | critical。high/critical 会强制走人工审批。
+    /// 风险等级：low | medium | high | critical。**只作展示/统计**，不参与门禁判定（T1）。
     #[serde(default = "default_risk")]
     pub risk_level: String,
-    /// 是否必须人工审批（true 时模式最宽只到受控执行）。
+    /// 模型自报的"需要人工审批"。**只作展示/统计**，不参与门禁判定（T1）；
+    /// 规则短路与降级路径一律 false（没有动作可看，就不评估）。
     #[serde(default)]
     pub requires_approval: bool,
     /// 是否应沉淀产物（影响 Artifact 注册表是否写入）。
@@ -298,21 +303,6 @@ fn default_risk() -> String {
 impl IntentProfile {
     pub fn is_simple_chat(&self) -> bool {
         self.intent_type.eq_ignore_ascii_case("SIMPLE_CHAT")
-    }
-
-    /// 风险等级数值（low=0, medium=1, high=2, critical=3），用于比较与升级决策。
-    pub fn risk_rank(&self) -> u8 {
-        match self.risk_level.to_lowercase().as_str() {
-            "critical" => 3,
-            "high" => 2,
-            "medium" => 1,
-            _ => 0,
-        }
-    }
-
-    /// 是否命中高风险（high / critical）：强制人工审批。
-    pub fn is_high_risk(&self) -> bool {
-        self.risk_rank() >= 2
     }
 }
 
