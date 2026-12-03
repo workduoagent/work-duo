@@ -78,22 +78,12 @@ describe('顶栏「工作台」菜单（接替 2026-10-08 移除的首页）', (
     expect(topCode).not.toMatch(/^\s*Home,\s*$/m)
   })
 
-  it("routeToTopKey 对 '/' 精确匹配，不吞掉其他路由的高亮", async () => {
-    // 原断言只查「精确匹配分支写在 startsWith 循环之前」的源码文本——那段分支确实存在，
-    // 但循环里 `'/'.startsWith` 仍会先命中，bug 全程绿。改为直接跑函数验行为。
-    const { routeToTopKey } = await import('../../components/layout/TopBar')
-    expect(routeToTopKey('/')).toBe('workbench')
-    const cases: [string, string][] = [
-      ['/agent-studio', 'agent'],
-      ['/squads-workspace', 'squads'],
-      ['/knowledge', 'kb'],
-      ['/settings', 'settings'],
-      ['/model-settings', 'treasure'],
-    ]
-    for (const [path, key] of cases) {
-      expect(routeToTopKey(path), `${path} 不应回落到工作台`).toBe(key)
-    }
-  })
+  // routeToTopKey 的行为断言不在此文件：它已由 src/components/layout/TopBar.test.ts
+  // 覆盖 16 个用例（含 '/'→workbench、五条不回落到工作台、'/nope'→null），
+  // 严格多于这里原有动态 import 跑的那 6 条。
+  // 原先在 dashboard 里动态 import 整个 TopBar 只为测一个纯函数，会把 antd/图标/router
+  // 全拖进模块图：单跑 2.2s，并行时撞 vitest 默认 5s 超时而假红。
+  // 「源码文本断言会假通过」那条教训仍然有效，只是它的正确落点在 TopBar 自己的测试里。
 
   it('其余菜单项完整保留', () => {
     for (const label of ['百宝箱', '知识库', '智能体', '小分队', '设置']) {
