@@ -404,6 +404,8 @@ pub async fn run_task_ex(
                 session_id: input.session_id.clone(),
                 round_id: input.round_id.clone(),
                 status: "running".to_string(),
+                ledger_status: None,
+                ended_reason: None,
                 started_at: now_ms(),
                 finished_at: None,
                 error: None,
@@ -593,8 +595,16 @@ pub async fn run_task_ex(
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentStatusDetail {
-    /// 运行态：`running` | `done` | `error`（取自 RunRecord，供 `wait` 终态判定）。
+    /// 运行态。**终态一律报台账词汇**：`running` | `succeeded` | `partial` | `blocked`
+    /// | `error` | `cancelled`（台账没落上时退回内存三态 `done`/`error`/`cancelled`）。
+    ///
+    /// 以前这里只报内存三态粗化副本，于是"有步骤被跳过、没干完"的运行会被报成 `done`。
+    /// 判终态请用 `is_terminal_status`，别自己比字符串。
     pub status: String,
+    /// 台账 `agent_run.ended_reason`（`done` | `completed_with_skips` | `orphaned` | …）。
+    /// 与 `status` 配套：`partial` + `completed_with_skips` 才是"干了一部分"的完整说法。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_reason: Option<String>,
     pub run_id: String,
     pub agent_id: String,
     /// 是否正等待人工审批（高危工具 / 计划门禁）。
@@ -641,6 +651,25 @@ async fn probe_run_pending(runtime: &AgentRuntime, agent_id: &str) -> Option<ser
 }
 
 /// 组装一次状态详情（读 run_registry + 探测审批 Hub）。
+/// 终态判据的**唯一**出处。词汇取自台账（`run::decide_terminal` 的产出）＋
+/// 内存三态兜底，两处都得认，否则会出现"台账已终态而等待方还在轮询"。
+///
+/// 修这里顺手抓到一个同源缺陷：`wait_task_interactive` 过去只认 `done`/`error`，
+/// 用户取消（`cancelled`）与 M1-3① 新增的 `partial`/`blocked` 都不算终态，
+/// 于是那几种运行会一直空转到超时才返回。
+pub fn is_terminal_status(s: &str) -> bool {
+    matches!(
+        s,
+        "done"
+            | "succeeded"
+            | "error"
+            | "failed"
+            | "cancelled"
+            | "partial"
+            | "blocked"
+    )
+}
+
 /// 状态签名：够回答"闸换了没有、换成哪一道"，不含大字段。
 /// 只从 `build_status_detail` 的产出里取，不另读任何状态源。
 fn status_signature(d: &AgentStatusDetail) -> String {
@@ -705,10 +734,7 @@ pub async fn wait_for_state_change(
         let (sig, detail, terminal) = match build_status_detail(&runtime, &run_id).await {
             Ok(d) => {
                 let s = status_signature(&d);
-                let t = matches!(
-                    d.status.as_str(),
-                    "done" | "error" | "cancelled" | "partial" | "blocked"
-                );
+                let t = is_terminal_status(&d.status);
                 (s, Some(d), t)
             }
             // 台账记录已回收：状态不可再变，按终态返回
@@ -749,7 +775,10 @@ async fn build_status_detail(
         }
     };
     let mut detail = AgentStatusDetail {
-        status: rec.status.clone(),
+        // 台账优先：finalize_run 落库成功后才回填 ledger_status，所以运行中它是 None，
+        // 终态后它是权威。内存三态只作兜底（自由会话等没建档的路径）。
+        status: rec.ledger_status.clone().unwrap_or_else(|| rec.status.clone()),
+        ended_reason: rec.ended_reason.clone(),
         run_id: rec.run_id.clone(),
         agent_id: rec.agent_id.clone(),
         waiting_approval: false,
@@ -846,7 +875,7 @@ pub async fn wait_task_interactive(
     let deadline = std::time::Instant::now() + timeout;
     loop {
         let detail = build_status_detail(&runtime, &run_id).await?;
-        if detail.status == "done" || detail.status == "error" {
+        if is_terminal_status(&detail.status) {
             return Ok(detail);
         }
         if detail.waiting_approval {
@@ -887,7 +916,7 @@ pub async fn wait_task(
         {
             let reg = runtime.run_registry.lock().await;
             match reg.get(&run_id) {
-                Some(r) if r.status == "done" || r.status == "error" => {
+                Some(r) if is_terminal_status(&r.status) => {
                     return Ok(r.clone());
                 }
                 None => return Err(format!("run_id 不存在: {run_id}")),

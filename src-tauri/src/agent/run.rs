@@ -21,6 +21,7 @@
 
 use sqlx::Row;
 use tauri::AppHandle;
+use tauri::Manager;
 
 use crate::agent::types::AgentRuntimeConfig;
 
@@ -363,6 +364,16 @@ pub async fn finalize_run(app: &AppHandle, run_id: &str, new_status: &str, ended
     };
     if let Err(e) = finalize_run_in(&pool, run_id, new_status, ended_reason, error, p, c).await {
         tracing::warn!("[agent] run: {e}（run_id={run_id}）");
+        return;
+    }
+    // 落库成功才回写内存态：台账是权威词汇，注册表只是它的缓存。
+    // 不回填这一步，MCP 的 agent_get_status 就只会报三态粗化副本，
+    // 把 partial / completed_with_skips 说成 done（真机 2026-12-03 实测到）。
+    let rt = app.state::<crate::agent::engine::runtime::AgentRuntime>();
+    let mut reg = rt.run_registry.lock().await;
+    if let Some(rec) = reg.get_mut(run_id) {
+        rec.ledger_status = Some(new_status.to_string());
+        rec.ended_reason = Some(ended_reason.to_string());
     }
 }
 
@@ -426,6 +437,29 @@ pub async fn sweep_orphan_runs(app: &AppHandle) -> usize {
 
 #[cfg(test)]
 mod tests {
+    /// 状态词汇表与等待方判据必须一致：`decide_terminal` 能产出的每一个终态，
+    /// `commands::is_terminal_status` 都得认。漏一个（真机 2026-12-03 就漏过 `failed`）
+    /// 的后果不是报错，而是等待方把已终结的运行当"还在跑"，一直空转到超时。
+    #[test]
+    fn every_terminal_status_is_recognised_by_waiters() {
+        use crate::agent::commands::is_terminal_status;
+        for s in [
+            status::SUCCEEDED,
+            status::PARTIAL,
+            status::FAILED,
+            status::CANCELLED,
+            status::BLOCKED,
+            // 内存三态兜底（自由会话等没建档的路径）
+            "done",
+            "error",
+        ] {
+            assert!(is_terminal_status(s), "{s} 是终态但等待方不认");
+        }
+        // 非终态不能被误判，否则 wait 会在运行中途就提前返回
+        assert!(!is_terminal_status(status::RUNNING));
+        assert!(!is_terminal_status(status::AWAITING_DECISION));
+        assert!(!is_terminal_status(""));
+    }
     use super::*;
     use sqlx::Row;
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};

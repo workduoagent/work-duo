@@ -127,8 +127,19 @@ pub struct RunRecord {
     pub agent_id: String,
     pub session_id: Option<String>,
     pub round_id: Option<String>,
-    /// 状态机：`running` → `done` | `error`。
+    /// 状态机（粗化三态）：`running` → `done` | `error` | `cancelled`。
+    /// 只用于既有终态判定；**对外报告运行结果一律用 `ledger_status`**。
     pub status: String,
+    /// 台账 `agent_run.status` 的权威终态（`succeeded` | `partial` | `blocked` | …），
+    /// 由 `run::finalize_run` 在落库成功后回填。
+    ///
+    /// 为什么要单独一个字段：M1-3① 给台账加了 `partial` / `completed_with_skips`，
+    /// 但内存态仍是三态粗化副本，于是 MCP 的 `agent_get_status` 把"有步骤被跳过、
+    /// 没干完"报成 `done`。外部驱动只信它的话，就会把部分成功当完全成功——
+    /// 真机 2026-12-03 实测到这一步：工具报 done，台账是 partial。
+    pub ledger_status: Option<String>,
+    /// 台账 `agent_run.ended_reason`（`done` | `completed_with_skips` | `orphaned` | …）。
+    pub ended_reason: Option<String>,
     pub started_at: i64,
     pub finished_at: Option<i64>,
     pub error: Option<String>,
