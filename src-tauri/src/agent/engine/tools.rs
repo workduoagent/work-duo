@@ -99,6 +99,35 @@ pub struct ToolContext {
     /// 当前工具调用的 call_id（台账 D5：host__exec 流式输出事件据此关联前端工具步骤卡片；
     /// 非 LLM 工具轮场景为 None）。
     pub call_id: Option<String>,
+    /// 本步终态提交槽（M1-A「终态由工具提交」）：`native__submit_step_result` 写入，
+    /// `pipeline::run_subtask` 读取并据此收口。
+    ///
+    /// **每个子任务必须持有自己的槽**：同批步骤是 `join_all` 并行的（pipeline.rs:335），
+    /// 共用一个 `ToolContext` 时 A 步的提交会被判给 B 步。`run_subtask` 进入时 clone
+    /// ctx 并把本字段换成全新 Arc。
+    pub step_submit: std::sync::Arc<std::sync::Mutex<Option<StepSubmission>>>,
+}
+
+/// 步骤终态的取值（`submit_step_result` 的 `state` 参数，也是流水线唯一认的终态来源）。
+///
+/// 刻意不含 `skipped`：跳过是**用户/引擎的动作**，不是模型能提交的自评结论——
+/// 模型自己宣布"这步不用做"正是 M1 要堵的洞（真机实测：只读规划档跳步仍记 succeeded）。
+pub mod step_state {
+    pub const DONE: &str = "done";
+    pub const BLOCKED: &str = "blocked";
+    pub const FAILED: &str = "failed";
+    pub const ALL: &[&str] = &[DONE, BLOCKED, FAILED];
+}
+
+/// 一次步骤终态提交（`SubTaskOutput` 的终态来源，M1-A）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepSubmission {
+    /// `step_state` 之一。
+    pub state: String,
+    /// 本步交付了什么（进最终回复、台账摘要、产物登记）。
+    pub summary: String,
+    /// 凭什么说做完了（文件路径 / 命令退出码 / 测试结果）。空 = 无证据。
+    pub evidence: String,
 }
 
 /// 工具执行错误。

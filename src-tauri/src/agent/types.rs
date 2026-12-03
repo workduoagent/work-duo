@@ -472,6 +472,10 @@ pub struct SubTaskOutput {
     pub verified: bool,
     /// 客观证据说明（首个客观通过项详情 / 暂定原因），供前端/回复展示「暂定完成」时提示用户。
     pub evidence: String,
+    /// 本步终态是否由 `native__submit_step_result` **提交**而来（M1-A）。
+    /// false = 引擎从文本/产物推断收口。此时 `run_pipeline` 必须往台账记一条降级原因，
+    /// 让整轮落到 `partial` 而不是 `succeeded`——「跑完」不等于「干成」。
+    pub submitted: bool,
 }
 
 impl SubTaskOutput {
@@ -501,6 +505,8 @@ impl SubTaskOutput {
             read_files: if read_files.is_empty() { None } else { Some(read_files.to_vec()) },
             verified: false,
             evidence: String::new(),
+            // 默认「未提交」：只有 `run_subtask` 读到提交槽那一处构造点才置 true（M1-A）。
+            submitted: false,
         }
     }
 }

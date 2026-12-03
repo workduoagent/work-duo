@@ -1,0 +1,25 @@
+{
+  "total": 34,
+  "rows": [
+    {
+      "status": "succeeded",
+      "ended_reason": "done",
+      "n": 16
+    },
+    {
+      "status": "partial",
+      "ended_reason": "completed_with_skips",
+      "n": 9
+    },
+    {
+      "status": "cancelled",
+      "ended_reason": "user_cancel",
+      "n": 7
+    },
+    {
+      "status": "blocked",
+      "ended_reason": "orphaned",
+      "n": 2
+    }
+  ]
+}

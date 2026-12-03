@@ -300,6 +300,7 @@ impl AgentRuntime {
             http_allowed_hosts: cfg.http_allowed_hosts.clone(),
             run_outcomes: Default::default(),
             call_id: None,
+            step_submit: Default::default(),
         };
 
         // ────────────────────────────────────────────────────────────────────

@@ -47,11 +47,16 @@ struct Pending {
 /// - `Approve`：授权执行；
 /// - `Skip`：**用户明确选了跳过**（不执行、不重试，按原计划继续下一步，记 skipped）；
 /// - `Takeover(guidance)`：授权执行 + 注入用户补充指示引导重跑（Mixed-initiative）；
-/// - `Timeout(reason)`：**没有收到任何人工决策**——等超时，或审批通道被撤销。
+/// - `Timeout(reason)`：**没有收到任何人工决策**——等到超时（没人在线）。
+/// - `Cancelled(reason)`：**审批通道被撤走**——用户点「停止」、「成员 run 已结束/被取消」、
+///   窗口关闭。同属"没收到人工决策"，但和 `Timeout` 必须分开：`Timeout` 之后任务还能带降级
+///   继续跑，`Cancelled` 之后整条流水线就此按 `cancelled` 收尾。
 ///
 /// `Skip` 与 `Timeout` 分开是必须的：过去两条都收敛成 `Skip`，于是运行台账里
 /// "用户看了一眼说算了" 和 "没人在线、卡到自动放行/丢弃" 长得一模一样，
 /// 降级原因、复盘、以及"该不该继续烧下一轮 token"三件事都没法分别处置。
+/// `Cancelled` 再拆一刀是 M1-B：清理路径（`cancel` / `clear_member_approvals`）过去也发
+/// `Skip`，于是"我点了停止"和"我跳过了这一步"又共用回一个值、同一条降级原因。
 /// 超时按**拒绝**处理并终止本步骤：没人应答时让模型换别的工具接着试，等于无人值守地烧钱。
 #[derive(Debug, Clone)]
 pub enum ApprovalOutcome {
@@ -59,6 +64,7 @@ pub enum ApprovalOutcome {
     Skip,
     Takeover(String),
     Timeout(&'static str),
+    Cancelled(&'static str),
 }
 
 /// 审批管理器（托管于 Tauri State）。
@@ -80,7 +86,9 @@ pub fn clear_member_approvals(squad_id: &str, agent_id: &str) -> usize {
             .collect();
         for id in ids {
             if let Some((_, _, _, tx)) = map.remove(&id) {
-                let _ = tx.send(ApprovalOutcome::Skip);
+                // 这是"通道被撤走"而不是"用户选了跳过本步"（M1-B）：成员 run 结束/被取消时
+                // 发 Skip 会让台账把整任务收尾记成"某步被用户跳过"（completed_with_skips）。
+                let _ = tx.send(ApprovalOutcome::Cancelled("成员任务已结束（审批通道撤销）"));
                 removed += 1;
             }
         }
@@ -126,8 +134,19 @@ pub fn pending_member_approvals(squad_id: &str) -> Vec<(String, String)> {
 
 /// 前端审批卡回传决策（approve/skip）。成员审批表里保存的是真实挂起 sender，
 /// 因此批准会直接唤醒成员 pipeline，而不是只删除一个 dummy sender。
+///
+/// 只认明确的 `approve`：过去写成"非 skip 即批准"，于是任何无法识别的决策串
+/// （reject / cancel / 前端拼错的字段）都会**放行**一次高危操作——审批门禁的
+/// 兜底方向必须是拒绝，不是放行。
 pub fn resolve_member_approval(approval_id: &str, decision: &str) -> bool {
-    let outcome = if decision.eq_ignore_ascii_case("skip") { ApprovalOutcome::Skip } else { ApprovalOutcome::Approve };
+    let outcome = if decision.eq_ignore_ascii_case("approve") {
+        ApprovalOutcome::Approve
+    } else {
+        if !decision.eq_ignore_ascii_case("skip") {
+            tracing::info!("[agent] approval: 成员审批收到无法识别的决策「{decision}」，按拒绝处理");
+        }
+        ApprovalOutcome::Skip
+    };
     SQUAD_APPROVALS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -333,7 +352,10 @@ impl ApprovalManager {
                 .as_mut()
                 .and_then(|m| m.remove(approval_id));
             entry
-                .map(|(_, _, _, tx)| tx.send(ApprovalOutcome::Skip).is_ok())
+                .map(|(_, _, _, tx)| {
+                    tx.send(ApprovalOutcome::Cancelled("审批通道已撤销（任务停止或窗口关闭）"))
+                        .is_ok()
+                })
                 .unwrap_or(false)
         } else {
             false
@@ -419,6 +441,49 @@ mod member_approval_tests {
         assert!(resolve_member_approval("ap-test-2", "skip"));
         assert!(matches!(suspended2.rx.await.unwrap(), ApprovalOutcome::Skip));
         clear_member_approvals("sq-test", "agent-test");
+    }
+
+    /// M1-B：取消语义必须与"用户跳过本步"分家——旧实现两条清理路径（`cancel` /
+    /// `clear_member_approvals`）都发 `Skip`，于是"我点了停止"和"我跳过了这一步"
+    /// 在台账里共用一个值和一条降级原因。
+    #[tokio::test]
+    async fn cancellation_is_not_skip() {
+        let manager = ApprovalManager::for_member("sq-cancel".into(), "agent-cancel".into());
+
+        // ① 通道被撤走 → Cancelled，不是 Skip。
+        let s1 = manager.suspend(req("ap-cancel-1", "native__exec_command")).await;
+        clear_member_approvals("sq-cancel", "agent-cancel");
+        let got1 = s1.rx.await.unwrap();
+        assert!(
+            matches!(got1, ApprovalOutcome::Cancelled(_)),
+            "成员 run 清理要给出取消语义，实到 {got1:?}"
+        );
+
+        // 反例必须能给出不同答案：同一条接收链路上，用户点「跳过这一步」仍是 Skip。
+        let s2 = manager.suspend(req("ap-cancel-2", "native__exec_command")).await;
+        assert!(resolve_member_approval("ap-cancel-2", "skip"));
+        let got2 = s2.rx.await.unwrap();
+        assert!(
+            matches!(got2, ApprovalOutcome::Skip),
+            "跳过本步不得被写成取消，实到 {got2:?}"
+        );
+
+        // ② 单 Agent 侧 `cancel(approval_id)` 同样按取消处理（成员表里有同名条目时）。
+        let s3 = manager.suspend(req("ap-cancel-3", "native__exec_command")).await;
+        manager.cancel("ap-cancel-3").await;
+        let got3 = s3.rx.await.unwrap();
+        assert!(
+            matches!(got3, ApprovalOutcome::Cancelled(_)),
+            "cancel() 是撤销通道，不是替用户答跳过，实到 {got3:?}"
+        );
+
+        // ③ 无法识别的决策串一律按拒绝（旧实现"非 skip 即批准"会把 reject 当放行）。
+        let s4 = manager.suspend(req("ap-cancel-4", "native__exec_command")).await;
+        assert!(resolve_member_approval("ap-cancel-4", "reject"));
+        assert!(
+            matches!(s4.rx.await.unwrap(), ApprovalOutcome::Skip),
+            "未识别的决策串不得放行高危操作"
+        );
     }
 
     #[tokio::test]

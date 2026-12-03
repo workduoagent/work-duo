@@ -272,6 +272,107 @@ impl AgentTool for AskUserChoiceTool {
 }
 
 
+/* ----------------------------- 步骤终态提交：native__submit_step_result ----------------------------- */
+
+/// 步骤终态提交工具（M1-A「终态由工具提交」）。
+///
+/// 为什么要有它：此前一步的成败是**引擎推断**出来的——模型发一轮没有 tool_calls 的正文，
+/// 就当它汇报完成（`run_subtask` 的文本收口分支）。模型说"做完了"和真的做完了是两件事，
+/// 台账把"没干成"记成"干成了"是 M1 最不能犯的错。参照 LoopForge 的同机制
+/// （`internal/gatemcp/server.go` 的 `submit_gate_result`：调用即收口、没提交即未提交）。
+///
+/// 与 `success_criteria` 的分工（互不覆盖）：本工具是**终态来源**（这一步算不算结束、
+/// 以什么状态结束），`success_criteria` 的客观断言是**证据来源**（这个终态是"已验证"
+/// 还是"暂定"）。所以档位声明为 `Read`——它只往本步的提交槽里记账，不碰任何文件。
+pub struct SubmitStepResultTool;
+
+#[async_trait]
+impl AgentTool for SubmitStepResultTool {
+    fn name(&self) -> String {
+        "native__submit_step_result".into()
+    }
+    fn tool_definition(&self) -> Value {
+        def(
+            "native__submit_step_result",
+            "【步骤协议】提交当前步骤的终态——这是流水线认定本步结束的唯一途径：没调用它，本步一律记作「未提交终态」，即使产物都在也不会记成成功。state 三选一：done=本步目标已达成；blocked=缺信息/缺授权，需要用户补充才能继续；failed=试过且确实做不到。summary 写本步交付了什么（进最终回复与运行台账）；evidence 写凭什么可核验（产出文件的完整路径、命令退出码、测试通过/失败数），state=done 时必填。不要用本工具宣布整个任务完成（它只结当前这一步），也不要用它代替危险动作审批（该弹的卡照样弹）。",
+            json!({
+                "state": {
+                    "type": "string",
+                    "enum": ["done", "blocked", "failed"],
+                    "description": "本步终态：done（达成）/ blocked（需用户补充才能继续）/ failed（尝试后确实做不到）"
+                },
+                "summary": {
+                    "type": "string",
+                    "description": "本步交付了什么（给用户看的一句话，含产物完整路径）"
+                },
+                "evidence": {
+                    "type": "string",
+                    "description": "凭什么可核验：文件路径 + 大小/行数、命令退出码、测试结果等。state=done 必填"
+                }
+            }),
+            &["state", "summary"],
+        )
+    }
+    /// 副作用档位：只写本步的提交槽，不碰文件系统
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Read
+    }
+
+    fn check_permission(&self, _args: &Value) -> PermissionLevel {
+        PermissionLevel::ReadSafe
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<String, ToolError> {
+        use crate::agent::engine::tools::{step_state, StepSubmission};
+        let state = args
+            .get("state")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_lowercase())
+            .ok_or_else(|| ToolError::InvalidArgs("submit_step_result 缺少 state 参数".into()))?;
+        if !step_state::ALL.contains(&state.as_str()) {
+            return Err(ToolError::InvalidArgs(format!(
+                "submit_step_result 的 state 只能是 {} 之一，收到「{state}」",
+                step_state::ALL.join(" / ")
+            )));
+        }
+        let summary = args
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .ok_or_else(|| ToolError::InvalidArgs("submit_step_result 缺少 summary 参数".into()))?;
+        if summary.is_empty() {
+            return Err(ToolError::InvalidArgs(
+                "submit_step_result 的 summary 不能为空（要说清本步交付了什么）".into(),
+            ));
+        }
+        let evidence = args
+            .get("evidence")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        // done 必须带证据：本工具存在的意义就是让"没有可核验东西的做完了"变贵。
+        if state == step_state::DONE && evidence.is_empty() {
+            return Err(ToolError::InvalidArgs(
+                "state=done 必须带 evidence（产出文件路径 / 命令退出码 / 测试结果）".into(),
+            ));
+        }
+        let mut guard = ctx
+            .step_submit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let resubmitted = guard.replace(StepSubmission { state: state.clone(), summary, evidence });
+        drop(guard);
+        tracing::info!(
+            "[agent] submit_step_result: 本步终态已提交 state={} 覆盖前值={:?}",
+            state,
+            resubmitted.as_ref().map(|s| s.state.clone())
+        );
+        Ok(format!(
+            "已收到本步终态提交（{state}）。本步骤就此结束：不要再调用任何工具，也不要再输出正文。"
+        ))
+    }
+}
+
 #[async_trait]
 impl AgentTool for AnchorMemoryTool {
     fn name(&self) -> String {

@@ -1,6 +1,6 @@
 ---
 name: workduo-mcp
-description: WorkDuo 桌面应用（Tauri2 + React19）内建 MCP Server 的集成指南。面向外部编程工具（AI IDE / Agent 框架等任意支持 MCP 的客户端），说明如何将 127.0.0.1:18755/mcp（Streamable HTTP）注册为标准 MCP Server，并以 UI 级真实链路驱动 WorkDuo 全模块（Agent 对话 / 本地插件 / 知识库 / 记忆宫殿 / 技能中心）。覆盖：98 个工具分层（S3 起含小分队 squad_* 14 个）、UI 级各模块流程、插件脚本范式（scripts/）、已知坑与根因修复。
+description: WorkDuo 桌面应用（Tauri2 + React19）内建 MCP Server 的集成指南。面向外部编程工具（AI IDE / Agent 框架等任意支持 MCP 的客户端），说明如何将 127.0.0.1:18755/mcp（Streamable HTTP）注册为标准 MCP Server，并以 UI 级真实链路驱动 WorkDuo 全模块（Agent 对话 / 本地插件 / 知识库 / 记忆宫殿 / 技能中心）。覆盖：99 个工具分层（S3 起含小分队 squad_* 14 个）、UI 级各模块流程、插件脚本范式（scripts/）、已知坑与根因修复。
 agent_created: true
 ---
 
@@ -34,9 +34,14 @@ MCP 客户端 **UI 级**驱动 WorkDuo 全模块。
 - 端点：`POST http://127.0.0.1:18755/mcp`（Streamable HTTP；可选 `GET /mcp` SSE）。
 - 开关：`app_config.mcp_server_enabled`（默认启用）、`mcp_server_port`（默认 18755）。改端口/开关需重启 WorkDuo。
 - 启动位置：`src-tauri/src/mcp_server.rs::start_mcp_server`，在 app setup 中以独立 std 线程监听。
-- 工具分层，共 **98** 个：引擎层(16，含 P2 新增 `agent_get_run_progress`、孤儿清扫 `agent_sweep_orphan_rounds`、压缩状态 `agent_session_compact_status`、P-4 `agent_project_ensure`/`agent_project_list`、D' `agent_snapshot_list`/`agent_snapshot_rollback`) + 模块发现层(7) + UI 意图层(54，含 Agent/会话 12 + 插件 8 + 知识库 15 + 记忆 9 + 技能 10) + 服务器托管层(6，Rust 直调 host::commands) + 小分队层(14，Rust 直调 squad_orchestrator)。
+- 工具分层，共 **99** 个（按前缀可机检：`agent_*` 37 = 引擎层 + 模块发现层 + Agent/会话 UI 意图层，
+  `kb_*` 15、`memory_*` 9、`plugin_*` 8、`skill_*` 10、`server_host_*` + `agent_server_bind` 6、`squad_*` 14）。
+  引擎层含 `agent_get_run_progress`、`agent_sweep_orphan_rounds`、`agent_session_compact_status`、
+  `agent_project_ensure`/`agent_project_list`、`agent_snapshot_list`/`agent_snapshot_rollback`。
+  **别在文档或描述里写死工具计数之外的分层数字**——改一次工具就要漏改一处（2026-12-03 对账实锤：
+  旧分层写 16+7+54+6+14=97，却声明"共 98"）。
 - **并发语义（P2-5，2026-09-23 明确）**：同一 Agent 同一时刻只有一个 run（per-agent 运行锁，第二个 `agent_run_task` 直接 Err「已有任务正在运行」）；**并行 = 多个 Agent 各自跑**（不同 Agent 互不影响）。需要并行跑多个任务时，为每个任务装配/复用一个独立 Agent（`agent_ui_create`）。
-- **工具轮分级（Batch C，2026-09-23）**：子任务工具轮预算基线 8（env `WD_SUBTASK_MAX_ITERATIONS`），带诊断回灌的修复型轮 +8（`WD_SUBTASK_REPAIR_EXTRA_ITERATIONS`）——修复型任务「跑测试→读码→改码→再跑测试」天然多轮，基线对其过紧（C-H1 实测）。
+- **工具轮分级（Batch C，2026-09-23）**：子任务工具轮预算基线 16（env `WD_SUBTASK_MAX_ITERATIONS`），带诊断回灌的修复型轮 +8（`WD_SUBTASK_REPAIR_EXTRA_ITERATIONS`）——修复型任务「跑测试→读码→改码→再跑测试」天然多轮，基线对其过紧（C-H1 实测）。
 - 引擎层 + 模块发现层由 Rust 直调；UI 意图层经 `mcp:intent` 派发到 `src/core/mcpBridge.ts` 真实 handler，
   前端 `invoke('mcp_resolve_result', {id, ok, data})` 回传。技能模块同样走此「UI 意图层」——`skill:*` 意图
   由 `mcpBridge` 路由到与 skill-hub 页面**同一个**真实 handler（`skill-mapper` + `skillFs`，落盘先行再入库）。
@@ -48,7 +53,22 @@ WorkDuo 内建 MCP Server 是标准 Streamable HTTP 端点，可注册到**任�
 
 - 传输类型：Streamable HTTP（不同客户端字段名可能为 `http` / `streamable-http` / `sse`，以你的工具为准）。
 - URL：`http://127.0.0.1:18755/mcp`
+- 安全边界（MCP 对账 2026-12-03 核实，驱动方必读）：闸门**只判身份，不区分工具**——
+  `decide_access` / `authorize` 之后没有 per-tool 权限档、没有按设备的白名单。
+  也就是说：拿到有效凭证（或本机回环且开了本机信任）的调用方，可以调 **99 个工具里的任意一个**，
+  包括 `kb_delete` / `agent_ui_delete` / `server_host_delete` / `agent_snapshot_rollback` 这类破坏性写路径。
+  两条真实红线：① `server_host_save` 不接收凭证字段，服务器密码/私钥只能在 App「百宝箱 → 服务器」UI 录入
+  （明文经外部会话记录会泄露）；② 浏览器页面发起的请求（带 `Origin` 头）一律 403，
+  带不匹配 token 的请求直接 401，**不会回退到本机信任**（伪造/已吊销凭证混不过去）。
+  写路径清单（destructive 14 / mutating 24 / read 61，由 `mcp-contract-check.mjs` ⑤ 现算，别抄这里的数）
+  与每条的代价说明，跑 `node mcp-contract-check.mjs --static` 看「⑤ 写路径明细」。
 - 鉴权（F001 信任协议，2026-10-02 起）：本机回环且「本机信任」开启时免凭证；跨设备/关闭本机信任须配对获取设备令牌，以 `headers: { Authorization: "Bearer <token>" }` 携带。本机令牌文件 `%APPDATA%/com.workduo.dev/mcp-token.txt`（开发实例）或 `%APPDATA%/com.workduo/mcp-token.txt`（安装版），驱动脚本按此顺序自动取存在的那个（驱动脚本自动读取）。配对入口：WorkDuo 设置→安全中心。
+- 响应信封不统一（实测 2026-12-03，40 个只读工具）：`{data, ok}` 21 个（UI 意图层经
+  `mcp:intent` 回传的原样包装）、`{count, rows}` 10 个（发现层/小分队列举）、其余为工具自带形状
+  （`{count, items}`、`{run_id, trace}`、`{lines}`、裸数组、`{members, squad}`…）。
+  **没有任何工具描述写过自己返回哪种信封**，所以驱动侧一律先用 `unw()` 剥 `{data,ok}`、
+  再用 `asRows()` 兼容 `rows|items|数组`；`agent_get_run_trace` 还要先 `traceInner()` 剥 `trace`。
+  形状改动已被 `mcp-contract-check.mjs` ② 锁成基线漂移检测（改信封会直接报违例）。
 - 仅本机可用，**需 WorkDuo 处于运行状态**。
 
 标准 `mcpServers` 配置示例（键名以你所用工具为准）：
@@ -72,20 +92,21 @@ curl -s -X POST http://127.0.0.1:18755/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
 
-应返回含 98 个工具的 `tools` 数组（2026-09-25 起含服务器托管层 server_host_* / agent_server_bind）。
+应返回含 99 个工具的 `tools` 数组（2026-09-25 起含服务器托管层 server_host_* / agent_server_bind）。
 
 > 注意：部分客户端会缓存工具清单。若改过 Rust 后工具数/签名没刷新，**重新加载该 MCP Server 连接**即可；
 > 也可直接打上面的 `tools/list` 端点绕过缓存核对。
 
 ---
 
-## 工具清单（84 个，按层）
+## 工具清单（99 个，按层）
 
 ### A. 引擎层（Rust 直调，无需前端）
 | 工具 | 作用 | 关键入参 |
 |---|---|---|
 | `agent_run_task` | 运行 Agent 任务，返回 `run_id`（复用 `run_task_ex`）。**`expectedArtifacts`（P2-2）**：传期望产物清单（相对工作空间路径）→ 注入系统提示做收尾核对，防「做了活不落盘最终产物」 | `agentId`(主键 id) / `prompt` / `workspace`(=绑定工作空间的绝对路径,不传则自由对话) / `sessionId` / `roundId` / `attachments` / `expectedArtifacts` 等 |
 | `agent_get_status` | 查询 `run_id` 状态（含审批挂起详情：`waitingApproval`/`pending`）。**终态三态（2026-09-23 起）**：`done`（正常完成）/ `error`（超时或预算耗尽，`error` 字段带 `run_budget_exhausted` 等结构化原因）/ `cancelled`（用户取消，error=`cancelled_by_user`） | `run_id` |
+| `agent_wait_for_state` | **推荐的等待原语**：阻塞到状态签名变化 / 终态 / 超时，返回 `{changed,reason,before,after,detail}` | `run_id` / `timeout_ms` |
 | `agent_wait_task` | 轮询终态；卡在审批时带 `interrupted=true` 提前返回 | `run_id` / `timeout_ms` |
 | `agent_submit_approval` | 回传高危工具审批决策（approve/skip/takeover） | `approvalId`/`decision`(+`agentId`/`guidance`/`remember`/`grantKey`) |
 | `agent_submit_plan_decision` | 回传计划审批门禁决策（approve/reject/revise） | `decision`(+`agentId`/`guidance`) |
@@ -252,7 +273,7 @@ npm run squad:gate   # 同 gate
 2. `agent_session_create` `{agentIdentifier, sessionName?}` → 取 `session.id`。
 3. `agent_round_create` `{sessionId, roundIndex:0, userQuestion:"..."}` → 取 `round.id`。
 4. `agent_run_task` `{agentId:<id 主键>, prompt, sessionId, roundId, workspace}` → `{run_id}`。`workspace` 传**真实目录绝对路径**即把 Agent 绑定到该工作空间（不传则自由对话沙盒）。
-5. `agent_wait_task` `{run_id, timeout_ms:120000}`。
+5. `agent_wait_for_state` `{run_id, timeout_ms:120000}`（`agent_wait_task` 只认终态与审批挂起，覆盖不到门禁切换）。
 6. `agent_get_run_trace` `{run_id}` → 返回 `{"run_id":..., "trace":{events,thinking,reply,counts}}`（**先剥 `trace` 层**再取字段）；查 `trace.events` 有无 `native__kb_search`、`trace.reply` 是否非空。#8 per-run 后**必须传 `run_id`**，否则取空桶。
 7. `agent_round_update` `{roundId, patch:{assistantAnswer, thinkingContent, ...}}`（不回填则 UI 历史看不到正文）。
 8. `agent_session_update` `{id, patch:{status:"COMPLETED"}}`。
@@ -265,7 +286,7 @@ npm run squad:gate   # 同 gate
 2. 高危工具审批（kind=tool）→ `agent_submit_approval` `{approvalId, decision}`（`approve`/`skip`/`takeover`，takeover 带 `guidance`；同信号想免重复询问可加 `remember:true`+`grantKey`）。
 3. 计划门禁（kind=plan）→ `agent_submit_plan_decision` `{decision}`（`approve`/`reject`/`revise`，revise 带 `guidance`）。
 4. 恢复门禁（kind=recovery，`recoveryWaiting=true`）→ `agent_submit_recovery_decision` `{decision}`（`retry`/`skip`/`takeover`/`change-approach`，takeover 与 change-approach 带 `guidance`；reason 已含失败摘要，判断不了就 `skip` 让流水线继续）。
-5. 应答后再次 `agent_wait_task` / `agent_get_status` 继续轮询，直到 `status` 变 `done`/`error`（同一挂起可能多次出现：每步都可能触发）。
+5. 应答后再次 `agent_wait_for_state`（推荐）或 `agent_get_status` 继续等，直到 `status` 进终态（`succeeded`/`partial`/`blocked`/`failed`/`cancelled`）（同一挂起可能多次出现：每步都可能触发）。
 6. 卡死/想中止 → `agent_cancel_task` `{agentId}`。
 > 说明：MCP 决策与前端弹窗**同源**（同一 Hub），UI 点「允许/跳过」和外部 Agent 调 `agent_submit_*` 效果一致、幂等。恢复门禁在 `get_status` 以 `recoveryWaiting=true` + `pending.kind='recovery'` 透出（2026-09-22 起支持）。
 
@@ -290,6 +311,53 @@ npm run squad:gate   # 同 gate
    ——内层 `tokio::spawn` 不继承 task_local，轨迹全落进 `run_id=""`；已修复并加了回归锚单测。
    同期新增事件 `agent-run-started`（携带 `run_id`），以及落库表 `agent_run` /
    `agent_run_asset_pin`（能力快照，digest 为 SHA-256 前 16 位）。
+
+#### 2026-12-03 起（M1 三项收口，外部驱动必读）
+
+1. **步骤终态由工具提交**：流水线只认 `native__submit_step_result`（`done`/`blocked`/`failed`
+   加 `evidence`，done 必须带可核验证据）。模型只用文字说"做完了"而没提交 → 该步记
+   `未提交步骤终态（native__submit_step_result）…`，整轮落 `partial`。它是引擎内部工具，
+   **不在 `tools/list` 里**（注册在 Agent 侧 `ToolRegistry`，MCP 工具数因此没变），
+   驱动方调不到它；只需要知道 **`partial` 现在有第三个来源："没提交"，不是"被拒"**。
+2. **取消与跳过分家**：`agent_cancel_task` 唤醒挂起审批给的是 `Cancelled`，不再是
+   "用户选了跳过这一步"。真机核对：挂审批卡时点停止 → 台账
+   `cancelled` / `user_cancel` / `error=NULL`，且**不再弹恢复卡**；
+   而 `decision:'skip'` 仍记 `…未获授权，本步骤已跳过` 并进降级清单（→ `partial`）。
+3. **自动跳过也记账**：`planAutoApproveMode:'never'` 下步骤重试耗尽会被自动跳过，
+   过去这两条分支不写降级原因，于是"每一步都没干成"的运行仍记 `succeeded/done`
+   ——无人值守恰恰推荐 `never`，等于台账在最没人盯的时刻说谎。现已补齐。
+4. **四档 `runMode` 的真实行为**（`gate.rs::decide` 矩阵，四档均已真机验）：
+
+| runMode | Read | WorkspaceWrite | OutsideWrite | External/Unknown | escalate(现场升档) |
+|---|---|---|---|---|---|
+| `plan_only` 只读规划 | 执行 | 拒绝 | 拒绝 | 拒绝 | 不必升（已经全拒） |
+| `controlled` 受控执行（缺省） | 执行 | 执行 | 问人 | 问人 | 问人 |
+| `workspace_auto` 工作区自治 | 执行 | 执行 | 执行 | 问人 | 问人 |
+| `full_access` 完全权限 | 执行 | 执行 | 执行 | 执行 | **恒不升档** |
+
+   另有一层**意图收紧**：分类器判定 `requires_approval` 或高风险时，比 controlled 更宽的档
+   会被收紧成 controlled（`runtime.rs`）。所以"给了 full_access 却仍弹卡"先去看日志
+   `模式由 … 收紧为 controlled`，别直接怀疑门禁。
+
+### 标准驱动循环（无人值守推荐形态）
+
+```text
+agent_ui_create(payload: runMode='workspace_auto', planAutoApproveMode='never',
+                llmId + llmConfig 必填)            → agent.id
+  → agent_run_task(agentId, prompt, workspace=绝对路径) → run_id
+  → agent_wait_for_state(run_id, timeout_ms)      # 一次阻塞，别轮询 agent_get_status
+      reason=state_changed → 读 detail.pending 应答（agent_submit_approval /
+                             agent_submit_plan_decision / agent_submit_recovery_decision）→ 再 wait
+      reason=terminal      → 核对 agent_get_status 的 status / endedReason / error
+      reason=gone          → 内存与台账都查不到，别再等
+  → agent_get_run_trace(run_id) 取 reply/thinking → agent_round_update 回填正文
+  → 判成功：status=='succeeded' && endedReason=='done'；partial 不是成功。
+```
+
+`agent_wait_task` 只认终态与审批挂起，覆盖不到"门禁之间切换"，新驱动一律用
+`agent_wait_for_state`。run 已不在内存注册表（App 重启过 / 别的进程跑的）时，
+两个工具都会回读 `agent_run` 表并带 `source:'ledger'`——此时 `pending` 恒为 null，
+**"查不到挂起"不等于"没有挂起"**。
 
 ### 流程 1.2：多模态与附件类用例（上下文传递验证，2026-09-26 补）
 > `agent_run_task` 的 `attachments` 参数：`[{type, dataUrl, name, mime?, size?, content?}]`。
@@ -467,7 +535,7 @@ node scripts/kb_driver.mjs
 
 ## 集成核对清单
 
-- [ ] `tools/list` 返回 98 个工具（引擎 16 + 发现 7 + UI 意图 54 + 服务器托管 6 + 小分队 14，与正文分层清单一致）。
+- [ ] `tools/list` 返回 99 个工具（前缀分布 agent 37 / kb 15 / squad 14 / skill 10 / memory 9 / plugin 8 / host 6，与正文分层一致；由 mcp-contract-check.mjs ① 自动比对源码注册数）。
 - [ ] 端口 18755 有监听；外部编程工具已成功连上该 MCP Server。
 - [ ] 绑定 KB 的 Agent 跑「kb_chunks 的 id 字段格式是什么？」→ trace events 出现 `native__kb_search`，reply 引用 KB。
 - [ ] `plugin_upsert` 编写插件后 `plugin_test` 返回 `ok:true`；前端插件列表可见。

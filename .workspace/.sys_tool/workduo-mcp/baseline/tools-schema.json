@@ -1,0 +1,2015 @@
+{
+  "_meta": {
+    "generated_at": "2026-12-03T04:28:10.738Z",
+    "tool_count": 99,
+    "registered_count_in_source": 99,
+    "source_file": "src-tauri/src/mcp_server.rs"
+  },
+  "tools": [
+    {
+      "name": "agent_cancel_task",
+      "description": "取消指定 Agent 的当前任务（best-effort：置位取消标志并唤醒审批/计划/恢复挂起，后台流水线尽快终止）。\n取消不可回退：已经执行掉的工具副作用（写文件、跑命令）不会撤销，本轮已推流的正文保留；台账记 status=cancelled / ended_reason=user_cancel，且**不进降级清单**——与 agent_submit_approval 的 decision=skip（那一步被跳过，整轮落 partial）是两回事。",
+      "inputSchema": {
+        "properties": {
+          "agentId": {
+            "description": "目标 Agent id（多任务并行时必填；省略则取唯一在跑任务）",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_get_run_history",
+      "description": "台账 D4：列出历史 run 的归档索引（agent_run_trace 落盘表）。\n按 session_id 或 agent_id 过滤（两者至少传一个），按 started_at 倒序，默认返回最近 20 条。\n每条含 run_id / started_at / finished_at / reply 首行摘要 / token 用量 / 事件数——用于「回放历史任务轨迹」时先选 run，再以 agent_get_run_trace 取完整时间线。",
+      "inputSchema": {
+        "properties": {
+          "agent_id": {
+            "description": "按智能体过滤",
+            "type": "string"
+          },
+          "limit": {
+            "description": "返回条数上限，默认 20，上限 100",
+            "type": "integer"
+          },
+          "session_id": {
+            "description": "按会话过滤（推荐，与 agent_session_create 返回的 id 对应）",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_get_run_logs",
+      "description": "增量读取 Rust 运行日志（workduo.log.YYYY-MM-DD），按游标/时间窗过滤。",
+      "inputSchema": {
+        "properties": {
+          "cursor": {
+            "description": "字节/行游标，传上次返回的 next_cursor",
+            "type": "integer"
+          },
+          "level": {
+            "description": "日志等级过滤（INFO/WARN/ERROR）",
+            "type": "string"
+          },
+          "limit": {
+            "description": "最大返回行数",
+            "type": "integer"
+          },
+          "since_ts": {
+            "description": "起始时间戳字符串",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_get_run_progress",
+      "description": "长任务进度观测（P2-1，2026-09-23）：外部驱动轮询这个而非干等。返回 {run_id, status, agentId, elapsedSec, budgetSec(默认 1800), step, totalSteps, stepTitle, lastTool}。\nstatus 用台账词汇：`running` | `succeeded` | `partial` | `blocked` | `failed` | `cancelled`（台账未落上时退回内存态 `done`|`error`；run 完全查不到时 `unknown`）——`partial` 表示有步骤被跳过或没提交终态，不是成功。\nstep/totalSteps 来自规划事件（未规划或 SIMPLE_CHAT 为 0/0）；lastTool=最近一次工具调用名；elapsedSec 逼近 budgetSec 即将进入预算软窗口（最后 30s 停止发起新步骤、优雅收尾）。",
+      "inputSchema": {
+        "properties": {
+          "run_id": {
+            "description": "run_task_ex 返回的运行 id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_get_run_trace",
+      "description": "自测闭环专用：取出指定 run 的完整执行轨迹（事件流缓冲）。\n返回体为 {\"run_id\":..., \"trace\":{events,thinking,reply,counts}} 包裹结构（取字段须先剥 trace 层，如 r.trace.reply）。\n与 agent_get_run_logs（仅 Rust tracing 日志）互补：本工具返回 events（plan/step/tool/intent/status/task_done 等结构化事件）、thinking（累计思考过程）、reply（累计正文回复）、counts（各维度计数）。\n用途：判断「整链哪里断」——例如 events 里有没有 plan_generated、step 卡在哪、thinking 是否出现、reply 是否为空。\n#8 per-run：必须传 run_id（由 run_task_ex 返回的 run_id），按 run 取独立桶，并发 run 互不串台；不传则取空桶。须在 wait_task 返回 done 后调用，且须用启动该 run 的同一 run_id。\n台账 D4：内存桶 miss（App 重启 / 超出 128 上限淘汰）时自动回退查落盘归档（agent_run_trace）——同一工具即可回放历史 run 的完整轨迹。",
+      "inputSchema": {
+        "properties": {
+          "run_id": {
+            "description": "run_task_ex 返回的运行 id；不传则返回空轨迹桶",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_get_status",
+      "description": "查询 run_id 的当前状态（含审批/恢复挂起详情）。返回 AgentStatusDetail：status(running | succeeded | partial | blocked | failed | cancelled；台账未落上时退回 done|error|cancelled) / endedReason(done | completed_with_skips | user_cancel | orphaned | …) / error（partial 时的降级原因原文，点名是哪一步打折） / agentId / waitingApproval / recoveryWaiting / pending / source。pending 三形态：{kind:'tool',request}（调 agent_submit_approval）、{kind:'plan',goal,stepCount}（调 agent_submit_plan_decision）、{kind:'recovery',request:{step,title,reason,summary,tier,…}}（调 agent_submit_recovery_decision）。source='memory' 表示读的是在跑任务的现场（挂起详情可用）；source='ledger' 表示这条 run 已不在内存注册表（App 重启过 / 别的进程跑的），此时**只报台账三样，pending 恒为 null**——查不到挂起不等于没有挂起。run_id 两边都查不到才报 run_id 不存在。**判成功要看 status=='succeeded' 且 endedReason=='done'**；`partial` 表示有步骤被跳过或没提交终态，不是成功。等状态变化请用 agent_wait_for_state，别轮询本工具。必填是 run_id（不是 agentId）。",
+      "inputSchema": {
+        "properties": {
+          "run_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_list_kbs",
+      "description": "【模块发现】读取 knowledge_base，列出全部知识库。返回 id/identifier/name/description/scenario/file_count。\n用途：为 agent_ui_create 的 kbIds 选值（数组，无上限）；绑定后智能体获得 native__kb_search 检索能力。合同/文档类智能体应优先绑定相关语料库。返回 {rows:[...], count}。",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_list_mcp_tools",
+      "description": "【模块发现】给定 mcp_id，读取 mcp_tool_definition 返回该服务下全部工具（id/tool_code/display_name/description/is_active）。\n用途：从返回工具里挑相关工具，把 {mcpId: <mcp_id>, toolId: <工具 id>} 放进 agent_ui_create 的 mcpTools 数组（总工具数≤10）。",
+      "inputSchema": {
+        "properties": {
+          "mcp_id": {
+            "description": "来自 agent_list_mcps 的 MCP 服务 id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "mcp_id"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_list_mcps",
+      "description": "【模块发现】读取 mcp_info，列出全部已接入 MCP 服务。返回 id/alias_name/mcp_name/protocol_type/status/is_active/scenario/description。\n用途：先在此找到目标 MCP 服务的 id，再调用 agent_list_mcp_tools 取其工具。agent_ui_create 的 mcpTools 以工具为最小单元 {mcpId, toolId}，服务数≤3。返回 {rows:[...], count}。",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_list_models",
+      "description": "【模块发现】读取 workduo.db.models，列出全部可用模型。返回每行含 id/name/model_name/provider/category/enabled/tool_calls/description/config。\n用途：为 agent_ui_create 的 llmId/ttsId/sttId 选值。category∈{text,multimodal,tts,stt,embedding,rerank,image}；大脑(llmId)必须选 category∈{text,multimodal} 且 enabled=1 的模型；需工具调用的智能体优先选 tool_calls=1 的模型。category=image（图片生成）模型不作大脑：存在 enabled=1 的 image 模型时引擎自动注册 native__generate_image 工具，全体智能体经该工具生图（全局取最新启用的 image 模型）。\n⚠️ config 字段=该模型的「默认参数副本」（JSON 字符串，内容即其所属 category 对应的参数对象，如 multimodal 模型 config 为温度/TopP/maxTokens/visionDetail 等）。**选中某模型后，必须把 config 解析成对象、原样作为 llmConfig（或 ttsConfig/sttConfig）写入**——这等价于 UI 步骤2「选中模型自动复制默认参数」行为；若留空 llmConfig，等价于用户从未点开参数卡，模型将以无参方式调用，属漏配。返回 {rows:[...], count}。",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_list_plugins",
+      "description": "【模块发现】读取 user_plugin_tool，列出全部本地插件（FaaS）。返回 id/name/identifier/description/runtime/enabled/scenario。\n用途：为 agent_ui_create 的 pluginIds 选值（数组，≤10）。返回 {rows:[...], count}。",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_list_scenarios",
+      "description": "【模块发现】读取 scenario_category（默认 scope='AGENT'），列出智能体场景分类 {id,scope,value,label}。\n用途：为 agent_ui_create 的 scenario 字段选 value（如 office-efficiency / data-analysis / dev-programming）。",
+      "inputSchema": {
+        "properties": {
+          "scope": {
+            "description": "场景域，默认 AGENT；可选 MCP/SKILL/KB",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_list_skills",
+      "description": "【模块发现】读取 skill_info，列出全部可用技能。返回 id/identifier/name/description/scenario/status/tags。\n用途：为 agent_ui_create 的 skillIds 选值（数组，≤3）。优先选 status=1、description 与任务语义匹配的技能。返回 {rows:[...], count}。",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_project_ensure",
+      "description": "确保工程档案存在（幂等，与工程页同款真实 handler）：按规范化 root_path 单例——命中复用，否则自动建档（默认取叶目录名）。\n返回工程记录（id/name/rootPath...）。\n用途：**创建会话前先建工程，再把 projectId 传给 agent_session_create**——绑定工程后，会话滚动压缩摘要才会落盘到 `.wd_mem/sessions/{id}.summary.md`（文件轨），否则仅存 DB 轨。",
+      "inputSchema": {
+        "properties": {
+          "rootPath": {
+            "description": "工程根目录的绝对路径",
+            "type": "string"
+          }
+        },
+        "required": [
+          "rootPath"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_project_list",
+      "description": "列出全部工程档案（id/name/rootPath/isPinned/isArchived/lastActiveAt）。",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_round_create",
+      "description": "经前端真实 handler 追加一轮（与对话页点「发送」时同款）：appendRound({sessionId, llmCode?, roundIndex, userQuestion, startTime?})。\n返回新建 round（含 id）。run_task 的 roundId 必须传此 id，后端才会在终态回填 agent_conversation_round 的 raw_messages_json，且本工具链再经 agent_round_update 回填 thinking_content/assistant_answer 供 UI 展示。\n入参：payload={ sessionId(必填), llmCode(可选, Agent 的 llmId), roundIndex(必填, 从0自增), userQuestion(可选, 本次提问文本), startTime(可选) }。",
+      "inputSchema": {
+        "properties": {
+          "payload": {
+            "description": "{sessionId,llmCode?,roundIndex,userQuestion?,startTime?}",
+            "type": "object"
+          }
+        },
+        "required": [
+          "payload"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_round_list",
+      "description": "经前端真实 handler 列出某会话的全部轮次（按 round_index 升序）。",
+      "inputSchema": {
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sessionId"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_round_update",
+      "description": "经前端真实 handler 回填一轮结果（与对话页流式结束后同款）：updateRound(roundId, patch)。\n必做：run_task 完成后，把 agent_get_run_trace 取到的 reply/thinking 回填，使 UI 会话历史可见本次问答；否则 round 行 assistant_answer/thinking_content 为空，UI 抽查不到正文。\n入参：payload={ roundId(必填), patch(可选, 字段含 assistantAnswer/thinkingContent/toolCallsSummary/planStepsSummary/segments/inputTokens/outputTokens/endTime) }。",
+      "inputSchema": {
+        "properties": {
+          "payload": {
+            "description": "{roundId,patch?}",
+            "type": "object"
+          }
+        },
+        "required": [
+          "payload"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_run_task",
+      "description": "运行一个 Agent 任务，返回 run_id（复用 run_task_ex，含 run_registry 记录）。\n【入参契约】字段名必须 camelCase，与 Rust `RunAgentTaskInput(#[serde(rename_all=\"camelCase\")]` 一致：agentId(必填) / prompt(必填) / workspace(可选, 工作区路径) / sessionId(可选, 会话 id) / roundId(可选, 轮次 id) / attachments / planOverride / preCompleted / initialContext / disabledSkillIds / disabledMcpIds / disabledMcpToolIds / enabledSkillIds / enabledMcpIds / disabledPluginIds / enabledPluginIds / expectedArtifacts。\n【自由会话 vs 任务会话】不传 workspace/sessionId/roundId = 自由会话（无产物持久化，仅事件流+轨迹缓冲）；传入 workspace 且前端已建 sessionId+roundId = 任务会话（run_task 终态仅自动回填 raw_messages_json）。\n【必做-结果回填】任务会话在 wait_task 终态后，必须取 agent_get_run_trace 的 reply/thinking 经 agent_round_update 回填 assistantAnswer/thinkingContent——否则 agent_conversation_round 的正文列为空，UI 会话历史抽查不到本次问答（2026-09-20 实锤）。\n【注意】get_run_logs 只回 Rust tracing 日志（不含思考/轨迹/正文）；完整轨迹请用 agent_get_run_trace（事件流缓冲，含 thinking/reply/plan/steps）。",
+      "inputSchema": {
+        "properties": {
+          "agentId": {
+            "description": "目标 Agent id",
+            "type": "string"
+          },
+          "attachments": {
+            "description": "多模态附件 {type,dataUrl,name}",
+            "type": "array"
+          },
+          "disabledMcpIds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "disabledMcpToolIds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "disabledPluginIds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "disabledSkillIds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "enabledMcpIds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "enabledPluginIds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "enabledSkillIds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "expectedArtifacts": {
+            "description": "P2-2 期望产物清单（相对工作空间路径）——非空且绑定 workspace 时注入系统提示做收尾核对（文件名逐字一致、缺一不可）；修复「做了活但不落盘最终产物」",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "initialContext": {
+            "description": "分支重跑：head 步骤摘要",
+            "type": "string"
+          },
+          "planOverride": {
+            "description": "分支重跑：完整计划 DAG",
+            "type": "object"
+          },
+          "preCompleted": {
+            "description": "分支重跑：已完成 head 步骤 task_id",
+            "type": "array"
+          },
+          "prompt": {
+            "description": "任务提示词",
+            "type": "string"
+          },
+          "roundId": {
+            "description": "轮次 id（任务会话必填）",
+            "type": "string"
+          },
+          "sessionId": {
+            "description": "会话 id（任务会话必填）",
+            "type": "string"
+          },
+          "workspace": {
+            "description": "工作区（可选）",
+            "type": "string"
+          }
+        },
+        "required": [
+          "agentId",
+          "prompt"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_server_bind",
+      "description": "【服务器·绑定】把服务器绑定到智能体（agent_server_ref 先删后插；serverIds 第一个为 primary/默认 Host；空数组=全部解绑）。绑定后该 Agent 注册 12 个 host__* 工具（终端命令/SFTP 文件同步，走 HostAuthz 独立授权域，与本机审批边界互不影响）；未绑定时工具不注册。返回该 Agent 当前绑定清单（serverId/role/name/host/port/loginUser）。",
+      "inputSchema": {
+        "properties": {
+          "agentId": {
+            "type": "string"
+          },
+          "serverIds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "agentId",
+          "serverIds"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_session_compact_status",
+      "description": "会话滚动压缩状态 + 成本观测（全量扩展轮补口）：返回 {totalTurns, summaryRoundCount, pendingUncompacted, triggerThreshold(5), willTriggerNext, summaryChars, tokens{prompt,completion,tools}, projectBound}。\npendingUncompacted 达到 5 时后台压缩触发（滚动合并旧轮次进 summary）；projectBound=false 时 .wd_mem/sessions 文件轨不落盘（仅 DB 轨）。\n用途：上下文压缩测试的可观测口；agent_get_run_trace.counts 亦新增 prompt_tokens/completion_tokens。",
+      "inputSchema": {
+        "properties": {
+          "sessionId": {
+            "description": "会话 id（agent_session_create 返回）",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sessionId"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_session_create",
+      "description": "经前端真实 handler 创建智能体会话（与对话页「新建对话」同款）：createSession(agentIdentifier, sessionName?, {projectId?})。\n返回新建 session（含 id/sessionName/agentCode/status='RUNNING'/from_site='DEBUG_CHAT' 等）。\n用途：在跑任务前先建会话，使 run_task 带上 sessionId，跑完历史可经 UI 会话列表抽查。\n入参：payload={ agentIdentifier(必填, Agent 的 identifier), sessionName(可选), projectId(可选, 绑工程) }。",
+      "inputSchema": {
+        "properties": {
+          "payload": {
+            "description": "{agentIdentifier,sessionName?,projectId?}",
+            "type": "object"
+          }
+        },
+        "required": [
+          "payload"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_session_get",
+      "description": "经前端真实 handler 按 id 查询单个会话。",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_session_list",
+      "description": "经前端真实 handler 列出某 Agent 的全部会话（按置顶+更新时间倒序）。",
+      "inputSchema": {
+        "properties": {
+          "agentIdentifier": {
+            "description": "Agent identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "agentIdentifier"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_session_update",
+      "description": "经前端真实 handler 更新会话状态（与对话页结束同款）：updateSession(id, patch)。\n用途：run_task 完成后把会话状态置为 'COMPLETED'（或出错置 'ERROR'）并写 endTime，UI 会话列表才显示「已完成」。\n入参：payload={ id(必填), patch(可选, 字段含 status/endTime/summary/errorMessage 等) }。",
+      "inputSchema": {
+        "properties": {
+          "payload": {
+            "description": "{id,patch?}",
+            "type": "object"
+          }
+        },
+        "required": [
+          "payload"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_snapshot_list",
+      "description": "工作空间快照列举（D' 产物回滚，2026-09-24）：每次 run_task 前引擎自动对工作空间业务文件做快照（排除 .wd_mem 等内部结构），每 agent 保留最近 5 份。返回 {ok, count, snapshots:[{stamp, path, files}]}。用途：任务产物写坏/需要回退时，先用本工具查可用快照，再调 agent_snapshot_rollback。",
+      "inputSchema": {
+        "properties": {
+          "agentId": {
+            "description": "智能体 id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "agentId"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_snapshot_rollback",
+      "description": "工作空间回滚到指定快照（D' 产物回滚，2026-09-24）：清空工作空间业务文件并从快照恢复（.wd_mem 等内部结构保留）。回滚前引擎自动对当前状态再做一次安全快照（回滚可撤销）。配合 agent_snapshot_list 使用。\n⚠️ 会覆盖工作空间当前业务文件——先确认当前无未保存的有价值改动。",
+      "inputSchema": {
+        "properties": {
+          "agentId": {
+            "description": "智能体 id",
+            "type": "string"
+          },
+          "stamp": {
+            "description": "快照时间戳（agent_snapshot_list 返回）",
+            "type": "string"
+          },
+          "workspace": {
+            "description": "工作空间根目录绝对路径",
+            "type": "string"
+          }
+        },
+        "required": [
+          "agentId",
+          "stamp",
+          "workspace"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_submit_approval",
+      "description": "回传高危工具审批决策（对应前端审批弹窗，同源语义）。将 tasks 从审批挂起中唤醒。",
+      "inputSchema": {
+        "properties": {
+          "agentId": {
+            "description": "目标 Agent id（多任务并行时必填，路由到对应挂起审批；省略则取唯一在跑任务）",
+            "type": "string"
+          },
+          "approvalId": {
+            "description": "审批 id（来自 agent_get_status 返回的 pending.request.approvalId）",
+            "type": "string"
+          },
+          "decision": {
+            "description": "approve=授权执行 / skip=跳过本次调用 / takeover=授权+注入补充指示",
+            "enum": [
+              "approve",
+              "skip",
+              "takeover"
+            ],
+            "type": "string"
+          },
+          "grantKey": {
+            "description": "策略授权 key（与 pending.request.grantKey 配对；remember=true 时必带）",
+            "type": "string"
+          },
+          "guidance": {
+            "description": "takeover 时的补充指示（可空，空等价于 approve）",
+            "type": "string"
+          },
+          "remember": {
+            "description": "**仅 host 域有效**：记住该服务器授权（本任务内同操作不再询问），默认 false。本地工具审批已无记住机制（M1-3③ 第4步撤销：过去的键是信号粒度、不含参数，批准一次等于放过整类操作），本地卡的 grantKey 恒为 null，传 remember 不产生任何效果。",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "approvalId",
+          "decision"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_submit_plan_decision",
+      "description": "回传计划审批门禁决策（对应前端「计划确认」弹窗，同源语义）。复合任务规划完成后、执行前挂起等待。",
+      "inputSchema": {
+        "properties": {
+          "agentId": {
+            "description": "目标 Agent id（多任务并行时必填；省略则取唯一在跑任务）",
+            "type": "string"
+          },
+          "decision": {
+            "description": "approve=按原计划执行 / reject=整体放弃 / revise=回灌修改意见重新规划",
+            "enum": [
+              "approve",
+              "reject",
+              "revise"
+            ],
+            "type": "string"
+          },
+          "guidance": {
+            "description": "revise 时的修改意见（可空，空等价于 approve）",
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_submit_recovery_decision",
+      "description": "回传步骤级恢复决策（对应前端「恢复面板」，同源语义）。子任务失败且自动重试耗尽后挂起等待：get_status 出现 pending.kind='recovery'（recoveryWaiting=true）时调用本工具放行，否则 run 永久卡在恢复门禁。",
+      "inputSchema": {
+        "properties": {
+          "agentId": {
+            "description": "目标 Agent id（多任务并行时必填；省略则取唯一在跑任务）",
+            "type": "string"
+          },
+          "decision": {
+            "description": "retry=重跑该步 / skip=标记跳过并继续后续步骤 / takeover=携带补充指示引导式重试 / change-approach=回灌新方案重规划",
+            "enum": [
+              "retry",
+              "skip",
+              "takeover",
+              "change-approach"
+            ],
+            "type": "string"
+          },
+          "guidance": {
+            "description": "takeover / change-approach 时的补充指示（可空，空等价于各自默认回灌诊断重试）",
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_sweep_orphan_rounds",
+      "description": "孤儿轮次按需清扫（2026-09-23）：并发/取消/崩溃可能遗留 end_time IS NULL 的「进行中」轮次（UI 永远显示进行中）。此前仅 App 启动时清扫，本工具补按需入口——返回 {ok, swept}（本次标记终态的轮次数）。\n用途：自测驱动在并发/取消后调用本工具，再核对无残留「进行中」轮次，断言「不残留孤儿」。\n代价：只把 end_time IS NULL 的轮次标记成终态（改展示态与统计），不动问答正文与产物；标记后无法还原成「进行中」。",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_ui_create",
+      "description": "经前端真实 handler 创建 Agent（完整 Tauri2 全流程：前端校验→mapper SQL→tauri-plugin-sql→SQLite）。\n【智能体装配指引】给定一句话需求（如『合同审计助手』），应先依次调用 agent_list_models / agent_list_mcps / agent_list_mcp_tools / agent_list_skills / agent_list_plugins / agent_list_kbs / agent_list_scenarios 拿到真实可选集，再智能判断后组装 payload。\n【payload = AgentUpsertInput 字段】\n- name(必填) 智能体名；identifier(必填, 须匹配 ^[a-zA-Z0-9_-]+$) 唯一标识；scenario 场景 value（来自 agent_list_scenarios 的 value）；description 描述；systemPrompt 人设与指令(markdown)；welcomeMessage 欢迎语。\n- llmId(必填) 大脑模型 id（来自 agent_list_models，category∈{text,multimodal} 且 enabled=1）；llmConfig 可选参数副本(JSON)；ttsId/sttId 可选（嘴巴/耳朵，category 分别为 tts/stt）。\n- mcpTools: 数组，元素 {mcpId, toolId}，toolId 来自 agent_list_mcp_tools（服务数≤3、工具总数≤10）。\n- skillIds: 技能 id 数组（≤3，来自 agent_list_skills）。\n- pluginIds: 本地插件 id 数组（≤10，来自 agent_list_plugins）。\n- kbIds: 知识库 id 数组（无上限，来自 agent_list_kbs）。\n- runMode: **决定要不要弹卡的唯一开关**，'plan_only'(只读规划，除只读外一律拒绝) | 'controlled'(受控执行，缺省/无法识别都落这档) | 'workspace_auto'(工作区自治) | 'full_access'(完全权限)。判据 = 运行模式 × 工具副作用档位（见 gate.rs decide），不是扫文本关键词。\n- isActive 默认 true；autoToolExecMode 默认 false；allowSandbox 默认 true；memoryMode 默认 'off'('off'|'active'|'forced')；planAutoApproveMode 默认 'always'，语义：'always'=每次计划都人工确认（最严格）/ 'sensitive'=仅含敏感操作的计划需确认 / 'never'=计划自动放行全自动执行（外部无人值守驱动推荐；高危工具审批与恢复门禁仍独立生效）。\n【选值启发-合同/文档审计类】大脑优先选 tool_calls=1 的强推理模型；MCP 选文件/文档类并挑 read/write/search/extract 工具；Skill 选文档分析/法律类；KB 绑定合同语料库；scenario 选 'office-efficiency' 或 'data-analysis'。\n【必做-步骤2模型参数副本】选中 llmId 后，必须取 agent_list_models 返回的对应行 config（JSON 字符串），解析为对象后原样写入 llmConfig；ttsId/sttId 同理写入 ttsConfig/sttConfig。漏写 llmConfig 等价于 UI 未展开参数卡，模型无参调用，属漏配。\n【必做-行为策略字段】isActive/runMode/allowSandbox/memoryMode/planAutoApproveMode 必须在 payload 中**显式赋值**，不要省略（省略会落到 upsertAgent 的兜底默认，可能与 UI 向导默认值不一致：UI 向导默认 allowSandbox=true，而 upsertAgent 默认 false）。外部无人值守驱动建议：isActive=true、runMode='workspace_auto'（工作区内的写与命令自己干，出网/远程仍要点头）或 'full_access'（全放行只留痕）、allowSandbox=true、memoryMode='off'、planAutoApproveMode='never'（否则每轮复合任务都会卡计划门禁等确认）。\n注意 `autoToolExecMode` 已无消费者（v43 起由 runMode 取代，schema 迁移已把旧布尔为 1 的角色回填成 workspace_auto），传它不产生任何效果；照旧只传 autoToolExecMode=true 装配出来的 Agent 仍落在默认档 controlled。\n【必做-MCP 工具选择】凡 mcpTools 挂载了 MCP 服务，必须再经 agent_list_mcp_tools(mcp_id) 选出具体工具，以 {mcpId, toolId} 写入 mcpTools（服务≤3、工具≤10），不能只挂服务不勾工具。",
+      "inputSchema": {
+        "properties": {
+          "payload": {
+            "description": "AgentUpsertInput 字段（装配规则见 description）",
+            "type": "object"
+          }
+        },
+        "required": [
+          "payload"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_ui_delete",
+      "description": "经前端真实 handler 删除 Agent。\n不可逆：删 agent_info 行并级联清 agent_mcp_ref / agent_skill_ref / agent_plugin_ref / agent_kb_ref 四类绑定；**不删**历史会话、轮次与运行台账（它们保留但成为无主记录）。只想临时停用请改 isActive=false。",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_ui_get",
+      "description": "经前端真实 handler 查询单个 Agent。",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_ui_list",
+      "description": "经前端真实 handler 列出全部 Agent（精简字段，供核对）。",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_ui_update",
+      "description": "经前端真实 handler 更新 Agent（同 upsertAgent 入口，payload 必须含已存在 Agent 的 id）。装配规则与 agent_ui_create 的 description 一致：先调用各 agent_list_* 工具取真实可选集，再组装 payload。",
+      "inputSchema": {
+        "properties": {
+          "payload": {
+            "description": "AgentUpsertInput 字段（须含 id）",
+            "type": "object"
+          }
+        },
+        "required": [
+          "payload"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_wait_for_state",
+      "description": "阻塞等待 run_id 的**状态签名变化**（闸换了没有、换成哪一道）、进入终态，或超时。返回 `{changed, reason(terminal|state_changed|timeout|gone), elapsed_ms, before, after, detail}`，detail 就是 agent_get_status 的完整返回体（含 pending.kind / approvalId / tier）。用途：驱动长任务时用它取代轮询 agent_get_status——审批门禁、计划门禁、恢复门禁之间的每一次切换都会立刻拿到，不用自己每 20 秒解析一遍。读的是与 agent_get_status 同一个函数，不引入第二套状态源；run 已不在内存注册表时回读台账（detail.source='ledger'）。内存与台账都查不到才按 reason=gone 返回而不是报错。",
+      "inputSchema": {
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "timeout_ms": {
+            "description": "默认 180000（3 分钟）。要等过审批 300s + 恢复 900s 整条链就传 1500000",
+            "type": "number"
+          }
+        },
+        "required": [
+          "run_id"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_wait_task",
+      "description": "轮询等待 run_id 进入终态；但若任务卡在人工审批，立即带 interrupted=true 返回（而非空转超时），让外部 Agent 去提交审批决策。传 timeout_ms 控制上限。终态词汇与 agent_get_status 同源（`succeeded`|`partial`|`blocked`|`failed`|`cancelled`，台账未落上时退回 `done`|`error`）——**`partial` 也是终态**，别等它变成 done。返回体同 AgentStatusDetail（含 endedReason/error/source）。",
+      "inputSchema": {
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "timeout_ms": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "run_id"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "kb_add_file",
+      "description": "【KB·新增文件】在知识库内写一段文本内容（如新建 Markdown），并自动 refreshAssets 触发增量索引同步（新增/变化资产 fire-and-forget 调 kb_sync_asset）。\n入参：kbId(必填) / relPath(必填,相对根目录路径如 docs/a.md) / content(必填,文本)。返回刷新后的 {ok,fileCount,fileSize}。",
+      "inputSchema": {
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "kbId": {
+            "type": "string"
+          },
+          "relPath": {
+            "description": "相对知识库根目录路径，如 docs/a.md",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kbId",
+          "relPath",
+          "content"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "kb_add_tag",
+      "description": "【KB·打标签·增】给指定资产（文件）追加一个标签（写入 knowledge_asset.meta_data.tags 数组；已存在则幂等忽略）。\n入参：kbId(必填) / assetId(必填,目标文件资产 id) / tag(必填,标签文本,自动 trim)。返回 {ok,existed,tags}（tags=操作后完整标签数组）。标签读取可经 kb_list_assets 的 metaData.tags。",
+      "inputSchema": {
+        "properties": {
+          "assetId": {
+            "description": "目标文件资产 id（kb_list_assets 取）",
+            "type": "string"
+          },
+          "kbId": {
+            "description": "知识库 id",
+            "type": "string"
+          },
+          "tag": {
+            "description": "标签文本",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kbId",
+          "assetId",
+          "tag"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "kb_create",
+      "description": "【KB·创建】新建知识库：建物理目录 + 写 knowledge_base 行 + 扫描初始资产。\n【字段】identifier(必填,唯一 slug,同时是磁盘目录名) / name(必填) / description(可选) / logo(可选) / scenario(可选场景 value)。",
+      "inputSchema": {
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "identifier": {
+            "type": "string"
+          },
+          "logo": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "scenario": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "identifier",
+          "name"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "kb_create_folder",
+      "description": "【KB·建文件夹】在知识库内新建文件夹（仅落盘，不写库、不触发索引）。",
+      "inputSchema": {
+        "properties": {
+          "kbId": {
+            "type": "string"
+          },
+          "relPath": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kbId",
+          "relPath"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "kb_delete",
+      "description": "【KB·删除】删除知识库：级联清理 LanceDB 向量段 + 删 knowledge_asset 行 + 删 knowledge_base 行 + 删物理目录。\n⚠️ 真实不可逆删除，请显式传入 id，谨慎使用；测试数据清理请故意、显式进行，以便人工抽查留痕。",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "kb_get",
+      "description": "【KB·查】按 id 查询单个知识库（含派生 path）。",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "kb_get_tags",
+      "description": "【KB·打标签·查】读取指定资产（文件）当前的全部标签（解析 knowledge_asset.meta_data.tags 数组）。\n入参：kbId(必填) / assetId(必填,目标文件资产 id)。返回 {assetId,tags}（tags=该文件标签字符串数组）。Agent 判读/检索某文件主题时用。",
+      "inputSchema": {
+        "properties": {
+          "assetId": {
+            "description": "目标文件资产 id（kb_list_assets 取）",
+            "type": "string"
+          },
+          "kbId": {
+            "description": "知识库 id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kbId",
+          "assetId"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "kb_import_file",
+      "description": "【KB·导入文件】向知识库导入二进制文件（落盘 + 触发索引）。content 以 base64 编码传入。\n入参：kbId(必填) / relPath(必填) / base64(必填)。返回刷新后的 {ok,fileCount,fileSize}。\n代价：同 relPath 再导入会**覆盖**旧文件并重建该资产索引（旧向量作废）；base64 内容会经会话记录传输，别用它传机密文件。",
+      "inputSchema": {
+        "properties": {
+          "base64": {
+            "description": "文件字节的 base64",
+            "type": "string"
+          },
+          "kbId": {
+            "type": "string"
+          },
+          "relPath": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kbId",
+          "relPath",
+          "base64"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "kb_list",
+      "description": "【KB·发现】列出全部知识库（knowledge_base）。返回 id/identifier/name/description/scenario/file_count。\n用途：为 agent_ui_create 的 kbIds 选值（数组，无上限）；绑定后智能体获得 native__kb_search 检索能力。",
+      "inputSchema": {
+        "properties": {
+          "scenarioFilter": {
+            "description": "场景 key（可选）",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "name": "kb_list_assets",
+      "description": "【KB·资产】列出某知识库全部资产（knowledge_asset）：id/name/type/fileExt/fileSize/filePath/digest/indexedAt。",
+      "inputSchema": {
+        "properties": {
+          "kbId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kbId"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "kb_rebuild_index",
+      "description": "【KB·重建索引】全量重建知识库向量索引（异步 spawn，含重入单飞保护；逐资产 force 重切重嵌）。返回 spawn 受理结果 {started,reason?}。进度经 Tauri 事件 agent-kb-index-progress 推送。\n代价：全量重切重嵌，吃嵌入算力与时间，重建期间检索结果可能不完整；受理后的批次不可中断（重入有单飞保护，重复调用返回 started=false）。",
+      "inputSchema": {
+        "properties": {
+          "kbId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kbId"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "kb_remove_file",
+      "description": "【KB·移除文件】删除知识库内文件/目录：删磁盘条目 + deleteAssetsUnderPath 清库 + 对每个资产 fireKbRemoveAsset 同步删除 LanceDB 向量段（按 kb_id='..' AND asset_id='..' 谓词）。\n⚠️ 会同步删除已索引向量，请确认后操作。",
+      "inputSchema": {
+        "properties": {
+          "kbId": {
+            "type": "string"
+          },
+          "relPath": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kbId",
+          "relPath"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "kb_remove_tag",
+      "description": "【KB·打标签·删】从指定资产移除一个标签（从 meta_data.tags 过滤掉）。\n入参：kbId(必填) / assetId(必填) / tag(必填)。返回 {ok,removed,tags}。\n只改该资产的 meta_data.tags（可用 kb_add_tag 加回来），不动正文、文件与向量索引。",
+      "inputSchema": {
+        "properties": {
+          "assetId": {
+            "type": "string"
+          },
+          "kbId": {
+            "type": "string"
+          },
+          "tag": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kbId",
+          "assetId",
+          "tag"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "kb_rename_tag",
+      "description": "【KB·打标签·改】在指定资产内把某标签改名（保持原顺序）。\n入参：kbId(必填) / assetId(必填) / from(必填,原标签) / to(必填,新标签)。返回 {ok,renamed,tags}。",
+      "inputSchema": {
+        "properties": {
+          "assetId": {
+            "type": "string"
+          },
+          "from": {
+            "description": "原标签文本",
+            "type": "string"
+          },
+          "kbId": {
+            "type": "string"
+          },
+          "to": {
+            "description": "新标签文本",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kbId",
+          "assetId",
+          "from",
+          "to"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "kb_update",
+      "description": "【KB·编辑】更新知识库元数据（名称/简介/Logo/场景/唯一标识）；identifier 变化会同步重命名物理目录。",
+      "inputSchema": {
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "identifier": {
+            "type": "string"
+          },
+          "logo": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "scenario": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "memory_anchor",
+      "description": "【记忆·锚定/自编写】新增或更新一条记忆（UPSERT，同 agentId+key 存在则更新 content/category 保留 refCount）。\n入参（即 AnchorMemoryInput）：agentId(可选) / sessionId(可选) / key(必填,短标题) / content(必填,记忆正文) / category(可选,默认 'other'，切勿留空依赖 SQL 默认 'general') / anchored(可选,默认 true)。",
+      "inputSchema": {
+        "properties": {
+          "agentId": {
+            "type": "string"
+          },
+          "anchored": {
+            "type": "boolean"
+          },
+          "category": {
+            "description": "decision/code_pattern/user_pref/architecture/fix/other，默认 other",
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "sessionId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "content"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "memory_confirm_candidate",
+      "description": "【记忆·采纳候选】采纳一条蒸馏候选（过 M0 护栏+去噪后转入 agent_memories，候选置 confirmed）。",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "memory_delete",
+      "description": "【记忆·删除】删除一条记忆（DELETE agent_memories 级联清事件 + 删 LanceDB 向量）。\n⚠️ 真实不可逆删除，请显式传入 id，谨慎使用；测试数据清理请故意、显式进行，以便人工抽查留痕。",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "memory_heatmap",
+      "description": "【记忆·热力图】按日聚合召回次数（agent_memory_events），返回 HeatmapPoint[]{date,count}。",
+      "inputSchema": {
+        "properties": {
+          "agentId": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "name": "memory_list",
+      "description": "【记忆·列】列出记忆宫殿全部记忆（agent_memories，全局视图；分类/关键词过滤在 UI 端做，这里透传 agentId/category/query 给后端）。返回 MemoryItem[]{id,agentId,sessionId,key,content,category,refCount,anchored,lastRecalledAt,createdAt,updatedAt}。",
+      "inputSchema": {
+        "properties": {
+          "agentId": {
+            "description": "归属智能体 id（可选，NULL=全局）",
+            "type": "string"
+          },
+          "category": {
+            "description": "分类枚举 decision/code_pattern/user_pref/architecture/fix/other",
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "name": "memory_list_candidates",
+      "description": "【记忆·蒸馏候选】列出待确认蒸馏候选（agent_memory_candidates status='pending'）。",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    {
+      "name": "memory_recall",
+      "description": "【记忆·召回】手动召回一次（refCount+1、写 recall 事件、emit agent-memory-recalled）。返回更新后的 MemoryItem。",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "memory_reject_candidate",
+      "description": "【记忆·忽略候选】忽略一条蒸馏候选（候选置 rejected）。",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "memory_update",
+      "description": "【记忆·编辑】更新某条记忆（仅更新非空字段，key/content 变更后重算向量）。",
+      "inputSchema": {
+        "properties": {
+          "category": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "plugin_delete",
+      "description": "【插件·删】真实删除插件（级联清理 agent_plugin_ref；run_log 由 Rust 侧按需清理）。\n⚠️ 为真实不可逆删除，请显式传入 id，谨慎使用；测试数据清理请故意、显式进行，以便人工抽查留痕。",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "plugin_extract_meta",
+      "description": "【插件·解析】从脚本头注释解析元数据（name/description/dependencies/parameters→JSON Schema），不落库。用于自编写时先校验/预览元数据。",
+      "inputSchema": {
+        "properties": {
+          "runtime": {
+            "enum": [
+              "python",
+              "bun"
+            ],
+            "type": "string"
+          },
+          "script": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "runtime",
+          "script"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "plugin_get",
+      "description": "【插件·查】按 id 查询单个插件（含 scriptContent 完整脚本）。",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "plugin_list",
+      "description": "【插件·发现】列出全部本地插件（FaaS）。返回每行含 id/name/identifier/description/runtime/enabled/scenario。\n用途：为 agent_ui_create 的 pluginIds 选值（数组，≤10）；或定位 identifier 做编辑/删除。",
+      "inputSchema": {
+        "properties": {
+          "scenario": {
+            "description": "场景 key（可选，按场景过滤）",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "name": "plugin_list_run_logs",
+      "description": "【插件·日志】列出某插件最近执行日志（plugin_run_log，按时间倒序，limit 默认 50）。",
+      "inputSchema": {
+        "properties": {
+          "limit": {
+            "type": "number"
+          },
+          "pluginId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "pluginId"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "plugin_set_enabled",
+      "description": "【插件·启停】切换插件启用/禁用（enabled=0/1）。",
+      "inputSchema": {
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "enabled"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "plugin_test",
+      "description": "【插件·试跑】端到端试跑插件：读 DB → 拼 Runner → 沙箱执行（python 走 micromamba，bun 走 bun）→ exit 42 依赖自愈 → 写 plugin_run_log。\n返回 PluginTestResult{ok,callId,durationMs,exitCode,result,stdout,stderr,depsInstalled,errorType,missingPackage,errorMessage,traceback}。params 缺省回退 sampleParams→{}。",
+      "inputSchema": {
+        "properties": {
+          "params": {
+            "description": "试跑入参（覆盖 sampleParams）",
+            "type": "object"
+          },
+          "pluginId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "pluginId"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "plugin_upsert",
+      "description": "【插件·自编写/增/改】创建或更新插件（id 空=新建）。\n这是「插件自编写」核心入口：把一段 run(params) 函数 + 头注释元数据写入 platform（落 user_plugin_tool 表，script_content 字段），平台以 custom__<identifier> 注册为智能体工具。\n【字段】id(可选,空则新建) / name(必填) / identifier(必填,slug,^[a-z0-9][a-z0-9_-]{1,47}$,不得含 native__/mcp__/skill__/custom__ 前缀) / description(必填) / runtime(必填,'python'|'bun'，注意：本系统无 node，TypeScript 用 'bun') / scriptContent(必填,用户核心代码，仅 run+头注释) / parametersSchema(必填,JSON Schema 对象) / dependencies(可选,依赖数组如['requests']) / sampleParams(可选,试跑示例参数) / enabled(可选,默认true) / timeoutSec(可选,秒,默认60,硬上限300) / scenario(可选)。\n【脚本范式】Python 头注释用 \"\"\"name/description/dependencies/parameters\"\"\"；Bun/TS 用 JSDoc /** ... */。函数签名固定 def run(params): / export async function run(params)。详见 Skill 内 scripts/ 目录的标准范式模板。",
+      "inputSchema": {
+        "properties": {
+          "dependencies": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "description": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "description": "空=新建，否则按 id 更新",
+            "type": "string"
+          },
+          "identifier": {
+            "description": "slug，不含 custom__ 前缀",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "parametersSchema": {
+            "description": "JSON Schema 对象",
+            "type": "object"
+          },
+          "runtime": {
+            "description": "脚本运行期（无 node）",
+            "enum": [
+              "python",
+              "bun"
+            ],
+            "type": "string"
+          },
+          "sampleParams": {
+            "type": "object"
+          },
+          "scenario": {
+            "type": "string"
+          },
+          "scriptContent": {
+            "description": "用户核心代码（run + 头注释）",
+            "type": "string"
+          },
+          "timeoutSec": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "name",
+          "identifier",
+          "description",
+          "runtime",
+          "scriptContent",
+          "parametersSchema"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "server_host_delete",
+      "description": "【服务器·删除】删除服务器档案 + 凭证密文 + agent_server_ref 绑定引用（级联）；host_grant/审计日志按 run 生命周期保留。不可逆。",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "server_host_get",
+      "description": "【服务器·详情】按 id 查单个服务器档案（完整策略字段 + 凭证指纹）。",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "server_host_list",
+      "description": "【服务器·列表】列出全部已录入的服务器档案（名称/地址/端口/登录用户/认证指纹/路径白黑名单/提权策略/自动模式），含凭证指纹 hint 但永不回传明文。本模块枚举入口（每模块必有 *_list）。",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    {
+      "name": "server_host_save",
+      "description": "【服务器·保存】新增/编辑服务器档案（upsert）。字段 camelCase：id(必填,调用方生成 srv_ 前缀)/name/host/port/user 必填；authType(password|private_key|private_key_passphrase)；pathAllow/pathDeny(远端路径黑白名单 JSON 数组，deny 优先)；localPathAllow(本地侧白名单，空=绑定工作空间)；defaultCwd；sudoMode(none|sudo_cmd|sudo_full)/sudoUser；hostAutoMode(strict|balanced|auto)；l3Policy(reject|single_shot)；tags/note。\n⚠️ 凭证红线：本工具【不接收】secret/keyPassphrase——凭证录入或修改只能在 App「百宝箱 → 服务器」UI 进行（明文经外部 Agent 会话记录会泄露）。新建服务器请先让用户在 UI 录入凭证；编辑时省略 secret 即保留原凭证。",
+      "inputSchema": {
+        "properties": {
+          "allowGrantMemory": {
+            "type": "boolean"
+          },
+          "authType": {
+            "description": "password|private_key|private_key_passphrase",
+            "type": "string"
+          },
+          "defaultCwd": {
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          },
+          "hostAutoMode": {
+            "description": "strict|balanced|auto",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "l3Policy": {
+            "description": "reject|single_shot",
+            "type": "string"
+          },
+          "localPathAllow": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          },
+          "pathAllow": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "pathDeny": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "port": {
+            "type": "number"
+          },
+          "sudoMode": {
+            "description": "none|sudo_cmd|sudo_full",
+            "type": "string"
+          },
+          "sudoUser": {
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "user": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "host",
+          "user"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "server_host_test_connection",
+      "description": "【服务器·测试连接】russh 真实 SSH 握手 + whoami/uname/$HOME 三连，返回 {ok, loginUser, osHint, home, latencyMs, error}。凭证【仅用已存密文】——本通道不接收凭证明文（secret/keyPassphrase 已禁用），新服务器请先在 UI 录入凭证。入参：id/name/host/user 必填。",
+      "inputSchema": {
+        "properties": {
+          "authType": {
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "port": {
+            "type": "number"
+          },
+          "user": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "host",
+          "user"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "skill_delete",
+      "description": "【技能·删】按 id 真实删除技能（删库行 + 删磁盘目录），不可逆。",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "skill_export",
+      "description": "【技能·导出】把技能目录打包为 ZIP，返回 base64（供导出/备份）。",
+      "inputSchema": {
+        "properties": {
+          "identifier": {
+            "type": "string"
+          },
+          "skillPath": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "identifier"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "skill_get",
+      "description": "【技能·查】按 id 查单个技能（含 skillMarkdown 正文与 path）。",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "skill_import",
+      "description": "【技能·导入】从 ZIP(base64) 或扁平文件数组导入技能并落盘+入库。payload: identifier/name 必填；可选 description/scenario/tags/skillMarkdown/zipBase64/files:[{relPath,base64}]（与 skill-hub 导入弹窗同款：SKILL.md→skillMarkdown，logo.*→根目录）。",
+      "inputSchema": {
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "files": {
+            "description": "扁平文件数组 [{relPath, base64}]",
+            "type": "array"
+          },
+          "identifier": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "scenario": {
+            "type": "string"
+          },
+          "skillMarkdown": {
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "zipBase64": {
+            "description": "ZIP 压缩包 base64（与 files 二选一）",
+            "type": "string"
+          }
+        },
+        "required": [
+          "identifier",
+          "name"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "skill_list",
+      "description": "【技能·列表】枚举全部技能（无入参），返回 {count, rows}。\n本模块其余 skill_* 工具都要先有 id/identifier，发现已有技能只能从这里进。rows 每项含 id/identifier/name/description/status/scenario 等。\n典型用法：先 skill_list 拿到 identifier，再调 skill_get / skill_list_files / skill_read_file。",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    {
+      "name": "skill_list_files",
+      "description": "【技能·文件树】列出技能目录下全部文件树（目录优先、同名排序）。返回 {identifier, tree}。",
+      "inputSchema": {
+        "properties": {
+          "identifier": {
+            "type": "string"
+          },
+          "skillPath": {
+            "description": "可选，技能物理路径（缺省用 skill_info.path）",
+            "type": "string"
+          }
+        },
+        "required": [
+          "identifier"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "skill_read_file",
+      "description": "【技能·读文件】读取技能目录下某文件内容，返回 base64（relPath 相对技能根目录，如 scripts/main.py）。",
+      "inputSchema": {
+        "properties": {
+          "identifier": {
+            "type": "string"
+          },
+          "relPath": {
+            "type": "string"
+          },
+          "skillPath": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "identifier",
+          "relPath"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "skill_set_status",
+      "description": "【技能·启停】切换启用状态（status: 1 启用 / 0 禁用）。",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "description": "1 启用 / 0 禁用",
+            "type": "number"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "skill_upsert",
+      "description": "【技能·增/改】创建或更新技能并落盘（SKILL.md + 脚本 + 资源）。payload.skill 必填 identifier/name；可选 scripts:[{name,language,content}]、resources:[{name,dir,base64}]（dir 为空=根目录）。落盘先行再入库，与 skill-hub 页面完全一致；也可用于从文件数组导入（resources 传全部文件）。",
+      "inputSchema": {
+        "properties": {
+          "resources": {
+            "description": "可选资源文件 [{name,dir,base64}]",
+            "type": "array"
+          },
+          "scripts": {
+            "description": "可选脚本文件 [{name,language,content}]",
+            "type": "array"
+          },
+          "skill": {
+            "description": "SkillInfo：id?/identifier/name/description?/instruction?/skillMarkdown?/tags?/scenario?/status?",
+            "type": "object"
+          }
+        },
+        "required": [
+          "skill"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "skill_write_file",
+      "description": "【技能·写文件】覆盖写入技能目录下某文本文件（relPath 相对技能根目录）。",
+      "inputSchema": {
+        "properties": {
+          "content": {
+            "description": "文本文件内容",
+            "type": "string"
+          },
+          "identifier": {
+            "type": "string"
+          },
+          "relPath": {
+            "type": "string"
+          },
+          "skillPath": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "identifier",
+          "relPath",
+          "content"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "squad_anchor_memory",
+      "description": "【小分队·记忆】锚定团队黑板记忆（同 squad+agent+key 强化计数，否则新建）；后续 load_squad 按引用热度召回注入成员系统提示。",
+      "inputSchema": {
+        "properties": {
+          "agentId": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "squadId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "squadId",
+          "key",
+          "content"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "squad_broadcast_note",
+      "description": "【小分队·广播】「告诉团队」：写 board.decisions（scope 决策卡）+ 黑板系统行（§4.11.4）。对运行中会话追加约束时优先用 squad_inject_to_task 定向打断。",
+      "inputSchema": {
+        "properties": {
+          "note": {
+            "type": "string"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "squadId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "note"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "squad_cancel",
+      "description": "【小分队·取消】取消该小分队全部活跃会话（squad 级取消信号贯穿成员 run），终态 cancelled。\n取消不可回退：成员已执行掉的工具副作用不撤销；已产出的轮次与产物保留，台账记 cancelled/user_cancel。",
+      "inputSchema": {
+        "properties": {
+          "squadId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "squadId"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "squad_export_pack",
+      "description": "【小分队·导出】导出会话交付包：pack 完整 JSON + 人类可读 Markdown 文本（调用方自行落盘）。",
+      "inputSchema": {
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          },
+          "squadId": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "name": "squad_get",
+      "description": "【小分队·详情】查看一个小分队的定义与成员编制（角色/人设/工具面/依赖/主管标记）。squadId 可用内部 id 或 unique_id。",
+      "inputSchema": {
+        "properties": {
+          "squadId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "squadId"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "squad_get_session",
+      "description": "【小分队·会话】查看协作会话（状态/黑板 board_json/合同 contract_json/交付包 pack_json/汇总 snapshot）。sessionId 或 squadId（取最新会话）。",
+      "inputSchema": {
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          },
+          "squadId": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "name": "squad_inject_to_task",
+      "description": "【小分队·打断】向运行中的成员打断插话（§4.11.3 live inject，下一安全点注入 user 消息）。mode=soft|hard（默认 soft）。content 建议用 ASCII。",
+      "inputSchema": {
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "mode": {
+            "description": "soft|hard",
+            "type": "string"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "squadId": {
+            "type": "string"
+          },
+          "taskId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "taskId",
+          "content"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "squad_list",
+      "description": "【小分队·列表】列出全部小分队（id/name/模式/描述/unique_id/主管/更新时间/成员数）。",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    {
+      "name": "squad_list_rounds",
+      "description": "【小分队·黑板】按时间列出会话全部轮次（发言/子任务/交接/门禁/汇总/metrics）。sessionId 或 squadId。",
+      "inputSchema": {
+        "properties": {
+          "limit": {
+            "type": "number"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "squadId": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "name": "squad_pause",
+      "description": "【小分队·暂停】完成当前节点后在波次/层/发言轮边界挂起（状态 paused）。",
+      "inputSchema": {
+        "properties": {
+          "squadId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "squadId"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "squad_resume",
+      "description": "【小分队·恢复】缺省=同进程解除暂停继续；带 sessionId=跨进程重入续跑（从 BoardState+Contract 恢复，done 跳过、其余从头重跑、handoff 覆盖写——crash 恢复路径，仅编排式）。",
+      "inputSchema": {
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          },
+          "squadId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "squadId"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "squad_run",
+      "description": "【小分队·运行】触发一次协作任务。prompt（可选）覆盖 schedule_prompt；contract（可选，数组）=外部直接给委派计划 [{title,assignee,instruction?,dependsOn?,expectedArtifacts?}]——跳过主管规划与 L1 门禁（视为已批准）；wait（默认 true）=阻塞至终态；wait=false 立即返回 sessionId 由调用方轮询 squad_get_session。",
+      "inputSchema": {
+        "properties": {
+          "contract": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "squadId": {
+            "type": "string"
+          },
+          "wait": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "squadId"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "squad_submit_decision",
+      "description": "【小分队·HITL 应答】三门禁决议：gate=plan（approve/reject）| checkpoint（continue/rework）| delivery（approve/reject）。sessionId 或 squadId。",
+      "inputSchema": {
+        "properties": {
+          "decision": {
+            "description": "approve|reject|continue|rework",
+            "type": "string"
+          },
+          "gate": {
+            "description": "plan|checkpoint|delivery",
+            "type": "string"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "squadId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "gate",
+          "decision"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "squad_talk_to_task",
+      "description": "【小分队·预嘱】对等待中（未启动）的任务提前布置要求（pre_talk，§4.11.2），任务启动时合并进其指令最高优先级段。content 建议用 ASCII。",
+      "inputSchema": {
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "squadId": {
+            "type": "string"
+          },
+          "taskId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "taskId",
+          "content"
+        ],
+        "type": "object"
+      }
+    }
+  ]
+}

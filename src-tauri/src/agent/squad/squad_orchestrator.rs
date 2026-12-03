@@ -3392,10 +3392,17 @@ async fn summarize(leader_cfg: &AgentRuntimeConfig, prompt: &str, context: &str,
 
 /// 单工具保留判定（纯函数，单测覆盖）：inherit 全留；allowlist 只留清单/族内；denylist 剔除清单/族内。
 /// MCP 工具以注册全名（mcp__{server}__{tool}）匹配，原生工具为 native__* 全名。
+///
+/// 例外：`native__submit_step_result` 恒留。它是「结这一步」的协议，不是能力——
+/// 工具面裁的是成员能碰什么，不该顺手把收口通道裁掉。allowlist 成员若没有它，
+/// 每一步都会因「未提交终态」被台账打折成 partial（M1-A），那是裁剪的副作用而非本意。
 fn tool_kept_by_profile(
     name: &str,
     profile: &crate::agent::types::SquadToolProfile,
 ) -> bool {
+    if name == "native__submit_step_result" {
+        return true;
+    }
     if profile.is_inherit() {
         return true;
     }
@@ -3542,6 +3549,7 @@ async fn run_member_subtask(
         http_allowed_hosts: cfg.http_allowed_hosts.clone(),
         run_outcomes: Default::default(),
         call_id: None,
+        step_submit: Default::default(),
     };
 
     // 成员无人值守上下文：审批自动批准（2026-09-30 卡死根因修复——写文件审批挂起 300s 白等）。

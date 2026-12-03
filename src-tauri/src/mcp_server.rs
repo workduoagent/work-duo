@@ -610,7 +610,7 @@ async fn call_tool(app: &AppHandle, name: &str, args: &Value) -> Value {
         "agent_get_status" => {
             let rt = app.state::<AgentRuntime>();
             let run_id = args.get("run_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            match commands::get_status_detail(rt, run_id).await {
+            match commands::get_status_detail(app.clone(), rt, run_id).await {
                 Ok(r) => json!(r),
                 Err(e) => json!({ "error": e }),
             }
@@ -619,7 +619,7 @@ async fn call_tool(app: &AppHandle, name: &str, args: &Value) -> Value {
             let rt = app.state::<AgentRuntime>();
             let run_id = args.get("run_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64());
-            match commands::wait_task_interactive(rt, run_id, timeout_ms).await {
+            match commands::wait_task_interactive(app.clone(), rt, run_id, timeout_ms).await {
                 Ok(r) => json!(r),
                 Err(e) => json!({ "error": e }),
             }
@@ -628,7 +628,7 @@ async fn call_tool(app: &AppHandle, name: &str, args: &Value) -> Value {
             let rt = app.state::<AgentRuntime>();
             let run_id = args.get("run_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64());
-            match commands::wait_for_state_change(rt, run_id, timeout_ms).await {
+            match commands::wait_for_state_change(app.clone(), rt, run_id, timeout_ms).await {
                 Ok(r) => json!(r),
                 Err(e) => json!({ "error": e }),
             }
@@ -1565,17 +1565,17 @@ assistantAnswer/thinkingContent——否则 agent_conversation_round 的正文�
         ),
         tool(
             "agent_get_status",
-            "查询 run_id 的当前状态（含审批/恢复挂起详情）。返回 AgentStatusDetail：status(running | succeeded | partial | blocked | failed | cancelled；台账未落上时退回 done|error|cancelled) / endedReason(done | completed_with_skips | orphaned | …) / agentId / waitingApproval / recoveryWaiting / pending。pending 三形态：{kind:'tool',request}（调 agent_submit_approval）、{kind:'plan',goal,stepCount}（调 agent_submit_plan_decision）、{kind:'recovery',request:{step,title,reason,summary,tier,…}}（调 agent_submit_recovery_decision）。**判成功要看 status=='succeeded' 且 endedReason=='done'**；`partial` 表示有步骤被跳过或没拿到授权，不是成功。等状态变化请用 agent_wait_for_state，别轮询本工具。必填是 run_id（不是 agentId）。",
+            "查询 run_id 的当前状态（含审批/恢复挂起详情）。返回 AgentStatusDetail：status(running | succeeded | partial | blocked | failed | cancelled；台账未落上时退回 done|error|cancelled) / endedReason(done | completed_with_skips | user_cancel | orphaned | …) / error（partial 时的降级原因原文，点名是哪一步打折） / agentId / waitingApproval / recoveryWaiting / pending / source。pending 三形态：{kind:'tool',request}（调 agent_submit_approval）、{kind:'plan',goal,stepCount}（调 agent_submit_plan_decision）、{kind:'recovery',request:{step,title,reason,summary,tier,…}}（调 agent_submit_recovery_decision）。source='memory' 表示读的是在跑任务的现场（挂起详情可用）；source='ledger' 表示这条 run 已不在内存注册表（App 重启过 / 别的进程跑的），此时**只报台账三样，pending 恒为 null**——查不到挂起不等于没有挂起。run_id 两边都查不到才报 run_id 不存在。**判成功要看 status=='succeeded' 且 endedReason=='done'**；`partial` 表示有步骤被跳过或没提交终态，不是成功。等状态变化请用 agent_wait_for_state，别轮询本工具。必填是 run_id（不是 agentId）。",
             json!({ "type": "object", "properties": { "run_id": { "type": "string" } }, "required": ["run_id"] }),
         ),
         tool(
             "agent_wait_task",
-            "轮询等待 run_id 终态（done/error）；但若任务卡在人工审批，立即带 interrupted=true 返回（而非空转超时），让外部 Agent 去提交审批决策。传 timeout_ms 控制上限。",
+            "轮询等待 run_id 进入终态；但若任务卡在人工审批，立即带 interrupted=true 返回（而非空转超时），让外部 Agent 去提交审批决策。传 timeout_ms 控制上限。终态词汇与 agent_get_status 同源（`succeeded`|`partial`|`blocked`|`failed`|`cancelled`，台账未落上时退回 `done`|`error`）——**`partial` 也是终态**，别等它变成 done。返回体同 AgentStatusDetail（含 endedReason/error/source）。",
             json!({ "type": "object", "properties": { "run_id": { "type": "string" }, "timeout_ms": { "type": "number" } }, "required": ["run_id"] }),
         ),
         tool(
             "agent_wait_for_state",
-            "阻塞等待 run_id 的**状态签名变化**（闸换了没有、换成哪一道）、进入终态，或超时。返回 `{changed, reason(terminal|state_changed|timeout|gone), elapsed_ms, before, after, detail}`，detail 就是 agent_get_status 的完整返回体（含 pending.kind / approvalId / tier）。用途：驱动长任务时用它取代轮询 agent_get_status——审批门禁、计划门禁、恢复门禁之间的每一次切换都会立刻拿到，不用自己每 20 秒解析一遍。读的是与 agent_get_status 同一个函数，不引入第二套状态源。run_id 不存在（台账被回收）按 reason=gone 返回而非报错。",
+            "阻塞等待 run_id 的**状态签名变化**（闸换了没有、换成哪一道）、进入终态，或超时。返回 `{changed, reason(terminal|state_changed|timeout|gone), elapsed_ms, before, after, detail}`，detail 就是 agent_get_status 的完整返回体（含 pending.kind / approvalId / tier）。用途：驱动长任务时用它取代轮询 agent_get_status——审批门禁、计划门禁、恢复门禁之间的每一次切换都会立刻拿到，不用自己每 20 秒解析一遍。读的是与 agent_get_status 同一个函数，不引入第二套状态源；run 已不在内存注册表时回读台账（detail.source='ledger'）。内存与台账都查不到才按 reason=gone 返回而不是报错。",
             json!({ "type": "object", "properties": {
                 "run_id": { "type": "string" },
                 "timeout_ms": { "type": "number", "description": "默认 180000（3 分钟）。要等过审批 300s + 恢复 900s 整条链就传 1500000" }
@@ -1613,7 +1613,8 @@ assistantAnswer/thinkingContent——否则 agent_conversation_round 的正文�
         ),
         tool(
             "agent_cancel_task",
-            "取消指定 Agent 的当前任务（best-effort：置位取消标志并唤醒审批/计划/恢复挂起，后台流水线尽快终止）。",
+            "取消指定 Agent 的当前任务（best-effort：置位取消标志并唤醒审批/计划/恢复挂起，后台流水线尽快终止）。
+取消不可回退：已经执行掉的工具副作用（写文件、跑命令）不会撤销，本轮已推流的正文保留；台账记 status=cancelled / ended_reason=user_cancel，且**不进降级清单**——与 agent_submit_approval 的 decision=skip（那一步被跳过，整轮落 partial）是两回事。",
             json!({ "type": "object", "properties": {
                 "agentId": { "type": "string", "description": "目标 Agent id（多任务并行时必填；省略则取唯一在跑任务）" }
             } }),
@@ -1662,13 +1663,15 @@ pendingUncompacted 达到 5 时后台压缩触发（滚动合并旧轮次进 sum
         ),
         tool(
             "agent_get_run_progress",
-            "长任务进度观测（P2-1，2026-09-23）：外部驱动轮询这个而非干等。返回 {run_id, status(done/error/cancelled/running/unknown), agentId, elapsedSec, budgetSec(默认 1800), step, totalSteps, stepTitle, lastTool}。\n\
+            "长任务进度观测（P2-1，2026-09-23）：外部驱动轮询这个而非干等。返回 {run_id, status, agentId, elapsedSec, budgetSec(默认 1800), step, totalSteps, stepTitle, lastTool}。\n\
+status 用台账词汇：`running` | `succeeded` | `partial` | `blocked` | `failed` | `cancelled`（台账未落上时退回内存态 `done`|`error`；run 完全查不到时 `unknown`）——`partial` 表示有步骤被跳过或没提交终态，不是成功。\n\
 step/totalSteps 来自规划事件（未规划或 SIMPLE_CHAT 为 0/0）；lastTool=最近一次工具调用名；elapsedSec 逼近 budgetSec 即将进入预算软窗口（最后 30s 停止发起新步骤、优雅收尾）。",
             json!({ "type": "object", "properties": { "run_id": { "type": "string", "description": "run_task_ex 返回的运行 id" } }, "required": ["run_id"] }),
         ),
         tool(
             "agent_sweep_orphan_rounds",
-            "孤儿轮次按需清扫（2026-09-23）：并发/取消/崩溃可能遗留 end_time IS NULL 的「进行中」轮次（UI 永远显示进行中）。此前仅 App 启动时清扫，本工具补按需入口——返回 {ok, swept}（本次标记终态的轮次数）。\n用途：自测驱动在并发/取消后调用本工具，再核对无残留「进行中」轮次，断言「不残留孤儿」。",
+            "孤儿轮次按需清扫（2026-09-23）：并发/取消/崩溃可能遗留 end_time IS NULL 的「进行中」轮次（UI 永远显示进行中）。此前仅 App 启动时清扫，本工具补按需入口——返回 {ok, swept}（本次标记终态的轮次数）。\n用途：自测驱动在并发/取消后调用本工具，再核对无残留「进行中」轮次，断言「不残留孤儿」。
+代价：只把 end_time IS NULL 的轮次标记成终态（改展示态与统计），不动问答正文与产物；标记后无法还原成「进行中」。",
             json!({ "type": "object", "properties": {} }),
         ),
         tool(
@@ -1692,10 +1695,12 @@ step/totalSteps 来自规划事件（未规划或 SIMPLE_CHAT 为 0/0）；lastT
 - skillIds: 技能 id 数组（≤3，来自 agent_list_skills）。\n\
 - pluginIds: 本地插件 id 数组（≤10，来自 agent_list_plugins）。\n\
 - kbIds: 知识库 id 数组（无上限，来自 agent_list_kbs）。\n\
+- runMode: **决定要不要弹卡的唯一开关**，'plan_only'(只读规划，除只读外一律拒绝) | 'controlled'(受控执行，缺省/无法识别都落这档) | 'workspace_auto'(工作区自治) | 'full_access'(完全权限)。判据 = 运行模式 × 工具副作用档位（见 gate.rs decide），不是扫文本关键词。\n\
 - isActive 默认 true；autoToolExecMode 默认 false；allowSandbox 默认 true；memoryMode 默认 'off'('off'|'active'|'forced')；planAutoApproveMode 默认 'always'，语义：'always'=每次计划都人工确认（最严格）/ 'sensitive'=仅含敏感操作的计划需确认 / 'never'=计划自动放行全自动执行（外部无人值守驱动推荐；高危工具审批与恢复门禁仍独立生效）。\n\
 【选值启发-合同/文档审计类】大脑优先选 tool_calls=1 的强推理模型；MCP 选文件/文档类并挑 read/write/search/extract 工具；Skill 选文档分析/法律类；KB 绑定合同语料库；scenario 选 'office-efficiency' 或 'data-analysis'。\n\
 【必做-步骤2模型参数副本】选中 llmId 后，必须取 agent_list_models 返回的对应行 config（JSON 字符串），解析为对象后原样写入 llmConfig；ttsId/sttId 同理写入 ttsConfig/sttConfig。漏写 llmConfig 等价于 UI 未展开参数卡，模型无参调用，属漏配。\n\
-【必做-行为策略字段】isActive/autoToolExecMode/allowSandbox/memoryMode/planAutoApproveMode 必须在 payload 中**显式赋值**，不要省略（省略会落到 upsertAgent 的兜底默认，可能与 UI 向导默认值不一致：UI 向导默认 allowSandbox=true，而 upsertAgent 默认 false）。外部无人值守驱动建议：isActive=true、autoToolExecMode=true、allowSandbox=true、memoryMode='off'、planAutoApproveMode='never'（否则每轮复合任务都会卡计划门禁等确认）。\n\
+【必做-行为策略字段】isActive/runMode/allowSandbox/memoryMode/planAutoApproveMode 必须在 payload 中**显式赋值**，不要省略（省略会落到 upsertAgent 的兜底默认，可能与 UI 向导默认值不一致：UI 向导默认 allowSandbox=true，而 upsertAgent 默认 false）。外部无人值守驱动建议：isActive=true、runMode='workspace_auto'（工作区内的写与命令自己干，出网/远程仍要点头）或 'full_access'（全放行只留痕）、allowSandbox=true、memoryMode='off'、planAutoApproveMode='never'（否则每轮复合任务都会卡计划门禁等确认）。\n\
+注意 `autoToolExecMode` 已无消费者（v43 起由 runMode 取代，schema 迁移已把旧布尔为 1 的角色回填成 workspace_auto），传它不产生任何效果；照旧只传 autoToolExecMode=true 装配出来的 Agent 仍落在默认档 controlled。\n\
 【必做-MCP 工具选择】凡 mcpTools 挂载了 MCP 服务，必须再经 agent_list_mcp_tools(mcp_id) 选出具体工具，以 {mcpId, toolId} 写入 mcpTools（服务≤3、工具≤10），不能只挂服务不勾工具。",
             json!({ "type": "object", "properties": { "payload": { "type": "object", "description": "AgentUpsertInput 字段（装配规则见 description）" } }, "required": ["payload"] }),
         ),
@@ -1706,7 +1711,8 @@ step/totalSteps 来自规划事件（未规划或 SIMPLE_CHAT 为 0/0）；lastT
         ),
         tool(
             "agent_ui_delete",
-            "经前端真实 handler 删除 Agent。",
+            "经前端真实 handler 删除 Agent。
+不可逆：删 agent_info 行并级联清 agent_mcp_ref / agent_skill_ref / agent_plugin_ref / agent_kb_ref 四类绑定；**不删**历史会话、轮次与运行台账（它们保留但成为无主记录）。只想临时停用请改 isActive=false。",
             json!({ "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] }),
         ),
         tool(
@@ -1920,7 +1926,8 @@ step/totalSteps 来自规划事件（未规划或 SIMPLE_CHAT 为 0/0）；lastT
         ),
         tool(
             "kb_import_file",
-            "【KB·导入文件】向知识库导入二进制文件（落盘 + 触发索引）。content 以 base64 编码传入。\n入参：kbId(必填) / relPath(必填) / base64(必填)。返回刷新后的 {ok,fileCount,fileSize}。",
+            "【KB·导入文件】向知识库导入二进制文件（落盘 + 触发索引）。content 以 base64 编码传入。\n入参：kbId(必填) / relPath(必填) / base64(必填)。返回刷新后的 {ok,fileCount,fileSize}。
+代价：同 relPath 再导入会**覆盖**旧文件并重建该资产索引（旧向量作废）；base64 内容会经会话记录传输，别用它传机密文件。",
             json!({ "type": "object", "properties": {
                 "kbId": { "type": "string" },
                 "relPath": { "type": "string" },
@@ -1939,7 +1946,8 @@ step/totalSteps 来自规划事件（未规划或 SIMPLE_CHAT 为 0/0）；lastT
         ),
         tool(
             "kb_rebuild_index",
-            "【KB·重建索引】全量重建知识库向量索引（异步 spawn，含重入单飞保护；逐资产 force 重切重嵌）。返回 spawn 受理结果 {started,reason?}。进度经 Tauri 事件 agent-kb-index-progress 推送。",
+            "【KB·重建索引】全量重建知识库向量索引（异步 spawn，含重入单飞保护；逐资产 force 重切重嵌）。返回 spawn 受理结果 {started,reason?}。进度经 Tauri 事件 agent-kb-index-progress 推送。
+代价：全量重切重嵌，吃嵌入算力与时间，重建期间检索结果可能不完整；受理后的批次不可中断（重入有单飞保护，重复调用返回 started=false）。",
             json!({ "type": "object", "properties": { "kbId": { "type": "string" } }, "required": ["kbId"] }),
         ),
         tool(
@@ -1953,7 +1961,8 @@ step/totalSteps 来自规划事件（未规划或 SIMPLE_CHAT 为 0/0）；lastT
         ),
         tool(
             "kb_remove_tag",
-            "【KB·打标签·删】从指定资产移除一个标签（从 meta_data.tags 过滤掉）。\n入参：kbId(必填) / assetId(必填) / tag(必填)。返回 {ok,removed,tags}。",
+            "【KB·打标签·删】从指定资产移除一个标签（从 meta_data.tags 过滤掉）。\n入参：kbId(必填) / assetId(必填) / tag(必填)。返回 {ok,removed,tags}。
+只改该资产的 meta_data.tags（可用 kb_add_tag 加回来），不动正文、文件与向量索引。",
             json!({ "type": "object", "properties": {
                 "kbId": { "type": "string" },
                 "assetId": { "type": "string" },
@@ -2043,9 +2052,8 @@ step/totalSteps 来自规划事件（未规划或 SIMPLE_CHAT 为 0/0）；lastT
         // —— 技能模块（设置 → 技能中心 / skill-hub）——
         tool(
             "skill_list",
-            "【技能·列表】枚举全部技能（无入参），返回 {count, rows}。\\n\\
-这是本模块**唯一的枚举入口**：此前技能模块 9 个工具中没有列表工具，外部客户端无法发现已有技能，\\
-只能靠已知 id/identifier 调 skill_get。rows 每项含 id/identifier/name/description/status/scenario 等。\\n\\
+            "【技能·列表】枚举全部技能（无入参），返回 {count, rows}。\n\
+本模块其余 skill_* 工具都要先有 id/identifier，发现已有技能只能从这里进。rows 每项含 id/identifier/name/description/status/scenario 等。\n\
 典型用法：先 skill_list 拿到 identifier，再调 skill_get / skill_list_files / skill_read_file。",
             json!({ "type": "object", "properties": {} }),
         ),
@@ -2225,7 +2233,8 @@ step/totalSteps 来自规划事件（未规划或 SIMPLE_CHAT 为 0/0）；lastT
         ),
         tool(
             "squad_cancel",
-            "【小分队·取消】取消该小分队全部活跃会话（squad 级取消信号贯穿成员 run），终态 cancelled。",
+            "【小分队·取消】取消该小分队全部活跃会话（squad 级取消信号贯穿成员 run），终态 cancelled。
+取消不可回退：成员已执行掉的工具副作用不撤销；已产出的轮次与产物保留，台账记 cancelled/user_cancel。",
             json!({ "type": "object", "properties": { "squadId": { "type": "string" } }, "required": ["squadId"] }),
         ),
         tool(

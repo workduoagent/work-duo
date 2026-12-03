@@ -48,6 +48,9 @@ pub mod reason {
     pub const RUN_BUDGET_EXHAUSTED: &str = "run_budget_exhausted";
     pub const PANIC: &str = "panic";
     pub const LLM_ERROR: &str = "llm_error";
+    /// 上一进程遗留的半终态运行被启动清扫收敛（对应 status::BLOCKED）。
+    /// 过去只在清扫 SQL 里写字面量，词汇表就不是唯一源：加档时会漏掉这条对外可见的原因码。
+    pub const ORPHANED: &str = "orphaned";
 }
 
 /// 半终态清单 SQL 片段（终态 CAS 与启动清扫共用）。
@@ -397,10 +400,11 @@ async fn sweep_orphan_runs_in(pool: &sqlx::SqlitePool) -> usize {
     let clause = semi_terminal_in_clause();
     let primary = sqlx::query(&format!(
         "UPDATE agent_run \
-         SET status = ?, ended_reason = 'orphaned', finished_at = ? \
+         SET status = ?, ended_reason = ?, finished_at = ? \
          WHERE status IN {clause} AND (owner_pid IS NULL OR owner_pid <> ?)",
     ))
     .bind(status::BLOCKED)
+    .bind(reason::ORPHANED)
     .bind(now_ms())
     .bind(my_pid)
     .execute(pool)
@@ -410,10 +414,11 @@ async fn sweep_orphan_runs_in(pool: &sqlx::SqlitePool) -> usize {
         // owner_pid 列缺失（升级后首个启动序列里本清扫可能先于前端建列）→ 退回无列语义。
         // 该窗口内本进程尚无 run 建档，无条件清扫安全。
         Err(_) => sqlx::query(&format!(
-            "UPDATE agent_run SET status = ?, ended_reason = 'orphaned', finished_at = ? \
+            "UPDATE agent_run SET status = ?, ended_reason = ?, finished_at = ? \
              WHERE status IN {clause}",
         ))
         .bind(status::BLOCKED)
+        .bind(reason::ORPHANED)
         .bind(now_ms())
         .execute(pool)
         .await
@@ -693,6 +698,30 @@ mod tests {
         // ⑥ 全绿。
         let d = decide_terminal(false, &Ok(()), false, None, &[]);
         assert_eq!((d.0.as_ref(), d.1.as_ref()), (status::SUCCEEDED, reason::DONE));
+    }
+
+    /// M1-A「终态由工具提交」的回归判据（交接件要求：必须能给出**不同答案**）。
+    ///
+    /// 两次调用唯一的差别是那个「未提交终态」的降级原因在不在——即模型有没有调用
+    /// `native__submit_step_result`。终态必须因此不同：自报完成（文本收口）而未提交，
+    /// 台账不许记 `succeeded`。若有人把这条判据改回"跑完就算成功"，本测试的两行
+    /// assert_eq 会同时挂掉。
+    #[test]
+    fn submitted_step_and_unsubmitted_step_get_different_verdicts() {
+        let note = format!(
+            "步骤 1「生成报表」{}",
+            crate::agent::engine::pipeline::UNSUBMITTED_NOTE
+        );
+        let submitted = decide_terminal(false, &Ok(()), false, None, &[]);
+        let unsubmitted = decide_terminal(false, &Ok(()), false, None, &[note]);
+        assert_eq!((submitted.0, submitted.1), (status::SUCCEEDED, reason::DONE));
+        assert_eq!(
+            (unsubmitted.0, unsubmitted.1),
+            (status::PARTIAL, reason::COMPLETED_WITH_SKIPS)
+        );
+        assert_ne!(submitted.0, unsubmitted.0, "提交与未提交必须给出不同终态，否则 M1-A 等于没做");
+        let reason_text = unsubmitted.2.as_deref().unwrap_or_default();
+        assert!(reason_text.contains("native__submit_step_result"), "{reason_text}");
     }
 
     #[tokio::test]

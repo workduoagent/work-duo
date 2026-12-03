@@ -288,6 +288,11 @@ pub(crate) async fn run_simple_chat(
         }
     }
 
+/// 步骤协议工具，一律不挂给简单对话路径：`native__submit_step_result` 是 ReadSafe，
+/// 按下面的谓词本会被收进来，但简单对话没有"步骤收口方"去读它的提交槽——
+/// 模型一旦调用，就会以为"提交了就算结束"，实际那一步的产物与后续轮次全被它自己掐掉。
+const STEP_PROTOCOL_TOOLS: &[&str] = &["native__submit_step_result"];
+
 /// 收集 SIMPLE_CHAT 路径可用的工具（台账 S1 回归修复）。
 ///
 /// 过滤规则（双条件，缺一不可）：
@@ -295,6 +300,7 @@ pub(crate) async fn run_simple_chat(
 ///    无审批处理循环，高危工具挂上去就是裸奔）；
 ///  - `authz_domain == Local`：host__ 的 HostAuthz 门禁位于复合路径调度层
 ///    （run_tool_calls_round 的域分流），简单路径没有该门，host 工具一律不挂。
+/// 另有按名排除的 `STEP_PROTOCOL_TOOLS`（见其注释）。
 ///
 /// 按工具名排序保证 tool_defs 顺序稳定（prompt-cache 友好）。
 pub(crate) fn collect_simple_chat_tools(
@@ -305,6 +311,7 @@ pub(crate) fn collect_simple_chat_tools(
         registry
             .tool_names()
             .into_iter()
+            .filter(|name| !STEP_PROTOCOL_TOOLS.contains(&name.as_str()))
             .filter_map(|name| {
                 let tool = registry.get(&name)?;
                 let domain_ok =

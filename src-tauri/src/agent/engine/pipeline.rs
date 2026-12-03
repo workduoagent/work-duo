@@ -32,8 +32,10 @@ use crate::agent::hitl::recovery::RecoveryHub;
 use crate::agent::hitl::recovery::RecoveryRequest;
 use crate::agent::engine::runtime;
 use crate::agent::engine::tools::RunOutcome;
+use crate::agent::engine::tools::StepSubmission;
 use crate::agent::engine::tools::ToolContext;
 use crate::agent::engine::tools::ToolRegistry;
+use crate::agent::engine::tools::step_state;
 use crate::agent::types::AgentRuntimeConfig;
 use crate::agent::types::PlanSubTask;
 use crate::agent::types::SubTaskOutput;
@@ -88,6 +90,72 @@ fn looks_like_repair_task(task: &PlanSubTask) -> bool {
     ];
     let hay = format!("{} {}", task.title, task.description).to_lowercase();
     KEYWORDS.iter().any(|k| hay.contains(k))
+}
+
+/// 本步客观校验（M1-A 的**证据来源**）。
+///
+/// 与 `native__submit_step_result` 的分工：本函数只回答「这个终态有多少客观 backing」
+/// （`verified` / `evidence`），不回答「这一步算不算结束」——那是提交槽的事。
+/// 三处收口（提交收口 / 文本收口 / 超轮熔断）共用本函数：原先三段各自复制了一份
+/// `actual_written` 与 `combined_outputs` 组装代码，「图驱动兜底」和「会话累积合并」
+/// 两个补丁只能逐个分支打，改一处漏两处。
+fn verify_step(
+    task: &PlanSubTask,
+    workspace: Option<&std::path::Path>,
+    changed_files: &[String],
+    tool_outputs: &[RunOutcome],
+    session_tool_outputs: &Arc<Mutex<Vec<RunOutcome>>>,
+) -> crate::agent::engine::verifier::VerificationResult {
+    // 图驱动兜底：把本步实际写出的路径作为「真实产物」传入校验器，使 planner 把 target
+    // 瞎填成占位名（如 generated_code_content）时仍以模型实际落盘的文件通过客观校验。
+    let actual_written: Vec<std::path::PathBuf> = changed_files
+        .iter()
+        .filter_map(|p| {
+            let pb = std::path::Path::new(p.trim());
+            if pb.is_absolute() {
+                Some(pb.to_path_buf())
+            } else {
+                workspace.map(|w| w.join(pb))
+            }
+        })
+        .collect();
+    // 合并会话累积输出：更早步骤已跑出的通过证据（退出码/输出）可被本步复用，
+    // 避免后续「运行测试」步骤因自身输出为空被误判未闭环。
+    let mut combined_outputs: Vec<RunOutcome> = tool_outputs.to_vec();
+    if let Ok(prev) = session_tool_outputs.lock() {
+        for o in prev.iter() {
+            if !combined_outputs.contains(o) {
+                combined_outputs.push(o.clone());
+            }
+        }
+    }
+    crate::agent::engine::verifier::verify_task(task, workspace, &actual_written, &combined_outputs)
+}
+
+/// 「没提交终态」时回灌给模型的催提交话术（M1-A，仅催一次）。
+///
+/// 为什么不催就直接判未闭环：那会把 M1 之前能正常文本收口的大批任务推进恢复链路
+/// （诊断重试 + 恢复面板），白烧预算——2026-09-18 实锤过单次任务烧掉 210 万 input tokens。
+/// 催一次是成本最低、又守住「终态由模型自己提交」这条契约的做法；仍不提交才打折记账。
+const SUBMIT_NUDGE: &str = "【系统】本步骤尚未结束：你只发了正文，没有调用 `native__submit_step_result`。\
+流水线认定本步结束的唯一途径是那次工具调用，正文不算。\
+请立刻调用它提交本步终态——done 须带 evidence（产出文件完整路径 / 命令退出码 / 测试结果），\
+确实做不成或需要用户补充就提交 failed / blocked 并写明原因。若产物确已就绪，直接提交，不要重复执行任务。";
+
+/// 仍未提交时写进台账的降级原因（`decide_terminal` 据此把整轮记成 `partial`）。
+/// `pub(crate)` 是给 run.rs 的回归测试用的：那里断言"同一轮，唯一差别是有没有提交"必须
+/// 用同一条原因串，不许测试自己再抄一份字面量。
+pub(crate) const UNSUBMITTED_NOTE: &str = "未提交步骤终态（native__submit_step_result），本步按产物客观校验打折收口";
+
+/// 催提交次数上限：1 次。再多就是和模型拉扯，成本进恢复链路更划算。
+const MAX_SUBMIT_NUDGES: usize = 1;
+
+/// 取走本步的终态提交（M1-A）。锁中毒时按「没有提交」处理：宁可走催提交/打折路径，
+/// 也不要在账本上凭空造一个模型没提交过的终态。
+fn drain_submit(
+    slot: &Arc<Mutex<Option<StepSubmission>>>,
+) -> Option<StepSubmission> {
+    slot.lock().ok().and_then(|mut g| g.take())
 }
 
 /// S2（§4.11）：InjectMailbox 安全点钩子——工具轮边界调用一次，返回待注入的 user 消息文本
@@ -369,6 +437,12 @@ pub async fn run_pipeline(
             }
             let task_node_id = &batch_ids[i];
             let (step, title) = node_step_title(graph, task_node_id);
+            // M1-A「没提交 = 未完成」：终态不是模型经 `native__submit_step_result` 提交来的
+            // （文本自报收口 / 超轮熔断兜底），账本就不许记"干成了"。降级原因经
+            // `decide_terminal` 落到 `partial` + `completed_with_skips`，与跳过同一条通道。
+            if out.success && !out.submitted {
+                events::mark_run_degraded(format!("步骤 {step}「{title}」{UNSUBMITTED_NOTE}"));
+            }
             if out.success {
                 graph.update_node(
                     task_node_id,
@@ -485,6 +559,13 @@ pub async fn run_pipeline(
                             step, total,
                         );
                         events::emit_status(app, &format!("步骤 {}/{}：全自动模式重试未闭环，自动跳过", step, total));
+                        // 跳过 = 这一轮没干成，必须进降级名单（M1-A 同源判据）：过去只有手动
+                        // 恢复分支的 Skip 记降级，全自动(never) 这两条自动跳过分支不记，
+                        // 于是"每个步骤都被自动跳过"的任务在台账里仍是 succeeded/done。
+                        // 无人值守驱动恰恰推荐 never，等于台账在最没人盯的时刻说谎。
+                        events::mark_run_degraded(format!(
+                            "步骤 {step}「{title}」自动重试未闭环（{reason}），已自动跳过，未真正完成"
+                        ));
                         graph.update_node(
                             &task_node_id,
                             json!({ "status": "skipped", "summary": "（全自动模式：自动重试未闭环，自动跳过）".to_string() }),
@@ -542,6 +623,10 @@ pub async fn run_pipeline(
                             "summary": format!("（已达最大恢复次数 {}，自动跳过）", MAX_TASK_RECOVERY_ATTEMPTS),
                         }),
                     );
+                    // 同上一条自动跳过分支：没干成就要在台账留痕，否则 succeeded/done 是假账。
+                    events::mark_run_degraded(format!(
+                        "步骤 {step}「{title}」恢复次数已达上限 {MAX_TASK_RECOVERY_ATTEMPTS}，自动跳过，未真正完成"
+                    ));
                     events::emit_step_finished(app, step, total, &title, true, "（自动跳过：恢复次数达上限）", false, "（自动跳过，未做客观校验）", true);
                     continue;
                 }
@@ -977,6 +1062,14 @@ async fn run_subtask(
 ) -> (SubTaskOutput, (u64, u64)) {
     // 认知上下文绝对隔离：崭新的 messages，0 历史包袱。
     let t0 = Instant::now(); // 子任务级耗时基准（闭环日志用）
+    // M1-A 终态提交槽：`native__submit_step_result` 写、本函数读。
+    // 必须**换掉**共享 ctx 里的那个 Arc 而不是复用：外层 `ctx` 是同批步骤共用的
+    // （`run_subtask` 由 join_all 并发调度），共用一个槽 = A 步的提交被判给 B 步。
+    // 其余字段（含 run_outcomes 的 Arc）保持共享，工具轮行为与改动前一致。
+    let submit_slot: Arc<Mutex<Option<StepSubmission>>> = Arc::new(Mutex::new(None));
+    let mut step_ctx = ctx.clone();
+    step_ctx.step_submit = submit_slot.clone();
+    let ctx = &step_ctx;
     // 工具轮分级（Batch C，2026-09-23）：guidance 非空 = 带诊断回灌的修复型轮次，
     // 预算放宽（基线 + 修复加成），详见 subtask_iteration_budget。
     let repair_round = !guidance.trim().is_empty();
@@ -1089,7 +1182,7 @@ async fn run_subtask(
     // 聚合真实产物；context.rs §5.9 背景只注入历史步骤 title 而非文件名），此处不再用 prompt 软约束
     // （小模型易忽略且不可靠）。
     let task_content = format!(
-        "【当前任务目标（步骤 {}/{}）】：{}\n任务详述：{}\n\n【前序步骤已交付产物】：\n{}{}\n\n请直接使用对应工具执行当前步骤；确认产物已成功生成后，立即给出简明结果汇报（包含产出文件的完整路径）。{}",
+        "【当前任务目标（步骤 {}/{}）】：{}\n任务详述：{}\n\n【前序步骤已交付产物】：\n{}{}\n\n请直接使用对应工具执行当前步骤。本步骤必须以调用 `native__submit_step_result` 结束（state=done/blocked/failed，done 须带 evidence：产出文件完整路径 / 命令退出码 / 测试结果）——这是流水线认定本步结束的唯一途径，只发文字汇报不算结束。{}",
         task.step, total, task.title, task.description, prior, criteria_hint,
         if guidance.trim().is_empty() {
             String::new()
@@ -1171,6 +1264,7 @@ async fn run_subtask(
     let mut changed_files: Vec<String> = Vec::new(); // 本子任务实际改动过的文件（2b-2 接管面板展示）
     let mut read_files: Vec<String> = Vec::new(); // 本子任务实际读取过的文件（阶段二图驱动 Read 边）
     let mut tool_outputs: Vec<RunOutcome> = Vec::new(); // 本子任务运行类工具结果聚合（含退出码，供 verifier 通用判定）
+    let mut submit_nudges = 0usize; // 已催提交次数（M1-A，上限 MAX_SUBMIT_NUDGES）
 
     loop {
         // 每轮开始前检查取消：用户点击「停止」后，下一轮边界立即终止本子任务，
@@ -1361,6 +1455,19 @@ async fn run_subtask(
         // 关键修复：汇报轮（tool_calls 为空）不计入工具预算，确保「产物已生成、
         // 但模型把全部预算花在工具调用上、没机会发终态汇报」的子任务不会被误判未闭环。
         if outcome.tool_calls.is_empty() {
+            // M1-A「正文不算终态」：模型发了一轮没有工具调用的正文（自报完成），本步仍没
+            // 调用 `native__submit_step_result` → 先催一次。催过还不提交才落到下面的推断收口，
+            // 且 `submitted=false`，由 run_pipeline 往台账记降级原因（整轮落 partial）。
+            if submit_nudges < MAX_SUBMIT_NUDGES && !outcome.content.trim().is_empty() {
+                submit_nudges += 1;
+                tracing::info!(
+                    "[agent] pipeline: 子任务 step={} 只发正文未提交终态，催一次（第 {} 次）",
+                    task.step, submit_nudges
+                );
+                messages.push(json!({ "role": "assistant", "content": outcome.content.trim() }));
+                messages.push(json!({ "role": "user", "content": SUBMIT_NUDGE }));
+                continue;
+            }
             let summary = outcome.content.trim().to_string();
             // 漏洞 B 修复：若最近一轮工具调用失败且未恢复（last_tool_error 仍 Some），
             // 即便模型产出总结性文本也判为未闭环，进入恢复链路（对齐「命令非 0→档A」契约）。
@@ -1371,36 +1478,12 @@ async fn run_subtask(
             let mut step_verified = false;
             let mut step_evidence = String::new();
             if success && !task.success_criteria.is_empty() {
-                // 图驱动兜底：把本步 write_file/edit_file 实际写出的路径（changed_files，已聚合自工具执行轮）
-                // 作为「真实产物」传入校验器，使 planner 把 target 瞎填成占位名（如 generated_code_content）
-                // 时，仍以模型实际落盘的文件通过客观校验，不再误判未闭环。
-                let actual_written: Vec<std::path::PathBuf> = changed_files
-                    .iter()
-                    .filter_map(|p| {
-                        let pb = std::path::Path::new(p.trim());
-                        if pb.is_absolute() {
-                            Some(pb.to_path_buf())
-                        } else {
-                            ctx.workspace.as_ref().map(|w| w.join(pb))
-                        }
-                    })
-                    .collect();
-                // 合并本步骤输出与会话累积输出：当测试已在更早步骤跑通（模型合并执行），
-                // 后续「运行测试」步骤自身输出为空时，仍以会话内的 passed 证据判定闭环，
-                // 避免误判未闭环 → 自动重试 → 标 skipped 的假失败。
-                let mut combined_outputs = tool_outputs.clone();
-                if let Ok(prev) = session_tool_outputs.lock() {
-                    for o in prev.iter() {
-                        if !combined_outputs.contains(o) {
-                            combined_outputs.push(o.clone());
-                        }
-                    }
-                }
-                let result = crate::agent::engine::verifier::verify_task(
+                let result = verify_step(
                     &task,
                     ctx.workspace.as_deref(),
-                    &actual_written,
-                    &combined_outputs,
+                    &changed_files,
+                    &tool_outputs,
+                    session_tool_outputs,
                 );
                 if !result.met {
                     // F2 修复（2026-09-27）：本步全程零工具调用、零文件落盘，且声明的判据
@@ -1522,31 +1605,15 @@ async fn run_subtask(
                 }
             }
             // 熔断客观校验兜底：criteria 存在且满足 → 按成功闭环（与正常闭环同一校验口径）。
+            // 注意：这里是**引擎推断**的收口，`submitted=false`（base 默认），run_pipeline 会往
+            // 台账记一条降级原因——产物在不等于模型认了这一步的账，整轮落 partial。
             if !task.success_criteria.is_empty() {
-                let actual_written: Vec<std::path::PathBuf> = changed_files
-                    .iter()
-                    .filter_map(|p| {
-                        let pb = std::path::Path::new(p.trim());
-                        if pb.is_absolute() {
-                            Some(pb.to_path_buf())
-                        } else {
-                            ctx.workspace.as_ref().map(|w| w.join(pb))
-                        }
-                    })
-                    .collect();
-                let mut combined_outputs = tool_outputs.clone();
-                if let Ok(prev) = session_tool_outputs.lock() {
-                    for o in prev.iter() {
-                        if !combined_outputs.contains(o) {
-                            combined_outputs.push(o.clone());
-                        }
-                    }
-                }
-                let result = crate::agent::engine::verifier::verify_task(
+                let result = verify_step(
                     &task,
                     ctx.workspace.as_deref(),
-                    &actual_written,
-                    &combined_outputs,
+                    &changed_files,
+                    &tool_outputs,
+                    session_tool_outputs,
                 );
                 if result.met {
                     // 弱/强验收分级（外部评审 D01/D04）：criteria 全为「存在性检查」时，
@@ -1747,6 +1814,20 @@ async fn run_subtask(
             task.step,
         )
         .await;
+        // M1-B：审批通道被撤走（用户点停止 / 成员 run 结束）时，本步不是"失败"也不是"被跳过"，
+        // 而是整条流水线按取消收口。若不在此处短路，这一步会进 `failures` → 弹恢复卡追问
+        // 一个已经按了停止的用户，并把台账降级原因写成"跳过了一步"。
+        if stats.cancelled {
+            tracing::info!("[agent] pipeline: 步骤 {} 因取消（审批通道撤销）收口", task.step);
+            return (
+                SubTaskOutput {
+                    cancelled: true,
+                    failed_command: last_failed_command.clone(),
+                    ..SubTaskOutput::base(&task, "任务已被用户取消".to_string(), false, &changed_files, &read_files)
+                },
+                usage,
+            );
+        }
         // 采集本轮最后的工具错误，供恢复面板回显真实受阻原因（问题一：弹窗给原因）。
         if let Some(e) = stats.last_error.clone() {
             last_tool_error = Some(e);
@@ -1780,6 +1861,108 @@ async fn run_subtask(
                     tool_outputs.push(o);
                 }
             }
+        }
+
+        // ── M1-A「提交即收口」：本步终态由 `native__submit_step_result` 决定。
+        // 一旦读到提交，就不再往下猜——不进入连续错误熔断、不消耗剩余轮次预算，
+        // 也不让引擎替模型改判（引擎推断终态是这一项要治的病根）。
+        if let Some(sub) = drain_submit(&submit_slot) {
+            // 证据轴：客观校验只回答「这个终态有多少客观 backing」，不改写提交进来的终态。
+            let verification = if sub.state == step_state::DONE && !task.success_criteria.is_empty() {
+                Some(verify_step(
+                    &task,
+                    ctx.workspace.as_deref(),
+                    &changed_files,
+                    &tool_outputs,
+                    session_tool_outputs,
+                ))
+            } else {
+                None
+            };
+            // 提交 done 却被自己声明的判据打脸 → 催一次（给一次修复重提的机会，不拉扯）。
+            if let Some(v) = verification.as_ref().filter(|v| !v.met) {
+                if submit_nudges < MAX_SUBMIT_NUDGES {
+                    submit_nudges += 1;
+                    tracing::info!(
+                        "[agent] pipeline: 子任务 step={} 提交 done 但客观判据未过，催一次重提：{}",
+                        task.step,
+                        runtime::clip(&v.details, 200)
+                    );
+                    messages.push(json!({
+                        "role": "user",
+                        "content": format!(
+                            "{SUBMIT_NUDGE}\n\n你刚提交的 done 未通过本步声明的客观判据：{}\n请补齐产物后重新提交 done，或如实提交 blocked / failed 并写明原因。",
+                            runtime::clip(&v.details, 400)
+                        )
+                    }));
+                    continue;
+                }
+            }
+            let done = sub.state == step_state::DONE;
+            // verified / evidence 只由客观校验决定；无判据时如实写「无客观依据」，不假装已验证。
+            let (verified, evidence) = match verification.as_ref() {
+                Some(v) if v.met => (v.verified, v.evidence.clone()),
+                Some(v) => (
+                    false,
+                    format!(
+                        "模型提交终态 {}，但本步声明的客观判据未通过：{}",
+                        sub.state,
+                        runtime::clip(&v.details, 300)
+                    ),
+                ),
+                None if done => (
+                    false,
+                    "本步终态由模型提交（done），未声明 success_criteria，无客观依据".to_string(),
+                ),
+                None => (false, sub.evidence.clone()),
+            };
+            let summary = if sub.evidence.trim().is_empty() || !done {
+                sub.summary.clone()
+            } else {
+                format!("{}（证据：{}）", sub.summary, sub.evidence)
+            };
+            tracing::info!(
+                "[agent] pipeline: 子任务 step={} 提交收口 state={} 总轮 {} 工具轮 {} verified={}",
+                task.step, sub.state, round, tool_iterations, verified
+            );
+            // done → 登记文件产物（与文本收口同一口径：优先 changed_files，其次 success_criteria.target）。
+            let artifacts = if done {
+                let sources = crate::agent::artifact::artifacts::ArtifactSources {
+                    changed_files: &changed_files,
+                    success_targets: task
+                        .success_criteria
+                        .iter()
+                        .filter_map(|c| c.target.clone())
+                        .filter(|t| !t.is_empty())
+                        .collect(),
+                };
+                crate::agent::artifact::artifacts::register_artifacts(
+                    app, cfg, &task, &sub.summary, &sources,
+                )
+                .await
+            } else {
+                Vec::new()
+            };
+            // 本步骤工具输出流并入会话累积（供后续步骤的「运行结果须包含 X」类校验复用）。
+            if let Ok(mut prev) = session_tool_outputs.lock() {
+                for o in &tool_outputs {
+                    if !prev.contains(o) {
+                        prev.push(o.clone());
+                    }
+                }
+            }
+            return (
+                SubTaskOutput {
+                    artifacts,
+                    failed_command: if done { None } else { last_failed_command.clone() },
+                    risk_target,
+                    verified,
+                    evidence,
+                    submitted: true,
+                    ..SubTaskOutput::base(&task, summary, done, &changed_files, &read_files)
+                },
+                usage,
+            );
         }
 
         // 在-flight 上下文压缩：保留最近 2 条 tool 结果完整，更早的压缩为单行摘要，

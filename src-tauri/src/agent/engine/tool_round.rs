@@ -35,6 +35,10 @@ fn approval_skip_note(member: bool) -> &'static str {
 pub(crate) struct ToolRoundStats {
     pub had_success: bool,
     pub had_error: bool,
+    /// 本轮是否因「整任务被取消」而中止（M1-B）：审批通道被撤走（停止 / 成员 run 结束 / 窗口关闭）
+    /// 时置位。`run_subtask` 据此直接按 `cancelled` 收口——不是"这一步失败/被跳过"，
+    /// 因此不进降级名单、也不弹恢复卡。
+    pub cancelled: bool,
     /// 本轮最后一个失败工具的错误文本（供恢复面板回显真实受阻原因）。
     pub last_error: Option<String>,
     /// 本轮最后一个失败工具的命令文本（沙箱 code / execute_command 的 command / 路径类字段），
@@ -147,7 +151,10 @@ fn record_unexecuted_tool(
     degrade: String,
     note: &str,
 ) {
-    events::mark_run_degraded(degrade);
+    // 空 degrade = 这次不该进降级名单（取消分支：终态是 cancelled，不是 completed_with_skips）。
+    if !degrade.is_empty() {
+        events::mark_run_degraded(degrade);
+    }
     events::emit_tool_finished(app, &ToolStep {
         call_id: t.step_id.into(),
         tool_name: t.tool_name.into(),
@@ -196,6 +203,7 @@ pub(crate) async fn run_tool_calls_round(
 
     let mut iter_had_error = false;
     let mut iter_had_success = false;
+    let mut round_cancelled = false;
     let mut last_err: Option<String> = None;
     let mut last_failed_command: Option<String> = None;
     let mut risk_target = false;
@@ -419,11 +427,11 @@ pub(crate) async fn run_tool_calls_round(
             .await
             {
                 Ok(Ok(o)) => o,
-                // 通道断（发送端被 drop）与超时是两件事，都归 Timeout，但原因分开写：
-                // 前者是任务被停止/窗口关闭，后者是没人答。
+                // 通道断（发送端被 drop）与超时是两件事，M1-B 起各归各的变体：
+                // 前者是任务被停止/窗口关闭（Cancelled），后者是没人答（Timeout）。
                 Ok(Err(_)) => {
                     approval.cancel(&approval_id).await;
-                    ApprovalOutcome::Timeout("审批通道已撤销（任务停止或窗口关闭）")
+                    ApprovalOutcome::Cancelled("审批通道已撤销（任务停止或窗口关闭）")
                 }
                 Err(_) => {
                     approval.cancel(&approval_id).await;
@@ -480,6 +488,32 @@ pub(crate) async fn run_tool_calls_round(
                     last_err = Some(note);
                     break;
                 }
+                ApprovalOutcome::Cancelled(why) => {
+                    // M1-B：取消 ≠ 跳过。用户点的是「停止整个任务」，不是"这一步算了继续下一步"，
+                    // 所以三处区别必须留住：
+                    //  ① degrade 传空 → 不写降级名单（否则台账把停止记成"跳过了一步"，
+                    //     终态被推成 partial / completed_with_skips）；
+                    //  ② 仍回灌 tool 消息（assistant.tool_calls 后必须跟对应 tool 消息）；
+                    //  ③ 带 cancelled 出栈 → run_subtask 按取消收口，不再弹恢复卡追问用户。
+                    record_unexecuted_tool(
+                        app,
+                        &UnexecutedTool {
+                            step_id: &step_id,
+                            tool_name: &tool_name,
+                            call_id: &call_id,
+                            args: &args,
+                            sensitive,
+                            current_step,
+                            op,
+                            path_arg: &path_arg,
+                        },
+                        messages,
+                        String::new(),
+                        &format!("任务已取消（{why}），本步骤未执行"),
+                    );
+                    round_cancelled = true;
+                    break;
+                }
             }
         }
 
@@ -520,11 +554,11 @@ pub(crate) async fn run_tool_calls_round(
             .await
             {
                 Ok(Ok(o)) => o,
-                // 通道断（发送端被 drop）与超时是两件事，都归 Timeout，但原因分开写：
-                // 前者是任务被停止/窗口关闭，后者是没人答。
+                // 通道断（发送端被 drop）与超时是两件事，M1-B 起各归各的变体：
+                // 前者是任务被停止/窗口关闭（Cancelled），后者是没人答（Timeout）。
                 Ok(Err(_)) => {
                     approval.cancel(&approval_id).await;
-                    ApprovalOutcome::Timeout("审批通道已撤销（任务停止或窗口关闭）")
+                    ApprovalOutcome::Cancelled("审批通道已撤销（任务停止或窗口关闭）")
                 }
                 Err(_) => {
                     approval.cancel(&approval_id).await;
@@ -586,6 +620,32 @@ pub(crate) async fn run_tool_calls_round(
                     last_err = Some(note);
                     break;
                 }
+                ApprovalOutcome::Cancelled(why) => {
+                    // M1-B：取消 ≠ 跳过。用户点的是「停止整个任务」，不是"这一步算了继续下一步"，
+                    // 所以三处区别必须留住：
+                    //  ① degrade 传空 → 不写降级名单（否则台账把停止记成"跳过了一步"，
+                    //     终态被推成 partial / completed_with_skips）；
+                    //  ② 仍回灌 tool 消息（assistant.tool_calls 后必须跟对应 tool 消息）；
+                    //  ③ 带 cancelled 出栈 → run_subtask 按取消收口，不再弹恢复卡追问用户。
+                    record_unexecuted_tool(
+                        app,
+                        &UnexecutedTool {
+                            step_id: &step_id,
+                            tool_name: &tool_name,
+                            call_id: &call_id,
+                            args: &args,
+                            sensitive,
+                            current_step,
+                            op,
+                            path_arg: &path_arg,
+                        },
+                        messages,
+                        String::new(),
+                        &format!("任务已取消（{why}），本步骤未执行"),
+                    );
+                    round_cancelled = true;
+                    break;
+                }
             }
         } else if sensitive && host_denied.is_none() && host_approval_req.is_none() {
             // M1-2：这里**不再看 auto_tool_exec_mode**——要不要问已经由"模式 × 档位"决定，
@@ -630,11 +690,11 @@ pub(crate) async fn run_tool_calls_round(
             .await
             {
                 Ok(Ok(o)) => o,
-                // 通道断（发送端被 drop）与超时是两件事，都归 Timeout，但原因分开写：
-                // 前者是任务被停止/窗口关闭，后者是没人答。
+                // 通道断（发送端被 drop）与超时是两件事，M1-B 起各归各的变体：
+                // 前者是任务被停止/窗口关闭（Cancelled），后者是没人答（Timeout）。
                 Ok(Err(_)) => {
                     approval.cancel(&approval_id).await;
-                    ApprovalOutcome::Timeout("审批通道已撤销（任务停止或窗口关闭）")
+                    ApprovalOutcome::Cancelled("审批通道已撤销（任务停止或窗口关闭）")
                 }
                 Err(_) => {
                     approval.cancel(&approval_id).await;
@@ -695,6 +755,32 @@ pub(crate) async fn run_tool_calls_round(
                     );
                     iter_had_error = true;
                     last_err = Some(note);
+                    break;
+                }
+                ApprovalOutcome::Cancelled(why) => {
+                    // M1-B：取消 ≠ 跳过。用户点的是「停止整个任务」，不是"这一步算了继续下一步"，
+                    // 所以三处区别必须留住：
+                    //  ① degrade 传空 → 不写降级名单（否则台账把停止记成"跳过了一步"，
+                    //     终态被推成 partial / completed_with_skips）；
+                    //  ② 仍回灌 tool 消息（assistant.tool_calls 后必须跟对应 tool 消息）；
+                    //  ③ 带 cancelled 出栈 → run_subtask 按取消收口，不再弹恢复卡追问用户。
+                    record_unexecuted_tool(
+                        app,
+                        &UnexecutedTool {
+                            step_id: &step_id,
+                            tool_name: &tool_name,
+                            call_id: &call_id,
+                            args: &args,
+                            sensitive,
+                            current_step,
+                            op,
+                            path_arg: &path_arg,
+                        },
+                        messages,
+                        String::new(),
+                        &format!("任务已取消（{why}），本步骤未执行"),
+                    );
+                    round_cancelled = true;
                     break;
                 }
             }
@@ -806,6 +892,7 @@ pub(crate) async fn run_tool_calls_round(
     ToolRoundStats {
         had_success: iter_had_success,
         had_error: iter_had_error,
+        cancelled: round_cancelled,
         last_error: last_err,
         last_failed_command,
         risk_target,

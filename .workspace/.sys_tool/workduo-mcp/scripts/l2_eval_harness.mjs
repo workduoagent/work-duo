@@ -6,7 +6,8 @@
 //   node l2_eval_harness.mjs run --phase 1|2|3|4
 //   node l2_eval_harness.mjs inject --fault F-1
 //   node l2_eval_harness.mjs score
-// 约束：全走 workduo-mcp 70 工具；能力缺口回流 MCP，禁止绕过脚本。
+// 约束：全走 workduo-mcp 内建 MCP 工具面（数量不写死，见 EXPECTED_TOOLS 现算源码注册数）；
+//       能力缺口回流 MCP，禁止绕过脚本。
 // 工作空间根：E:/Codes/ABC/work-duo/eval-workspace/
 import fs from 'node:fs'
 import path from 'node:path'
@@ -19,8 +20,23 @@ import {
 // ---------- 配置 ----------
 export const ROOT = process.env.L2_WS_ROOT || 'E:/Codes/ABC/work-duo/eval-workspace'
 export const OUT = process.env.L2_OUT || 'E:/Codes/ABC/work-duo/.workspace/.eval-results/2026-09-23'
-/** MCP 工具数基线（随版本演进；F-7 故障断言与 gate 探针共用同一期望值） */
-const EXPECTED_TOOLS = 83
+/** MCP 工具数基线：**不写死**，从 `mcp_server.rs` 的 `tool(` 注册块现算。
+ *  历史上这里写 83、门禁文档写 75、SKILL 正文写 98 而清单标题写 84——
+ *  四个数各自腐烂，等于没有断言。唯一来源 = 源码注册数（F-7 与 gate 探针共用）。 */
+const REPO_ROOT = 'E:/Codes/ABC/work-duo'
+function countRegisteredTools() {
+  try {
+    const src = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri/src/mcp_server.rs'), 'utf8')
+    const re = /^[ \t]+tool\(\s*\n?[ \t]*"([a-zA-Z0-9_-]+)"/gm
+    const names = new Set()
+    let m
+    while ((m = re.exec(src))) names.add(m[1])
+    return names.size
+  } catch {
+    return 0
+  }
+}
+const EXPECTED_TOOLS = countRegisteredTools() || 99
 export const MODELS = {
   fast: '96af449e-dfc0-48ec-b077-aa9f02b43d64', // DeepSeek-V4.1-Flash
   slow: 'bb9ab960-6615-439a-b5bc-95d2a65173b3', // MiniMax-M3

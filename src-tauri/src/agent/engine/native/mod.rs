@@ -596,6 +596,10 @@ pub fn register_native_tools(registry: &mut ToolRegistry, app: &AppHandle, sandb
     registry.register(Arc::new(QueryGraphTool));
     // 方案推荐：Agent 主动询问用户（HITL Choice Chip），挂起等待选择后回传。
     registry.register(Arc::new(AskUserChoiceTool { app: app.clone() }));
+    // M1-A 步骤终态提交：流水线认定本步结束的唯一途径，始终注册（含沙箱模式）。
+    // 简单对话路径按名排除（见 simple_chat::collect_simple_chat_tools）——那里没有步骤收口方，
+    // 挂上去只会让模型以为"提交了就结束"。
+    registry.register(Arc::new(memory::SubmitStepResultTool));
     if !sandbox_enabled {
         // 非沙箱（宿主）模式：提供宿主 shell 直接执行；沙箱运行时未启用，不注册。
         registry.register(Arc::new(ExecuteCommandTool));
@@ -787,6 +791,9 @@ mod behavior_tests {
             ("native__list_directory", E::Read, false, Box::new(ListDirectoryTool)),
             ("native__grep_files", E::Read, false, Box::new(GrepFilesTool)),
             ("native__query_graph", E::Read, false, Box::new(QueryGraphTool)),
+            // M1-A 终态提交：只记账不写文件 ⇒ Read；与现行闸（ReadSafe）一致，无偏差。
+            // 它必须能在 plan_only 档被调用——否则规划模式的步骤永远结不了口。
+            ("native__submit_step_result", E::Read, false, Box::new(SubmitStepResultTool)),
             ("native__regex_replace", E::WorkspaceWrite, true, Box::new(RegexReplaceTool)),
             ("native__zip_create", E::WorkspaceWrite, true, Box::new(ZipCreateTool)),
             ("native__move_path", E::OutsideWrite, false, Box::new(MovePathTool)),
@@ -805,5 +812,74 @@ mod behavior_tests {
                 eff.as_str(), would, now
             );
         }
+    }
+
+    /// M1-A：终态提交工具的入参校验与落槽。
+    ///
+    /// 判据是「被拒的调用不许在槽里留下东西」——否则一次写错的提交就能替模型
+    /// 造出一个它没提交过的终态，这正是本工具要治的病。
+    #[tokio::test]
+    async fn submit_step_result_validates_before_recording() {
+        use crate::agent::engine::tools::{step_state, StepSubmission, ToolContext};
+        let ctx = ToolContext::default();
+        let tool = SubmitStepResultTool;
+        let peek = || ctx.step_submit.lock().unwrap().clone();
+
+        // state 只能是三值之一（模型写 "finished"/"success" 是常态，必须挡）。
+        for bad in ["finished", "success", "", "SKIP"] {
+            let e = tool
+                .execute(json!({"state": bad, "summary": "s", "evidence": "e"}), &ctx)
+                .await;
+            assert!(e.is_err(), "state={bad:?} 应被拒");
+        }
+        assert!(peek().is_none(), "被拒的调用不许落槽");
+        // summary 空 = 没说清交付了什么。
+        assert!(tool
+            .execute(json!({"state": "done", "summary": "   ", "evidence": "out/a.csv"}), &ctx)
+            .await
+            .is_err());
+        // done 必须带证据：这是「做完了」与「做完了，且你能复核」的分界。
+        assert!(tool
+            .execute(json!({"state": "done", "summary": "报表已生成"}), &ctx)
+            .await
+            .is_err());
+        assert!(peek().is_none(), "done 缺证据被拒后槽仍须为空");
+        // blocked / failed 不强制证据（说清卡在哪就行），且要把结论回灌给模型。
+        let back = tool
+            .execute(json!({"state": "blocked", "summary": "缺 API key，无法继续"}), &ctx)
+            .await
+            .unwrap();
+        assert!(back.contains(step_state::BLOCKED) && back.contains("不要再调用"), "{back}");
+        assert_eq!(
+            peek(),
+            Some(StepSubmission {
+                state: "blocked".into(),
+                summary: "缺 API key，无法继续".into(),
+                evidence: String::new()
+            })
+        );
+        // done 带证据 → 正常落槽（覆盖上一次提交是允许的：催提交后要能改口）。
+        tool.execute(
+            json!({"state": "done", "summary": "写了 out/a.csv", "evidence": "out/a.csv 3.2KB"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let sub = peek().expect("合法提交必须落槽");
+        assert_eq!((sub.state.as_str(), sub.evidence.as_str()), ("done", "out/a.csv 3.2KB"));
+    }
+
+    /// M1-A：终态提交必须能在**只读规划档**被调用——否则规划模式的步骤永远结不了口，
+    /// 整轮会因「未提交」被打折成 partial（那是把 M1-2 的成果自己吃掉）。
+    #[test]
+    fn submit_step_result_is_executable_in_plan_only_mode() {
+        use crate::agent::hitl::gate::{decide, Gate, RunMode};
+        use crate::agent::engine::tools::ToolEffect as E;
+        assert!(matches!(
+            decide(RunMode::PlanOnly, SubmitStepResultTool.effect(), "native__submit_step_result"),
+            Gate::Execute
+        ));
+        // 档位必须是 Read（只记账、不写文件）：改档位会让它在受控/规划档被拒或升档。
+        assert_eq!(SubmitStepResultTool.effect(), E::Read);
     }
 }

@@ -620,6 +620,14 @@ pub struct AgentStatusDetail {
     /// `wait_task_interactive` 因审批挂起提前返回时为 true（外部 Agent 应去 submit 而非空转）。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub interrupted: bool,
+    /// 台账 `agent_run.error`（降级原因串）。与 `partial` + `completed_with_skips` 配对，
+    /// 驱动方据此知道"打折在哪一步"，不用再去翻日志。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// 这条状态是从哪儿读出来的：`memory`（run_registry，含挂起门禁现场）或
+    /// `ledger`（`agent_run` 表回读，**没有** pending/waitingApproval——那三样只活在内存里，
+    /// App 重启后就没有了）。声明射程，免得驱动方把"查不到挂起"读成"没有挂起"。
+    pub source: &'static str,
 }
 
 /// 探测某智能体当前任务的人工门禁挂起（tool 审批 / plan 门禁 / recovery 恢复）。
@@ -713,6 +721,7 @@ fn status_signature(d: &AgentStatusDetail) -> String {
 /// 同一个函数；"变化"由该函数产出的签名比较得出。台账记录被回收（run_id 不存在）
 /// 时按 `gone` 返回而不是报错——那正是等待方要知道的结果。
 pub async fn wait_for_state_change(
+    app: AppHandle,
     runtime: State<'_, AgentRuntime>,
     run_id: String,
     timeout_ms: Option<u64>,
@@ -721,7 +730,7 @@ pub async fn wait_for_state_change(
     let started = std::time::Instant::now();
     // 进门这一次也要走 gone 分支：调用方拿到一个已回收的 run_id 时，
     // "它没了"就是它要知道的事实，而不是一个错误。
-    let base = match build_status_detail(&runtime, &run_id).await {
+    let base = match build_status_detail(&app, &runtime, &run_id).await {
         Ok(d) => status_signature(&d),
         Err(_) => {
             return Ok(serde_json::json!({
@@ -731,7 +740,7 @@ pub async fn wait_for_state_change(
         }
     };
     loop {
-        let (sig, detail, terminal) = match build_status_detail(&runtime, &run_id).await {
+        let (sig, detail, terminal) = match build_status_detail(&app, &runtime, &run_id).await {
             Ok(d) => {
                 let s = status_signature(&d);
                 let t = is_terminal_status(&d.status);
@@ -764,6 +773,7 @@ pub async fn wait_for_state_change(
 }
 
 async fn build_status_detail(
+    app: &AppHandle,
     runtime: &AgentRuntime,
     run_id: &str,
 ) -> Result<AgentStatusDetail, String> {
@@ -771,7 +781,11 @@ async fn build_status_detail(
         let reg = runtime.run_registry.lock().await;
         match reg.get(run_id) {
             Some(r) => r.clone(),
-            None => return Err(format!("run_id 不存在: {run_id}")),
+            // 内存注册表里没有这条 run（App 重启、或该 run 由别的进程跑的、或轨迹桶已回收）。
+            // 台账才是运行结果的权威存档：回读它，避免出现
+            // 「agent_get_run_history 列得出这条 run，agent_get_status 却说不存在」的自相矛盾
+            // （MCP 对账 2026-12-03 违例④）。
+            None => return ledger_status(app, run_id).await,
         }
     };
     let mut detail = AgentStatusDetail {
@@ -785,6 +799,8 @@ async fn build_status_detail(
         recovery_waiting: false,
         pending: None,
         interrupted: false,
+        error: None,
+        source: "memory",
     };
     if rec.status == "running" {
         if let Some(p) = probe_run_pending(runtime, &rec.agent_id).await {
@@ -797,6 +813,41 @@ async fn build_status_detail(
         }
     }
     Ok(detail)
+}
+
+/// 台账回读：`run_registry` 已不含该 run 时，用 `agent_run` 行组装状态详情。
+///
+/// 只报台账有的字段，`source="ledger"` 明确告诉驱动方：`pending` / `waitingApproval`
+/// 这三样只活在内存里，此处**恒为 false/None**，"查不到挂起"不等于"没有挂起"。
+/// 已终态的 run 本来就不会再有挂起，所以这个空洞只在"run 还在跑但 App 重启过"时出现，
+/// 而那正是需要靠台账知道结果的时刻。
+async fn ledger_status(app: &AppHandle, run_id: &str) -> Result<AgentStatusDetail, String> {
+    let pool = match crate::agent::engine::round_compactor::get_pool(app).await {
+        Ok(p) => p,
+        Err(_) => return Err(format!("run_id 不存在: {run_id}")),
+    };
+    let row = sqlx::query(
+        "SELECT status, ended_reason, error, agent_id FROM agent_run WHERE run_id = ?",
+    )
+    .bind(run_id)
+    .fetch_optional(&pool)
+    .await
+    .map_err(|e| format!("台账读取失败：{e}"))?;
+    match row {
+        Some(r) => Ok(AgentStatusDetail {
+            status: r.get::<String, _>("status"),
+            ended_reason: r.get::<Option<String>, _>("ended_reason"),
+            run_id: run_id.to_string(),
+            agent_id: r.get::<String, _>("agent_id"),
+            waiting_approval: false,
+            recovery_waiting: false,
+            pending: None,
+            interrupted: false,
+            error: r.get::<Option<String>, _>("error"),
+            source: "ledger",
+        }),
+        None => Err(format!("run_id 不存在: {run_id}")),
+    }
 }
 
 /// 工作台控制塔的单条运行简报（activeRuns 元素；挂起时含 pending 摘要）。
@@ -858,15 +909,17 @@ pub async fn workbench_overview(
 
 /// 自测闭环：按 `run_id` 查询单次运行状态（含审批挂起详情）。
 pub async fn get_status_detail(
+    app: AppHandle,
     runtime: State<'_, AgentRuntime>,
     run_id: String,
 ) -> Result<AgentStatusDetail, String> {
-    build_status_detail(&runtime, &run_id).await
+    build_status_detail(&app, &runtime, &run_id).await
 }
 
 /// 自测闭环：轮询等待 `run_id` 终态；但若任务卡在人工审批，立即带 `interrupted=true`
 /// 返回（而非空转到超时），让外部 Agent 进入「提交审批决策 → 继续 wait」循环。
 pub async fn wait_task_interactive(
+    app: AppHandle,
     runtime: State<'_, AgentRuntime>,
     run_id: String,
     timeout_ms: Option<u64>,
@@ -874,7 +927,7 @@ pub async fn wait_task_interactive(
     let timeout = std::time::Duration::from_millis(timeout_ms.unwrap_or(300_000));
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        let detail = build_status_detail(&runtime, &run_id).await?;
+        let detail = build_status_detail(&app, &runtime, &run_id).await?;
         if is_terminal_status(&detail.status) {
             return Ok(detail);
         }
@@ -1226,6 +1279,7 @@ pub async fn read_artifact(
         http_allowed_hosts: Vec::new(),
         run_outcomes: Default::default(),
         call_id: None,
+        step_submit: Default::default(),
     };
     let abs = match PathGuard::check(&path, &ctx) {
         Ok(p) => p,
