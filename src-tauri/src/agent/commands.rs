@@ -641,6 +641,102 @@ async fn probe_run_pending(runtime: &AgentRuntime, agent_id: &str) -> Option<ser
 }
 
 /// 组装一次状态详情（读 run_registry + 探测审批 Hub）。
+/// 状态签名：够回答"闸换了没有、换成哪一道"，不含大字段。
+/// 只从 `build_status_detail` 的产出里取，不另读任何状态源。
+fn status_signature(d: &AgentStatusDetail) -> String {
+    let (kind, ident) = match &d.pending {
+        Some(p) => {
+            let kind = p.get("kind").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let req = p.get("request");
+            let ident = match kind.as_str() {
+                // 审批卡：approvalId 变了就是换了一张卡（同一张不算变化）
+                "tool" => req
+                    .and_then(|r| r.get("approvalId"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                // 恢复卡：用步骤号 + task_id，避免同一屏反复抖动
+                "recovery" => format!(
+                    "{}:{}",
+                    req.and_then(|r| r.get("step")).and_then(|v| v.as_u64()).unwrap_or(0),
+                    req.and_then(|r| r.get("task_id")).and_then(|v| v.as_str()).unwrap_or("")
+                ),
+                _ => kind.clone(),
+            };
+            (kind, ident)
+        }
+        None => (String::new(), String::new()),
+    };
+    format!(
+        "{}|{}|{}|{}|{}",
+        d.status, d.waiting_approval, d.recovery_waiting, kind, ident
+    )
+}
+
+/// 外部驱动的等待原语：阻塞到 `run_id` 的**状态签名变化**、进入终态，或超时。
+///
+/// 为什么要有它：此前外部驱动只能轮询 `agent_get_status`。真机量过一次
+/// 「审批 300s 超时 → 恢复卡 900s 超时」这条链，轮询打了二十多分钟、每轮重新解析
+/// 一遍完整状态；而调用方真正要知道的只有"闸换了没有、换成哪一道、原因是什么"。
+/// `agent_wait_task` 只认终态与审批挂起，覆盖不到恢复门禁与门禁之间的切换。
+///
+/// 它**不引入第二套真相来源**：读的就是 `build_status_detail`，与 `agent_get_status`
+/// 同一个函数；"变化"由该函数产出的签名比较得出。台账记录被回收（run_id 不存在）
+/// 时按 `gone` 返回而不是报错——那正是等待方要知道的结果。
+pub async fn wait_for_state_change(
+    runtime: State<'_, AgentRuntime>,
+    run_id: String,
+    timeout_ms: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    let timeout = std::time::Duration::from_millis(timeout_ms.unwrap_or(180_000));
+    let started = std::time::Instant::now();
+    // 进门这一次也要走 gone 分支：调用方拿到一个已回收的 run_id 时，
+    // "它没了"就是它要知道的事实，而不是一个错误。
+    let base = match build_status_detail(&runtime, &run_id).await {
+        Ok(d) => status_signature(&d),
+        Err(_) => {
+            return Ok(serde_json::json!({
+                "changed": false, "reason": "gone", "elapsed_ms": 0u64,
+                "before": "gone", "after": "gone", "detail": null,
+            }));
+        }
+    };
+    loop {
+        let (sig, detail, terminal) = match build_status_detail(&runtime, &run_id).await {
+            Ok(d) => {
+                let s = status_signature(&d);
+                let t = matches!(
+                    d.status.as_str(),
+                    "done" | "error" | "cancelled" | "partial" | "blocked"
+                );
+                (s, Some(d), t)
+            }
+            // 台账记录已回收：状态不可再变，按终态返回
+            Err(_) => ("gone".to_string(), None, true),
+        };
+        let elapsed = started.elapsed().as_millis() as u64;
+        if terminal {
+            return Ok(serde_json::json!({
+                "changed": sig != base, "reason": "terminal", "elapsed_ms": elapsed,
+                "before": base, "after": sig, "detail": detail,
+            }));
+        }
+        if sig != base {
+            return Ok(serde_json::json!({
+                "changed": true, "reason": "state_changed", "elapsed_ms": elapsed,
+                "before": base, "after": sig, "detail": detail,
+            }));
+        }
+        if started.elapsed() >= timeout {
+            return Ok(serde_json::json!({
+                "changed": false, "reason": "timeout", "elapsed_ms": elapsed,
+                "before": base, "after": sig, "detail": detail,
+            }));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
 async fn build_status_detail(
     runtime: &AgentRuntime,
     run_id: &str,

@@ -624,6 +624,15 @@ async fn call_tool(app: &AppHandle, name: &str, args: &Value) -> Value {
                 Err(e) => json!({ "error": e }),
             }
         }
+        "agent_wait_for_state" => {
+            let rt = app.state::<AgentRuntime>();
+            let run_id = args.get("run_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64());
+            match commands::wait_for_state_change(rt, run_id, timeout_ms).await {
+                Ok(r) => json!(r),
+                Err(e) => json!({ "error": e }),
+            }
+        }
         "agent_submit_approval" => {
             let rt = app.state::<AgentRuntime>();
             let agent_id = args.get("agentId").and_then(|v| v.as_str()).map(|s| s.to_string());
@@ -1563,6 +1572,14 @@ assistantAnswer/thinkingContent——否则 agent_conversation_round 的正文�
             "agent_wait_task",
             "轮询等待 run_id 终态（done/error）；但若任务卡在人工审批，立即带 interrupted=true 返回（而非空转超时），让外部 Agent 去提交审批决策。传 timeout_ms 控制上限。",
             json!({ "type": "object", "properties": { "run_id": { "type": "string" }, "timeout_ms": { "type": "number" } }, "required": ["run_id"] }),
+        ),
+        tool(
+            "agent_wait_for_state",
+            "阻塞等待 run_id 的**状态签名变化**（闸换了没有、换成哪一道）、进入终态，或超时。返回 `{changed, reason(terminal|state_changed|timeout|gone), elapsed_ms, before, after, detail}`，detail 就是 agent_get_status 的完整返回体（含 pending.kind / approvalId / tier）。用途：驱动长任务时用它取代轮询 agent_get_status——审批门禁、计划门禁、恢复门禁之间的每一次切换都会立刻拿到，不用自己每 20 秒解析一遍。读的是与 agent_get_status 同一个函数，不引入第二套状态源。run_id 不存在（台账被回收）按 reason=gone 返回而非报错。",
+            json!({ "type": "object", "properties": {
+                "run_id": { "type": "string" },
+                "timeout_ms": { "type": "number", "description": "默认 180000（3 分钟）。要等过审批 300s + 恢复 900s 整条链就传 1500000" }
+            }, "required": ["run_id"] }),
         ),
         tool(
             "agent_submit_approval",
