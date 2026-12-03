@@ -53,6 +53,13 @@ pub const RISKY_SIGNALS: &[(&str, &str)] = &[
     ("sys", "appdata"),
 ];
 
+/// 「越出授权工作区」这条命中理由的专用标记（不是表里的特征串）。
+///
+/// 为什么要有它：`sys` 类的成立条件有两种——路径里出现系统目录特征，或者单纯落在工作区之外。
+/// 两者该说的话不一样。此前共用表里第一条 `c:\windows` 当理由，卡片就把
+/// `E:\...\proof.txt` 讲成「命中受保护信号 [sys:c:\windows]」。见 `evaluate_edge` 的 T1⑤ 注释。
+pub const OUTSIDE_WORKSPACE_SIGNAL: &str = "工作区之外";
+
 /// 边/操作类型（从工具名映射；只读操作不产生边，恒放行）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EdgeOp {
@@ -173,11 +180,24 @@ pub fn evaluate_edge(
         let hay_norm = hay.replace('\\', "/");
         for (category, pattern) in RISKY_SIGNALS {
             let pat_norm = pattern.replace('\\', "/");
-            // sys 目录特征与「工作空间外」分开判定
+            // sys 目录特征与「工作空间外」分开判定。
+            // T1⑤（2026-12-03 真机验出）：**先按特征匹配，再按越界兜底**，且越界要说成越界。
+            // 原先写成 `is_outside_workspace(...) || 特征命中`，无论哪个成立都回显当前这一行的
+            // 特征串——于是 `E:\...\t1-outside\proof.txt` 这种纯越界目标会被说成
+            // 「命中受保护信号 [sys:c:\windows]」：判定对、理由错。而 T1 之后卡片理由
+            // 已是用户唯一的解释来源，错理由等于把一次正确的拦截讲成假话。
             let hit = if *category == "sys" {
-                is_outside_workspace(target, workspace)
-                    || hay.contains(pattern)
-                    || hay_norm.contains(&pat_norm)
+                if hay.contains(pattern) || hay_norm.contains(&pat_norm) {
+                    true // 路径里确实出现系统目录特征，理由就用这条特征
+                } else if is_outside_workspace(target, workspace) {
+                    return Some(PolicyHit {
+                        category,
+                        pattern: OUTSIDE_WORKSPACE_SIGNAL,
+                        target: target.clone(),
+                    });
+                } else {
+                    false
+                }
             } else {
                 hay.contains(pattern) || hay_norm.contains(&pat_norm)
             };
@@ -298,7 +318,11 @@ mod tests {
             &["D:\\Other\\project\\x.txt".into()],
             Some(WS),
         );
-        assert_eq!(hit.expect("工作空间外应命中 sys").category, "sys");
+        let h = hit.expect("工作空间外应命中 sys");
+        assert_eq!(h.category, "sys");
+        // T1⑤：理由要指到"越界"本身，而不是表里第一条 sys 特征（历史上回显的是 c:\windows，
+        // 于是卡片对一个 D 盘目标说"命中 c:\windows"——用户照着找永远找不到）。
+        assert_eq!(h.pattern, OUTSIDE_WORKSPACE_SIGNAL, "{h:?}");
     }
 
     #[test]

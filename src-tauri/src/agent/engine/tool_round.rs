@@ -527,7 +527,10 @@ pub(crate) async fn run_tool_calls_round(
                 description: format!("智能体请求执行命中风险策略的操作：{}", tool_name),
                 args: serde_json::to_string(&args).unwrap_or_default(),
                 kind: detect_kind(&tool_name, &args),
-                hint: Some("该操作命中敏感路径特征。拒绝可填写原因引导纠偏。".into()),
+                // T1⑤：helper 文案跟着改准。原先写死「该操作命中敏感路径特征」，
+                // 但现场升档有两类原因——越出工作区 / 命中受保护路径，前者跟"敏感路径特征"无关。
+                // 具体是哪一类由下面的 reason 给出（那里已按真机反馈分开措辞），这里只做中性概括。
+                hint: Some("这一步要动到工作区之外，或落在受保护的位置上。拒绝可填写原因引导纠偏。".into()),
                 reason: Some(reason),
                 // 本地域不再有"记住这条授权"这回事：grant_key 恒空，前端的记住勾选
                 // 随之为空。host 域用自己的授权表，走另一条分支。

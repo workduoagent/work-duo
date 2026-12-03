@@ -151,12 +151,23 @@ pub fn escalate(
     let edge = edge?;
     let targets = crate::agent::engine::policy::edge_targets(edge, args);
     let hit = crate::agent::engine::policy::evaluate_edge(edge, &targets, workspace)?;
-    Some(Escalation {
-        reason: format!(
+    // T1⑤：越界与"命中某条系统目录特征"是两件事，卡片必须分开说。
+    // 修前 E 盘的越界目标会被报成 [sys:c:\windows]，用户照着这句话去找"哪里碰了
+    // Windows 目录"，永远找不到原因——正确的拦截配了个错误的解释。
+    let reason = if hit.pattern == crate::agent::engine::policy::OUTSIDE_WORKSPACE_SIGNAL {
+        format!(
+            "{tool} 的目标 {} 越出了授权工作区（根：{}）。模式「{}」按能力放行这一档的动作，但越过边界这一次要你点头",
+            hit.target,
+            workspace.unwrap_or("未绑定"),
+            mode.label()
+        )
+    } else {
+        format!(
             "{tool} 的目标 {} 命中受保护信号 [{}:{}]。模式「{}」按能力放行这一档的动作，但这一次要你点头",
             hit.target, hit.category, hit.pattern, mode.label()
-        ),
-    })
+        )
+    };
+    Some(Escalation { reason })
 }
 
 #[cfg(test)]
@@ -268,7 +279,15 @@ mod tests {
         // 越出工作区根（无信号词，仅凭位置）
         let e = esc(RunMode::Controlled, Some(EdgeOp::Wrote), json!({"path": "D:\\other\\a.txt"}))
             .expect("越出 workspace 必须升档");
-        assert!(e.reason.contains("sys"), "{}", e.reason);
+        // T1⑤：这条理由必须说"越界"，不能借表里第一条 sys 特征（c:\windows）的名字说话。
+        // 修前这里断言的是 reason 含 "sys"——那正是把正确拦截讲成假话的写法。
+        assert!(e.reason.contains("越出了授权工作区"), "{}", e.reason);
+        assert!(e.reason.contains(WS), "理由里要带上工作区根，用户才看得懂越到哪了：{}", e.reason);
+        assert!(
+            !e.reason.contains("c:\\windows") && !e.reason.contains("sys:"),
+            "纯越界目标不该出现任何系统目录特征：{}",
+            e.reason
+        );
         // 自治档放行命令本身，但脚本正文里点名 .env 仍要点头（与计划授权同源）
         let cmd = escalate(
             RunMode::WorkspaceAuto,
@@ -279,6 +298,22 @@ mod tests {
         )
         .expect("自治档里命令命中受保护路径必须升档");
         assert!(cmd.reason.contains(".env"), "{}", cmd.reason);
+    }
+
+    /// T1⑤ 的另一半：路径里**真的**出现系统目录特征时，理由要指到那条特征，
+    /// 不能被"越界"这条更笼统的说法盖掉——两者都给结论，但只有前者更可操作。
+    #[test]
+    fn system_directory_pattern_is_reported_as_itself_not_as_boundary() {
+        let e = escalate(
+            RunMode::WorkspaceAuto,
+            "native__write_file",
+            Some(EdgeOp::Wrote),
+            &json!({"path": "C:\\Windows\\System32\\drivers\\etc\\hosts"}),
+            Some(WS),
+        )
+        .expect("系统目录必须升档");
+        assert!(e.reason.contains("[sys:c:\\windows]"), "{}", e.reason);
+        assert!(!e.reason.contains("越出了授权工作区"), "{}", e.reason);
     }
 
     #[test]
