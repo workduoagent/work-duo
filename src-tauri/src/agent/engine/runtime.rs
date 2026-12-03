@@ -375,6 +375,10 @@ impl AgentRuntime {
         // 因为用户已显式给出待执行的 DAG，必须进入流水线。
         if intent.is_simple_chat() && plan_override.is_none() {
             run_simple_chat(app, &cfg, &prompt, &task.cancel_flag, &simple_tools).await;
+            // T2：简单对话分支同样要收尾体检。早先我只在复合分支后面挂了钩子，
+            // 结果"回答一句就结束"的运行完全跳过了检查——而配置面的承诺是"每次运行收尾都执行"。
+            // 承诺说过就要兑现：要么两处都跑，要么改文案；这里选跑（成本低，且漏跑正是台账说谎）。
+            run_health_gate(app, &cfg).await;
             return;
         }
 
@@ -618,28 +622,8 @@ impl AgentRuntime {
             Self::forced_memory_settle(app, &cfg, &plan.goal_summary, &settle_input).await;
         }
 
-        // T2 活体回路：run 收尾执行工程自己声明的构建/测试/lint 检查。
-        // 位置选在流式终态之前——结论要进 `decide_terminal` 的健康档（由 commands.rs 收尾时读），
-        // 晚一步就只能写日志，台账照样把"项目已经坏了"记成 succeeded。
-        // 没声明检查的工程返回 None ⇒ 一条命令都不跑、不改终态、不写库：T2 对未配置零行为变化。
-        match crate::agent::engine::round_compactor::get_pool(app).await {
-            Ok(pool) => {
-                if let Some(report) = crate::agent::health::run_for_run(
-                    &pool,
-                    &events::current_run_id(),
-                    cfg.project_id.as_deref(),
-                    cfg.workspace.as_deref(),
-                )
-                .await
-                {
-                    if !report.all_passed() {
-                        events::mark_run_health_failed(report.detail.clone());
-                        events::emit_status(app, &format!("⚠️ {}", report.detail));
-                    }
-                }
-            }
-            Err(e) => tracing::warn!("[agent] health: 取池失败，本轮跳过活体检查：{e}"),
-        }
+        // T2 活体回路：run 收尾执行工程自己声明的构建/测试/lint 检查（见 `run_health_gate`）。
+        run_health_gate(app, &cfg).await;
 
         // 阶段四：合并全局执行视图，切片流式推送终态文本（#20260918011 工作空间模式打字机：
         // 原实现一次性整段下发，观感「一起输出」；改为与自由会话同款逐片流式，推完再收尾 done）。
@@ -999,6 +983,36 @@ pub(crate) fn clip(s: &str, max: usize) -> String {
 /// 用户可见正文截断：与 `clip` 不同，不带「…(共N字符)」注记——注记混进回复正文
 /// 观感差且会随回填落库（2026-09-21 轮 9 实锤：assistant_answer 存的是 530 字
 /// 带注记截断版）。仅用于面向用户的正文；日志/调试仍用 `clip`。
+/// T2 活体检查的收尾闸门——**复合分支与简单对话分支共用同一个出处**。
+///
+/// 为什么两条分支都要调：配置面的承诺是"该工程下的每次运行收尾都会执行"。
+/// 早先我只在复合分支后面挂了钩子，实测就出现"同一个工程，一次 failed、一次连
+/// `agent_run_health` 都没有行"——因为那句"回答我"被判成 SIMPLE_CHAT 后在分支 A 直接 return 了。
+/// 承诺兑现不了就得改文案，这里选补齐行为（漏跑一次检查正是台账说谎）。
+///
+/// 未声明检查的工程 `run_for_run` 返回 `None` ⇒ 一条命令都不跑、不改终态、不写库，
+/// 对没配置的工程保持零行为变化。
+async fn run_health_gate(app: &AppHandle, cfg: &AgentRuntimeConfig) {
+    match crate::agent::engine::round_compactor::get_pool(app).await {
+        Ok(pool) => {
+            if let Some(report) = crate::agent::health::run_for_run(
+                &pool,
+                &events::current_run_id(),
+                cfg.project_id.as_deref(),
+                cfg.workspace.as_deref(),
+            )
+            .await
+            {
+                if !report.all_passed() {
+                    events::mark_run_health_failed(report.detail.clone());
+                    events::emit_status(app, &format!("⚠️ {}", report.detail));
+                }
+            }
+        }
+        Err(e) => tracing::warn!("[agent] health: 取池失败，本轮跳过活体检查：{e}"),
+    }
+}
+
 pub(crate) fn clip_plain(s: &str, max: usize) -> String {
     let total = s.chars().count();
     if total <= max {
@@ -1098,5 +1112,20 @@ mod tests {
             2,
             "计划批准后的受控升级应正好两处（审批与修改各一处）；数量变了说明耦合回来了或升级丢了"
         );
+    }
+
+    /// T2 回归锚：**两条退出分支都必须过活体闸门**。
+    /// 我只在复合分支后面挂钩子的那一版，简单对话的 run 完全跳过检查——
+    /// 而配置面写的是"该工程下的每次运行收尾都会执行"，实测就是"同工程一次 failed、一次没跑"。
+    /// 这条断言的意义：将来再加第三条提前 return 分支时，它会提醒补上（或提醒你改文案）。
+    #[test]
+    fn health_gate_runs_on_both_exit_branches() {
+        let shipped = include_str!("runtime.rs").split("#[cfg(test)]").next().unwrap_or("");
+        assert_eq!(
+            shipped.matches("run_health_gate(app, &cfg).await").count(),
+            2,
+            "活体闸门应在「简单对话」与「复合任务」两条分支各调一次"
+        );
+        assert!(shipped.contains("async fn run_health_gate("), "闸门应只有一个出处，不要在分支里复制实现");
     }
 }

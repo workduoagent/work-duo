@@ -147,7 +147,54 @@ pub fn parse_failures(stdout: &str, stderr: &str) -> (Vec<Failure>, usize) {
     let mut out: Vec<Failure> = Vec::new();
     let mut dropped = 0usize;
 
-    let push = |file: &str, line: u32, rest: &str, out: &mut Vec<Failure>, seen: &mut std::collections::HashSet<(String, u32)>, dropped: &mut usize| {
+    // message 的取法（这是"报得出哪一行"之外的一半——"为什么"）。优先级：
+    //  1. 命中位置之后同一行还有内容 → 用它（tsc `src/a.ts(42,7): error TS2304: …`）；
+    //     但 `in main` 这种"函数名尾巴"不算信息（python  traceback 每行都以它结尾）；
+    //  2. 上一行是错误/警告标题 → 用上一行（cargo：`error[E0308]: mismatched types` 在 `--> file:12:5` 之上）；
+    //  3. 否则取下一行非空行（python：`File "x", line 42, in main` 之下就是出错的语句本身）。
+    // 早先这里直接把命中片段（=文件路径）当 message 写进台账，等于把
+    // "fail.py:4 ｜ fail.py" 这种废话给用户看——位置报了两次，原因一个字没多说。
+    let message_for = |at: usize, end: usize| -> String {
+        let line_start = blob[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let line_end = blob[end..].find('\n').map(|i| end + i).unwrap_or(blob.len());
+        let rest = blob[line_end.min(end)..]
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_start_matches([',', ':', ' ', ')'])
+            .trim()
+            .to_string();
+        let informative = |s: &str| s.chars().count() >= 4 && !s.starts_with("in ");
+        if informative(&rest) {
+            return rest.chars().take(200).collect();
+        }
+        let prev = blob[..line_start]
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .to_string();
+        let prev_is_header = prev.contains("error") || prev.contains("warning") || prev.contains("assert");
+        let next = blob[line_end..]
+            .lines()
+            .skip(1)
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .to_string();
+        let pick = if prev_is_header {
+            prev
+        } else if !next.is_empty() {
+            next
+        } else {
+            prev
+        };
+        pick.chars().take(200).collect()
+    };
+
+    let mut push = |file: &str, line: u32, at: usize, end: usize| {
         let file = file.trim().replace('\\', "/");
         if file.is_empty() {
             return;
@@ -156,28 +203,20 @@ pub fn parse_failures(stdout: &str, stderr: &str) -> (Vec<Failure>, usize) {
             return; // 同一处重复出现（cargo 常一条报三遍）不占额度
         }
         if out.len() >= MAX_FAILURES {
-            *dropped += 1;
+            dropped += 1;
             return;
         }
-        let message: String = rest.trim().chars().take(200).collect();
+        let message = message_for(at, end);
         out.push(Failure { file, line, message });
     };
 
-    for (re, capture_rest_of_line) in [(&re_path_line, true), (&re_pyfile, false)] {
+    for (re, _) in [(&re_path_line, true), (&re_pyfile, false)] {
         let Ok(re) = re else { continue };
         for cap in re.captures_iter(&blob) {
             let Some(f) = cap.get(1) else { continue };
             let Some(l) = cap.get(2) else { continue };
             let line = l.as_str().parse::<u32>().unwrap_or(0);
-            // 整行余文作 message；python 那类行里没信息，就回填命中片段本身
-            let rest = if capture_rest_of_line {
-                let line_start = blob[..f.start()].rfind('\n').map(|i| i + 1).unwrap_or(0);
-                let line_end = blob[f.start()..].find('\n').map(|i| f.start() + i).unwrap_or(blob.len());
-                &blob[line_start..line_end]
-            } else {
-                ""
-            };
-            push(f.as_str(), line, if rest.is_empty() { f.as_str() } else { rest }, &mut out, &mut seen, &mut dropped);
+            push(f.as_str(), line, f.start(), l.end());
         }
     }
     (out, dropped)
@@ -383,16 +422,28 @@ mod tests {
         assert_eq!(f[0].file, "src/agent/health.rs");
         assert_eq!(f[0].line, 120);
         assert_eq!(dropped, 0);
+        // message 要带"为什么"，不是把文件路径再说一遍（这是修前台账里的实际内容）
+        assert!(
+            f[0].message.contains("mismatched types"),
+            "cargo 的错误标题在 --> 上一行：{}",
+            f[0].message
+        );
+        assert!(!f[0].message.contains("health.rs"), "message 不该重复路径：{}", f[0].message);
 
-        // tsc 的 file(line,col)
+        // tsc 的行号在括号里（这条也是修前正则漏掉的格式）
         let tsc = "src/pages/agent-studio/runs.tsx(42,7): error TS2304: Cannot find name 'x'.\n";
         let (f, _) = parse_failures(tsc, "");
         assert_eq!((f[0].file.as_str(), f[0].line), ("src/pages/agent-studio/runs.tsx", 42));
+        assert!(f[0].message.contains("TS2304"), "{}", f[0].message);
 
-        // python / pytest 的 File "x", line N
-        let py = "Traceback (most recent call last):\n  File \"scripts/a.py\", line 42, in main\n";
+        // python / pytest：位置行之下才是出错的语句
+        let py = "Traceback (most recent call last):\n  File \"scripts/a.py\", line 42, in main\n    raise ValueError('boom')\nValueError: boom\n";
         let (f, _) = parse_failures(py, "");
-        assert!(f.iter().any(|x| x.file.ends_with("scripts/a.py") && x.line == 42), "{f:?}");
+        let hit = f.iter().find(|x| x.file.ends_with("scripts/a.py") && x.line == 42);
+        assert!(hit.is_some(), "{f:?}");
+        let m = &hit.unwrap().message;
+        assert!(m.contains("raise ValueError") || m.contains("boom"), "python 要给出出错语句：{m}");
+        assert!(!m.contains("scripts/a.py"), "message 不该重复路径：{m}");
     }
 
     #[test]
