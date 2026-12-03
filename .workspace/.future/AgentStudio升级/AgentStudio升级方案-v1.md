@@ -1801,7 +1801,112 @@ Rust 侧本小步未改动（`cargo test --lib` 338 零告警）。
    改名会碰一批文件，需要你点头算不算入本期。
 
 ---
-## 附录 F：T7 原「暂缓不排期」四项排期（细化 + 发散）
+
+## T5-a 落地实况（2026-12-04 01:44，park 状态可见 + 取消路径补上下文）
+
+> 施工面按本附录 E.2 的 T5-a 四步做，行号基准 = 提交 `dd1ce69`。
+> 本节只记**实测到的东西**：改在哪、判据怎么跑、输出是什么、机检在哪、射程到哪。
+
+### 改了什么（四处挂起 + 一处收割 + 一处回填）
+
+1. **挂起入口只有一个**（`src-tauri/src/agent/run.rs`）：`awaiting_decision(app, AwaitingInfo, 等待 Future)`。
+   它把 `park_wait` 的守卫与 `wait.await` 焊在同一个函数体里——漏配 unpark 在结构上不可能，
+   提前 `return` / panic / 外层 Future 被 drop 由守卫的 `Drop` 补写。
+   置位 SQL 只认 `status = running` 的行、**只改 status 不写 `finished_at`**（写了就成了终态）；
+   复原只认 `status = awaiting_decision` 的行（迟到/重复的 unpark 不会把已终结的运行复活）。
+2. **四个挂起落点**（E.2 第 1 步说"三个 request 点"，实况是**四类卡**，多出来的一类是 `ask_user_choice`）：
+   - `engine/tool_round.rs`：新增 `await_approval(app, approval, req, suspended, label)`，
+     把原先逐字符相同的三段（Host 域 / 现场升档 / 敏感工具）"广播 + timeout + 清理"收成一条，
+     挂起态就只在这一处置位；`needs_emit=false`（策略短路自动批）时**既不广播也不置位**——
+     没有卡在等人，写"等待决策"是朝反方向撒谎。
+   - `engine/runtime.rs` 计划门禁：包 `plan_approval.wait()`。这一类**没有超时兜底**
+     （hub 会一直等），正是方案里说的"在等人点头 6 小时"全部发生的地方。
+   - `engine/pipeline.rs` 恢复门禁 ×2：手动那一支包 `recovery.wait()`；无人值守那一支外层
+     120s 超时掐掉时靠守卫 Drop 复原（这条路径没有显式 unpark，是 RAII 在兜）。
+   - `engine/native/memory.rs` 方案选择：包 `timeout(CHOICE_TIMEOUT_SECS, rx)`。
+   - kind 取值沿用 `commands::probe_run_pending` 那张词表（`tool`/`plan`/`recovery`/`choice`），
+     没有另起一名——本仓刚因"状态词汇分裂"修过一次（`fb9a91c`）。
+3. **观测面同步**（漏了就等于只修了库）：置位/复原都回写 `run_registry` 的 `ledger_status`
+   （MCP `agent_get_status` 读的是它，`wait_for_state_change` 的签名也由它算），
+   并新增事件 `agent-run-status`（`events.rs`）；`pages/agent-studio/runs.tsx` 的活刷新
+   订阅从三个事件加到这个第四个——此前"等你点头"只能手动刷新才看得见。
+4. **收割器拆成两条 UPDATE**（E.2 第 2 步，本条与施工图有一处**偏离**，见下）：
+   `run.rs::sweep_orphan_runs_in` 先收敛 `awaiting_decision` → `blocked/orphaned_awaiting`，
+   再收敛 `running` → `blocked/orphaned`。次序有意义：第一条改完，第二条的
+   `status = running` 条件就碰不到那些行。没有写成一条 `status IN (…)` + CASE——
+   那会把两个死法绑回同一个值，而"哪个死法"正是这条判据要区分的东西。
+   `owner_pid` 列缺失时的退路保留（两条各自的 fallback）。
+5. **提前收尾回填**（E.2 第 3 步）：`runtime.rs::persist_aborted_round(app, cfg, prompt, plan, graph, note)`。
+   调用点是 **7 处而不是 1 处**（施工图只点了取消分支，但同类落点有七个提前 `return`）：
+   流水线取消（带图）/ 规划完成后取消 / 抵达计划门禁时已置取消 / 计划被拒 /
+   重新规划期间取消 / 等待期间点停止 / 打开实体图失败。
+   落 `raw_messages_json`（计划正本 + 每步真实状态与摘要 + 中止原因）、`plan_steps`、
+   `assistant_answer`、`thinking_content`/`tool_calls_summary`；后三者与 `round_compactor.rs`
+   新加的 `persist_round_plan_steps_if_empty` 都是 **if-empty 写**，不覆盖前端 `terminal-bridge` 那份。
+   为什么服务端要写 `plan_steps`：此前这一列**只有浏览器写**，于是"页面已关 / 纯 MCP 驱动 / 进程被杀"
+   三种场景下它是空的——而它是"跑到第几步"唯一的人读入口。
+
+### 与施工图的一处偏离（记下，不是偷偷改）
+
+E.2 第 2 步写"收割器保持不动"。实际做不到"不动"：收割 SQL 原本一条 `status IN ('running','awaiting_decision')`
+把两种死法一起盖成 `orphaned`，**判据要求的"两个终态不相等"必须由它来产生**。
+所以动的是收割器，但按第 2 步的本意动——状态词一个不新增，细分只落在 `ended_reason`。
+
+### 判别性判据怎么跑的（真机，dev 实例 `com.workduo.dev`，非模拟）
+
+驱动脚本 `.workspace/.sys_tool/workduo-mcp/scripts/park_cancel_probe.mjs`（本批新增，可重放）：
+`stage1` 起两条真任务并确认现场 → 外层杀 `work-duo.exe` → 重启 → `verdict` 只读库比对；`cancel` 另跑取消场景。
+
+```
+| 场景 | run_id | status | ended_reason | finished_at |
+| A 弹卡不点→杀进程 | 96319426369-1 | blocked | orphaned_awaiting | 有 |
+| B 不弹卡→中途杀进程 | 96319825474-0 | blocked | orphaned | 有 |
+[判据 A/B] 两个终态是否相等：不相等 ✅
+```
+
+- 挂起现场（判据 C，杀进程**之前**采到）：`t+27s A.status=awaiting_decision pending=tool | B.status=running pending=-`
+  ——同一时刻两条运行报的是不同状态，"在等人"与"在干活"第一次在观测面上分开了。
+- B 的靶子是硬的：脚本在日志里看到 `tool_round: 执行工具 native__execute_command`
+  （一条 150s 的 sleep 正在跑）且 `status=running` 之后才让外层杀进程。
+- 对照组：正常跑完的 `run-1796319426345-0` 仍是 `succeeded/done`，新收割分支没误伤活着的收口。
+- 取消场景（判据 D）：`run-1796319918811-0` / round `2b1cb327-8b7b-476f-992d-6ac5ef02e8e9`，
+  第 1 步正在执行 `native__write_file` 时点停止 → 终态 `cancelled/user_cancel`，
+  `raw_messages_json` 470 字符（含 `[运行中止：任务已被用户取消]` 与"已完成 0/3 步，逐步实况：
+  步骤1「创建 one.txt」=running / 步骤2=pending / 步骤3=pending"）、`plan_steps` 195 字符、`end_time` 已封。
+  **反证在这**：正常收尾写的是三条摘要，不会出现"运行中止"字样——所以这一份确实是引擎在取消点回填的。
+- 单测层同一条判据也钉了：`cargo test --lib agent::run::` 的
+  `killed_while_parked_and_killed_mid_step_converge_differently`。
+  反向验证做过：把收割器两条 UPDATE 的原因码改成同一个，该测试立即红
+  （`assertion left == right failed: left: Some("orphaned") right: Some("orphaned_awaiting")`），
+  改回来又绿——判据不是永远绿的摆设。
+
+### 机检在哪（防复发，不是防这一次）
+
+| 机检 | 位置 | 挡的是什么 |
+|---|---|---|
+| `every_decision_card_broadcast_parks_the_ledger` | `run.rs` 单测（扫 `src/agent/**/*.rs`） | 新增第五类卡忘了 park（P1 换地方复发） |
+| `only_this_module_writes_the_parked_status` | 同上 | 别处再写一份 `awaiting_decision` 字面量（词汇表不再是唯一源）；并反向确认产生方还在 |
+| `park_marks_awaiting_without_terminal_side_effects` / `unpark_only_restores_parked_rows` / `parked_run_can_still_be_finalized` / `unparked_run_sweeps_as_mid_step_not_parked` | `run.rs` 单测（吃真实 `init.sql`） | park 写了 `finished_at`、unpark 复活终态行、等待中写不上终态、决策后又把"干活中被杀"冒领成"等人中被杀" |
+| `every_early_exit_backfills_round_context` | `runtime.rs` 单测（源码扫描：每条提前收口出口上方 14 行内必须有回填；出处总数钉死 7 调用 + 1 定义 = 8） | 以后再加一条提前 `return` 分支不回填轮次材料（P2 换地方复发） |
+| 「Rust 侧每个终态原因都有中文标签」 | `src/pages/agent-studio/runs.test.ts`（清单从 `run.rs` 抠） | 新增原因码在前端显示成裸码 |
+| 「运行记录页订阅了挂起状态事件」 | 同上 | 有人删掉 `agent-run-status` 订阅，界面上又看不见挂起 |
+| ③④ 两条机制名 + 描述词汇 | `.workspace/.sys_tool/workduo-mcp/scripts/mcp-contract-check.mjs` | 契约文本不再说得出挂起档（驱动方读不懂），或 `agent_get_status` 描述漏 `awaiting_decision`/`orphaned_awaiting` |
+
+### 没做的 / 留给 T5-c 的（诚实计数）
+
+1. **步骤内的逐条消息仍不落盘**（P6 的根治）：`run_subtask` 还没把每步 `messages` 交回来，
+   所以取消的运行能续到"哪一步做完、产出是什么"，接不住"那一步里模型逐条说过什么"。
+   这条射程已写进 `raw_messages_json` 正文与 `SKILL.md`，不让人误以为能逐字恢复。
+2. **`ask_user_choice` 的挂起明细仍不进 `probe_run_pending`**（P8 同源）：
+   它挂起时 `waitingApproval` 仍是 false，靠 `status='awaiting_decision'` 才看得出在等人。
+   已在 `mcp_server.rs` 的 `agent_get_status` 描述里写明这条空洞，不让人把"查不到挂起"读成"没有挂起"。
+3. **嵌套挂起不做计数栈**：同一个 run 若在外层卡未答时又进第二类卡，后一次 park 命中不了
+   （`status` 已不是 `running`），复原按一层算。真机路径上四张卡不会同刻挂起
+   （每处都是"等完一张才走下一步"），但这是已知简化，T5-c 若改并发执行要重新看。
+4. **续跑本身没做**（那是 T5-c），本批只保证"续跑要的材料不再缺席"。
+
+---
+
 
 > 🔴 **取证声明**：这四项本会话**一行源码都没读过**。每条的第一个子项都是取证，不是实现。
 > QBot 派活时必须把取证当独立可验收的一步，不许跳过——跳过就是 §9.1 说的"在空地上盖楼"。

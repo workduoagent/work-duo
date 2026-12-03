@@ -132,6 +132,10 @@ const MECHANISMS = [
   { term: '成员审批只认 approve（未知决策串按拒绝）', probe: 'eq_ignore_ascii_case("approve")', mustHaveCodeHit: true },
   { term: '自动跳过也记降级（never 档不再假报 succeeded）', probe: '已自动跳过，未真正完成', mustHaveCodeHit: true },
   { term: "agent_get_status 回读台账（source='ledger'）", probe: 'fn ledger_status', mustHaveCodeHit: true , contractTerm: 'source=' },
+  // ── T5-a（2026-12-04）：挂起可见与提前收尾留材料，两条都是对外承诺过的行为 ──
+  { term: 'awaiting_decision（等人点头时台账/状态有挂起档）', probe: 'pub async fn awaiting_decision', mustHaveCodeHit: true, expectContractText: true, contractTerm: 'awaiting_decision' },
+  { term: 'orphaned_awaiting（等决策时被杀 ≠ 干活中被杀）', probe: 'ORPHANED_AWAITING', mustHaveCodeHit: true, expectContractText: true, contractTerm: 'orphaned_awaiting' },
+  { term: '提前收尾回填轮次（取消的运行不留空转录）', probe: 'async fn persist_aborted_round', mustHaveCodeHit: true, expectContractText: true, contractTerm: 'raw_messages_json' },
 ]
 const DECL_FILES = /src[\\/]types[\\/]|agent-mapper\.ts|mcpBridge-validate\.ts|src[\\/]core[\\/]mapper/
 const isComment = (l) => /^\s*(\/\/|\/\*|\*|#)/.test(l)
@@ -265,6 +269,17 @@ function checkEnums() {
   const missing = ['succeeded', 'partial', 'blocked', 'failed', 'cancelled'].filter((v) => !d.includes(v))
   if (missing.length) viol('enum', 'agent_get_status 描述', `台账终态取值未出现在描述里：${missing.join(',')}`, [`${rel(RUN_RS)}:status`])
   if (!d.includes('completed_with_skips')) warn('enum', 'agent_get_status 描述', '描述未点名 completed_with_skips')
+  // T5-a：`awaiting_decision` 与 `orphaned_awaiting` 都是台账**真的会产生**的取值
+  //（前者由 run::awaiting_decision 在四类挂起点写，后者由启动清扫按死前状态细分）。
+  // 描述里说不出 = 驱动方不知道有这一档，等于 P1 换了个形式还在：库里有值、外面读不懂。
+  const parked = ['awaiting_decision', 'orphaned_awaiting'].filter((v) => !d.includes(v))
+  if (parked.length) viol('enum', 'agent_get_status 描述漏挂起词汇',
+    `台账会产生这些取值但对外描述没写：${parked.join(',')}（驱动方会把"在等人点头"读成"还在干活"）`,
+    [`${rel(RUN_RS)}:status`, `${rel(MCP_RS)}:agent_get_status`])
+  else notes4.push('✅ 挂起词汇（awaiting_decision / orphaned_awaiting）已进对外描述')
+  // 挂起态的产生方必须仍然在（删掉 run.rs 的 park 写路径 = P1 原样回来，而描述里那句话会变成谎）
+  if (!/bind\(status::AWAITING_DECISION\)/.test(src)) viol('enum', 'AWAITING_DECISION 没有产生方',
+    '状态常量在、但没人往台账写它（P1 的原始形态）', [`${rel(RUN_RS)}:park_in`])
   // 裸字面量：ended_reason 出现了值但常量表没有 → 词汇表不是唯一源
   const reasonVals = new Set(Object.values(rs).map((x) => x.value))
   const sqlReasons = [...src.matchAll(/ended_reason\s*=\s*'([a-z_]+)'/g)].map((m) => [m[1], lineOf(src, m.index)])

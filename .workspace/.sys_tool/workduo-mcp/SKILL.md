@@ -385,6 +385,33 @@ npm run squad:gate   # 同 gate
    （`..\` / 其它盘符 / UNC）会被与 `native__execute_command` 同一条边界规则拒跑并记为未通过
    （`exit_code=NULL`，summary 写明"命令越出工程边界，引擎拒跑"）。
 
+#### 2026-12-04 起（T5-a 挂起态可见 + 提前收尾留材料，外部驱动必读）
+
+1. **`status='awaiting_decision'` 从此真的有值了**（此前它只在常量表里声明，全仓没有产生方）。
+   四类人工卡片在挂起期间都会把台账与 `agent_get_status` 翻成它：
+   `tool`（高危操作审批）、`plan`（计划确认）、`recovery`（步骤失败处置）、
+   `choice`（`ask_user_choice` 的方案选择）。kind 与 `pending.kind` 同一张词表，不是两套名字。
+   **它是活的半终态**：既不是在干活，也没结束——`is_terminal_status` 不认它。
+   驱动方正确的读法：看到 `awaiting_decision` 就去应答（`agent_submit_approval` /
+   `agent_submit_plan_decision` / `agent_submit_recovery_decision`），别去重发任务。
+   `agent_wait_for_state` 在"开始等人"与"收到决策"两个时刻都会以 `reason=state_changed` 立刻返回，
+   不需要自己每 20 秒轮询状态。
+2. **`blocked` 现在分两种死法**（`ended_reason` 细分，状态词没加档）：
+   `blocked` + `orphaned` = 干活中被杀；`blocked` + `orphaned_awaiting` = **那张卡正等人点头时被杀**。
+   续跑点因此不同：前者要重跑那一步，后者要先把那张卡重新显示/重新应答。
+   按旧脚本只判 `status=='blocked'` 的仍然工作，只是分不清这两种——想分就判 `ended_reason`。
+3. **取消、计划被拒、规划后即刻取消、实体图打不开——四种提前收尾都会回填轮次材料**：
+   `raw_messages_json`（计划正本 + 每步真实状态与摘要 + 中止原因）、`plan_steps`、
+   `assistant_answer`、`thinking_content`/`tool_calls_summary`（全部 if-empty 写，不覆盖前端那份）。
+   🔴 **射程写死在这里**：接得住"哪一步做完了、产出是什么"，**接不住**"那一步里模型逐条说过什么"
+   ——后者要 `run_subtask` 交出每步 messages，属 T5-c，本轮不假称有。
+4. 以上三条各有机检，改坏了会红：`cargo test --lib` 的
+   `agent::run::tests::killed_while_parked_and_killed_mid_step_converge_differently`（两个终态必须不等）、
+   `every_decision_card_broadcast_parks_the_ledger`（新增一类卡却忘了 park）、
+   `only_this_module_writes_the_parked_status`（状态词汇表必须仍是唯一源）、
+   `agent::engine::runtime::tests::every_early_exit_backfills_round_context`（新增提前 return 分支必须补回填），
+   以及本脚本第④项（描述漏挂起词汇即违例）。
+
 ### 标准驱动循环（无人值守推荐形态）
 
 ```text
