@@ -41,12 +41,18 @@
 - **T3-b 真机三条硬判据已过**（dev 实例 + 内建 MCP 驱动真实运行，非模拟）：撤 seq=3 后 `FOUR→four`
   而 seq=2 插入的那行**留着**（块级，整盘快照给不出）；再撤 seq=2 后与最初输入**逐字节**相同，
   连引擎顺手丢掉的 `` 都补回来；`hunks_json=NULL` 的行按块撤销被拒、`restore_file` 从真实快照逐字节取回。
-- **T3-b 未验项**：撤销按钮在 webview 里的点击路径（与 T3-a 同一欠项，无可驱动浏览器）；
+- **T3-b 的 webview 点验已完成**（12-03 晚）：起应用带 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9223`，
+  再用全局 `@playwright/cli` 自带的 playwright `connectOverCDP` 接进去，**零新增依赖**。
+  四条判据真点通：拒绝原因留在框里且不动文件 / 只退一块 / 整文件逐字节回快照 / 新建文件被删掉。
+  抓出三个真缺陷（都有机检）：`hunks_json` 蛇形键 vs TS 驼峰（页面显示「第 NaN 行」）、
+  快照体积显示成「0 KB」、首页 `getTodayStats` 引用了不存在的 `agent_squad_round.end_time`
+  （⇒ 永久挂「部分数据加载失败」，又被 `Promise.allSettled` 吞掉、控制台不打日志）。
+  **口径改变**：M0 起每批挂的「webview 排版待他点」欠项到此为止，后续 UI 判据我自己能验。
   撤销/恢复**只有 Tauri 命令、没有 MCP 工具入口**——外部编程工具能整盘回退还不能按块撤销，
   补它要动 98 工具的 MCP 契约面，**待他点头**。
 - 未验项（M2 遗留，诚实计数）：全局层只到单测（没在用户 home 建文件）、MCP 服务数那半没真跑 4 个服务、
   webview 排版仍待用户看。
-- 基线数字（T3-b 后实测）：`cargo test --lib` **336**（零告警）｜`vitest` **258 / 30 文件**｜`tsc` 0 error｜
+- 基线数字（T3-b + webview 点验后实测）：`cargo test --lib` **337**（零告警）｜`vitest` **262 / 30 文件**｜`tsc` 0 error｜
   `SCHEMA_VERSION` **49**｜dev 库基线 **25 run / 345 会话 / 12 角色 / 4 工程**（清理实验现场后复核过）。
 - schema 版本：41 → 42（M0）→ 44（M1-2 run_mode）→ 45（删死列）→ 46（M2 定义层）→ 47（T2 活体回路）
   → 48（T3-a 快照绑定）→ **49**（T3-b 逐块改动台账）。

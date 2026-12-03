@@ -10,6 +10,7 @@ import {
   STATUS_ORDER,
   endedReasonLabel,
   hunkLabel,
+  snapshotBytes,
 } from './runs-meta'
 import { routeToTopKey } from '@/components/layout/TopBar'
 import { agentRunsPath } from '@/core/router/paths'
@@ -121,7 +122,7 @@ describe('逐块改动台账的展示口径', () => {
   })
 
   /**
-   * 撤销按「改后行号」定位，块与块之间又会互相挪行，所以标签必须把
+   * 行号分「改前 / 改后」两套是因为撤销按**改后**行号定位，而块与块之间会互相挪行，所以标签必须把
    * 「这个行号是改前还是改后」写出来——只给一个数字，用户拿去当前文件里对是找不到的。
    */
   it('三类块各说各的行号口径', () => {
@@ -133,6 +134,58 @@ describe('逐块改动台账的展示口径', () => {
     )
     expect(hunkLabel({ oldStart: 1, old: ['b\n'], newStart: 1, new: ['B\n', 'C\n'] })).toBe(
       '替换 1 行为 2 行（改前第 2 行起）',
+    )
+  })
+
+  /**
+   * 真机点验（WebView2 CDP）看见的实际缺陷：三个小文件共 83 字节，
+   * 运行前快照那行显示成「3 个文件 / 0 KB」，读起来像快照是空的、回退不管用。
+   */
+  it('快照体积小于 1 KB 时照实报字节，不四舍五入成 0 KB', () => {
+    expect(snapshotBytes(83)).toBe('83 B')
+    expect(snapshotBytes(0)).toBe('0 B')
+    expect(snapshotBytes(1023)).toBe('1023 B')
+    expect(snapshotBytes(1024)).toBe('1 KB')
+    expect(snapshotBytes(1048576)).toBe('1.0 MB')
+    expect(snapshotBytes(undefined)).toBe('')
+  })
+
+  /**
+   * `hunks_json` 的键名两边各写一份（Rust serde 生成、TS 接口声明），手抄必漂。
+   *
+   * 漂了的真实症状（2026-12-03 经 WebView2 CDP 真点出来）：文件改动区展开一块显示
+   * 「改前第 **NaN** 行起」——Rust 输出 `old_start`、TS 读 `oldStart`，`undefined + 1` 就是 NaN。
+   * tsc 与 cargo 都查不出来：`safeParse` 的返回值是**断言**成某个形状的，不是校验出来的。
+   * 所以两边都从源码抠：Rust 的字段名 + 它有没有 `rename_all`，对上 TS 接口的键名。
+   */
+  it('hunks_json 的键名两边对得上（Rust serde 与 TS 接口都从源码抠）', () => {
+    const here = dirname(fileURLToPath(import.meta.url))
+    const rs = readFileSync(join(here, '../../../src-tauri/src/agent/change.rs'), 'utf8')
+    const ts = readFileSync(join(here, '../../core/mapper/agent-change-mapper.ts'), 'utf8')
+
+    const rustKeys = (name: string): string[] => {
+      const at = rs.indexOf(`pub struct ${name} {`)
+      expect(at, `change.rs 里找不到 pub struct ${name}`).toBeGreaterThan(-1)
+      const body = rs.slice(at).split('\n}')[0]
+      const fields = [...body.matchAll(/^\s*pub (\w+):/gm)].map((m) => m[1])
+      expect(fields.length, `没能从 change.rs 抠出 ${name} 的字段`).toBeGreaterThan(0)
+      const derives = rs.slice(rs.lastIndexOf('#[derive', at), at)
+      return derives.includes('rename_all = "camelCase"')
+        ? fields.map((f) => f.replace(/_(\w)/g, (_s, c) => c.toUpperCase()))
+        : fields
+    }
+    const tsKeys = (name: string): string[] => {
+      const body = new RegExp(`export interface ${name} \\{([\\s\\S]*?)\\n\\}`).exec(ts)?.[1] ?? ''
+      const keys = [...body.matchAll(/^\s{2}(\w+)\??:/gm)].map((m) => m[1])
+      expect(keys.length, `没能从 mapper 抠出 ${name} 的键`).toBeGreaterThan(0)
+      return keys
+    }
+
+    expect(rustKeys('Hunk').sort(), 'Rust serde 输出的键与 TS ChangeHunk 不一致').toEqual(
+      tsKeys('ChangeHunk').sort(),
+    )
+    expect(rustKeys('ChangePayload').sort(), 'Rust serde 输出的键与 TS ChangePayload 不一致').toEqual(
+      tsKeys('ChangePayload').sort(),
     )
   })
 })

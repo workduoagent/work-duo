@@ -1228,6 +1228,8 @@ T3 逐块 diff 接受/拒绝 + 运行前快照 + 一键回退（6 人日）。T2
 | 快照绑到运行 | 运行 `run-1796294720893-0` → `snapshot_stamp=20261203-184528185`、`files=1`、`bytes=20`（**1 个文件正是运行前 `a.txt` 的数量，运行中新写的 `note.txt` 不在里面 ⇒ 证明确实是 run 前抄的**） |
 | 字节级还原 | 运行后手工把 `a.txt` 改成 `MODIFIED-AFTER-RUN`（md5 `1ac6c3e9…`）→ 回退 → `md5 = aa4b861e527a1bcefdbd2c334d806475` 与运行前逐字相同，且 `note.txt` 被清掉；回滚前引擎自动另存了安全快照 `20261203-184554537` |
 | 未验项 | **按钮在 webview 里的点击路径我没点过**（无可驱动浏览器）。真机走的是 MCP `agent_snapshot_rollback`，它与新命令调用的是同一个 `rollback_workspace`——命令注册与参数形状已核实，交互与确认框文案待他点。 |
+  > **12-03 晚间补记**：这一条已经补上了。见本文「WebView2 CDP 能驱动桌面窗」一节——
+  > T3-a 的回退按钮与 T3-b 的撤销按钮都真点过了。
 
 **顺带查出的一个泄露（未修，记在这里）**：`ws_snapshot` 只按"每个 agent 保留 5 份"裁剪，
 `deleteAgent` 不删 `app_data_dir/ws-snapshots/<agentId>/` 整个目录。
@@ -1301,3 +1303,42 @@ T3 逐块 diff 接受/拒绝 + 运行前快照 + 一键回退（6 人日）。T2
   还不能按块撤销。这条不在施工图里，要不要补需要他点头（会动 98 工具的 MCP 契约面）；
   ③ 覆盖面不全只写在文案里，没去给 zip/http/沙箱/插件补 `file_mutating` 标注（那是 B.1 的活，
   方案 C.3 明确排除了）；④ 交接件里那 4 个待点头的开放项一个没动。
+
+## WebView2 CDP 能驱动桌面窗（2026-12-03 晚，纠正 M0 起就记着的"没法验 UI"）
+
+**结论**：能驱动。做法零新增依赖——
+
+1. 起应用时带环境变量 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=9223"`；
+2. `playwright` 用全局 `@playwright/cli` 自带的那份（`D:/Node/node_global/node_modules/@playwright/cli/node_modules/playwright`），
+   **不装进仓库**，`package.json` 一个字没动；
+3. `chromium.connectOverCDP('http://127.0.0.1:9223')` → 页面 URL 是 `http://localhost:1420/`，
+   且 `window.__TAURI_INTERNALS__` 存在 ⇒ 点按钮会真的打到 Rust 命令，不是空壳页面。
+
+之前判"驱动不了"有两个来源，都不是技术判据：一是 2026-10-08 我自己下的"别为验证起浏览器"的口径
+（用户原话是"我不用你测，你只要负责修改"），二是 MCP 浏览器通道截图/点击确实失效。
+**WebView2 是 Chromium，这条路一直是通的，只是没人试过。**
+
+### 点验抓出的三个缺陷（全部已修，各有机检）
+
+| 症状（真机看到的） | 根因 | 修法与机检 |
+|---|---|---|
+| 文件改动区展开一块显示「改前第 **NaN** 行起」 | Rust 的 `Hunk` 按 serde 默认输出蛇形键 `old_start`，TS 接口声明的是 `oldStart`，`undefined + 1` = NaN。**tsc 查不出来**：`safeParse` 的返回值是断言成某个形状的，不是校验出来的 | Rust 侧补 `#[serde(rename_all = "camelCase")]`（仓库里凡是过给 TS 的结构都带，见 `types.rs::ToolStep`）；机检 `runs.test.ts` 从两边源码各抠字段名互相对账，摘掉属性即变红 |
+| 运行前快照显示「3 个文件 / **0 KB**」 | `(83 / 1024).toFixed(0)` 把 83 字节显示成 0 KB，读起来像快照是空的、回退不管用 | 新增 `snapshotBytes()`（<1 KB 照实报字节）+ 6 例单测 |
+| 首页永久挂「部分数据加载失败」，今日轮次/Token 恒显示 `–` | `getTodayStats` 拿 `agent_squad_round.end_time` 数轮次，而**那张表根本没有 end_time 列** ⇒ 整条查询 reject，又被 `Promise.allSettled` 吞掉、控制台一条都不打。出处 `558060b`（12-02 控制塔首页），与 T3-b 无关 | 改用 `created_at`（小分队轮次没有"结束"标记，口径与会话轮次不同，已写在注释里）；机检进 `ddl-contract.test.ts`：扫全部 mapper 的**静态** SQL 拿去真 init.sql 建的库 `prepare`，另把 `getTodayStats` 四条按已知替换表还原后定点钉住 |
+
+### 四条判据在真 webview 上点通（1280×800）
+
+| 判据 | 真机结果 |
+|---|---|
+| 该拒的必须拒，原因留在框里 | 点「撤销这一处」（第 2 处，后面第 3 处还压着同一文件）⇒ 框不关，红框显示"这个文件在这次改动之后还有 1 处未撤销的改动（第 3 处 native__edit_file）…"；**文件一个字节没动** |
+| 块级只退一块 | 撤第 3 处后 `b.txt` = `one/two/one-and-a-half/three/four/five`——`FOUR` 退回 `four`，而第 2 处插入的那行**留着**；台账行同步显示"这一处已经撤销过了" |
+| 整文件恢复走快照 | 「恢复该文件到运行前」⇒ `a.txt` 回到 `alpha = 1
+…`，框自动关闭无报错 |
+| 本轮新建的文件 | 确认框额外写明"撤销后文件会被删掉而不是留成空文件"；点完 `d.txt` **真的不存在了** |
+
+覆盖面文案、按文件分组、± 行着色、危险按钮配色在 1280 宽下都正常；截图留在临时目录（已随现场清理删除）。
+
+### 这件事改变了排期口径
+
+M0 起每一批都把「webview 排版与点击」记成"待他点"的欠项，累计五批。现在这条路通了，
+**后续批次的 UI 判据我自己就能验**，不用再挂欠项；他那边保留的是"要不要这么做"的判断，不是"帮我看看歪不歪"。

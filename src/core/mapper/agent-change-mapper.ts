@@ -25,6 +25,18 @@ export interface ChangeHunk {
   new: string[]
 }
 
+/**
+ * `hunks_json` 的整体形状。
+ *
+ * 键名是 camelCase，与 Rust 侧 `Hunk`/`ChangePayload` 的 `#[serde(rename_all = "camelCase")]`
+ * 一一对上——这条由 `runs.test.ts` 从两边源码抠字段名互相对账，不靠人记。
+ * 之前 Rust 按默认蛇形输出、TS 按驼峰声明，tsc 一声不响，症状是页面上出现「改前第 NaN 行起」。
+ */
+export interface ChangePayload {
+  created: boolean
+  hunks: ChangeHunk[]
+}
+
 /** 台账里的一行 = **一次工具调用**对一个文件的改动。 */
 export interface RunChange {
   seq: number
@@ -62,9 +74,7 @@ function blockedReason(r: AgentRunChangeRow): string | undefined {
 }
 
 function rowToChange(r: AgentRunChangeRow): RunChange {
-  const parsed = r.hunks_json
-    ? safeParse<{ created?: boolean; hunks?: ChangeHunk[] }>(r.hunks_json, {})
-    : {}
+  const parsed = safeParse<Partial<ChangePayload>>(r.hunks_json, {})
   return {
     seq: r.seq,
     tool: r.tool,

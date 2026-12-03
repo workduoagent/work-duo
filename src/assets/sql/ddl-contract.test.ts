@@ -2,7 +2,7 @@
 // DDL 契约测试需要真实 SQLite 执行；默认 happy-dom 环境会把node:sqlite 当浏览器
 // 内建模块尝试打包而报错，故本文件显式切到 node 环境。
 import { describe, expect, it } from 'vitest'
-import { readFileSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -497,7 +497,7 @@ describe('DDL v49（T3-b 逐块改动台账）', () => {
       `INSERT INTO agent_run_change
        (run_id, seq, tool, path, op, added, removed, hunks_json, reverted, created_at)
        VALUES ('r-c',1,'native__edit_file','E:/ws/a.txt','edit',1,1,
-               '{"created":false,"hunks":[{"old_start":1,"old":["b\\n"],"new_start":1,"new":["B\\n"]}]}',0,10)`,
+               '{"created":false,"hunks":[{"oldStart":1,"old":["b\\n"],"newStart":1,"new":["B\\n"]}]}',0,10)`,
     )
     // 读侧：与 agent-change-mapper 同形（按 run 取整轮，按 seq 回看顺序）
     const rows = db
@@ -509,11 +509,11 @@ describe('DDL v49（T3-b 逐块改动台账）', () => {
     expect(rows).toHaveLength(1)
     expect(rows[0].path).toBe('E:/ws/a.txt')
     expect(rows[0].reverted).toBe(0)
-    // 块是 JSON 文本，撤销按 new_start 定位——所以行内容必须连换行符一起存回来
+    // 块是 JSON 文本，撤销按 newStart 定位——所以行内容必须连换行符一起存回来
     expect(JSON.parse(rows[0].hunks_json).hunks[0]).toEqual({
-      old_start: 1,
+      oldStart: 1,
       old: ['b\n'],
-      new_start: 1,
+      newStart: 1,
       new: ['B\n'],
     })
 
@@ -553,5 +553,67 @@ describe('DDL v49（T3-b 逐块改动台账）', () => {
     expect(colsByName(fromUpdater, 'agent_run_change'), 'agent_run_change 两路不同形').toEqual(
       colsByName(fromInit, 'agent_run_change'),
     )
+  })
+})
+
+/**
+ * mapper 里的 SQL 是字符串：列名写错，tsc 与 cargo 都查不出来，症状是运行时整条查询 reject。
+ *
+ * 真机点验（WebView2 CDP）撞到的实例：`getTodayStats` 拿 `agent_squad_round.end_time` 数今日
+ * 小分队轮次，而那张表根本没有 end_time 列 ⇒ 首页永久挂「部分数据加载失败」、
+ * 「今日轮次 / Token」永久显示 `–`，而 `Promise.allSettled` 把错误吞掉、控制台一条都不打。
+ *
+ * 射程要说清楚：**只覆盖静态拼出来的语句**。含 `${}` 的动态 SQL 跳过（把占位符换成 `0`
+ * 会让 `FROM ${t}`、`SET ${cols}` 变成语法错误，那是门禁自己假红，比没门禁更坏）；
+ * 其中 `getTodayStats` 的四条按已知替换表还原后单独钉住——它就是上面那个 bug 的现场。
+ */
+describe('mapper SQL 的列名必须存在于真实 DDL', () => {
+  const MAPPER_DIR = join(HERE, '../../core/mapper')
+  /** 已知模板变量 → SQL 片段（值类统一给 0，表达式类给真的 SQL）。 */
+  const KNOWN_SUBS: Record<string, string> = {
+    DAY_START_SQL: "date('now','localtime')",
+    zero: '0',
+  }
+
+  const staticSqlIn = (src: string): { sql: string; dynamic: boolean }[] =>
+    [...src.matchAll(/`([\s\S]*?)`/g)]
+      .map((m) => m[1])
+      .filter((b) => /\b(SELECT|INSERT|UPDATE|DELETE)\b/i.test(b))
+      .map((sql) => ({ sql, dynamic: sql.includes('${') }))
+
+  it('全部静态 mapper SQL 能在 init.sql 建出的库上编译', () => {
+    const db = buildDb()
+    const files = readdirSync(MAPPER_DIR).filter((f) => f.endsWith('.ts') && !f.endsWith('.test.ts'))
+    let checked = 0
+    const failures: string[] = []
+    for (const f of files) {
+      for (const { sql, dynamic } of staticSqlIn(readFileSync(join(MAPPER_DIR, f), 'utf8'))) {
+        if (dynamic) continue
+        checked += 1
+        try {
+          db.prepare(sql)
+        } catch (e) {
+          failures.push(`${f}: ${(e as Error).message}｜${sql.replace(/\s+/g, ' ').slice(0, 70)}`)
+        }
+      }
+    }
+    // 扫空了就是解析崩了（改了写法），必须变红而不是"零条全部通过"
+    expect(checked, '一条静态 SQL 都没扫到，八成是提取方式失效').toBeGreaterThan(30)
+    expect(failures, failures.join('\n')).toEqual([])
+  })
+
+  it('首页四条统计 SQL 都能编译（end_time 那个 bug 的定点回归）', () => {
+    const db = buildDb()
+    const src = readFileSync(join(MAPPER_DIR, 'workbench-mapper.ts'), 'utf8')
+    const start = src.indexOf('export async function getTodayStats')
+    expect(start, 'workbench-mapper 里找不到 getTodayStats').toBeGreaterThan(-1)
+    const rest = src.slice(start + 10)
+    const seg = rest.slice(0, rest.indexOf('export async function'))
+    const bodies = staticSqlIn(seg).map((x) => x.sql)
+    expect(bodies.length, '没扫到 getTodayStats 的查询').toBe(4)
+    for (const b of bodies) {
+      const sql = b.replace(/\$\{(\w+)\}/g, (_s, k) => KNOWN_SUBS[k] ?? '0')
+      expect(() => db.prepare(sql), sql.replace(/\s+/g, ' ').slice(0, 70)).not.toThrow()
+    }
   })
 })

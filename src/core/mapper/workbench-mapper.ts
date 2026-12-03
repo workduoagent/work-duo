@@ -94,9 +94,12 @@ export async function getTodayStats(): Promise<TodayStats> {
      WHERE end_time IS NOT NULL AND datetime(end_time/1000,'unixepoch','localtime') >= ${DAY_START_SQL}`,
   )
   const squadRows = await db.select<{ rounds: number }[]>(
+    // 小分队轮次没有"结束"标记（`agent_squad_round` 根本没有 end_time 列，只有 created_at），
+    // 所以这里按发生时间数——与上面 agent_conversation_round 按 end_time 数"已结束的轮次"
+    // 不是同一个口径，那一列在会话轮次表上真的存在。
     `SELECT COUNT(*) AS rounds
      FROM agent_squad_round
-     WHERE end_time IS NOT NULL AND datetime(end_time/1000,'unixepoch','localtime') >= ${DAY_START_SQL}`,
+     WHERE datetime(created_at/1000,'unixepoch','localtime') >= ${DAY_START_SQL}`,
   )
   const cntRows = await db.select<{ agents: number; squads: number }[]>(
     `SELECT (SELECT COUNT(*) FROM agent_info) AS agents,

@@ -94,3 +94,17 @@ export function hunkLabel(h: {
   if (h.new.length === 0) return `删除 ${h.old.length} 行（改前第 ${h.oldStart + 1} 行起）`
   return `替换 ${h.old.length} 行为 ${h.new.length} 行（改前第 ${h.oldStart + 1} 行起）`
 }
+
+/**
+ * 快照体积的人读写法。
+ *
+ * 直接 `(n / 1024).toFixed(0) + ' KB'` 的坑是真机点验时看见的：三个小文件共 83 字节，
+ * 运行前快照那行显示成「3 个文件 / 0 KB」——用户读到的是"这快照是空的、回退大概不管用"，
+ * 而它完全能用。小于 1 KB 就照实报字节。
+ */
+export function snapshotBytes(n: number | undefined): string {
+  if (n === undefined) return ''
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`
+  return `${(n / 1024 / 1024).toFixed(1)} MB`
+}

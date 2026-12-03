@@ -65,7 +65,15 @@
 - **✅ Bun/Node 侧网络守卫已补齐（F010，2026-10-06 前后完成）**：patch `globalThis.fetch` / `WebSocket`、`Bun.fetch/connect/listen/serve/udpSocket`、`node:http(s)`、`net.Socket.prototype.connect`、`tls.connect`、`dgram`、`dns.lookup/resolve*`，与 Python 侧同口径。**注意**：状态字段 `bunNetworkIsolated` 的标注未随实现同步更新（文档滞后，非能力缺失）。**教训：能力补齐后要同步更新所有状态标注，否则下一个读代码的人会误判缺口。**
 - **汇报用语的硬要求（2026-09-28 用户明确）**：禁止用内部代号（S-CANCEL-1 / S0-4 这类编号）向用户汇报；直接说「做了什么功能、需要用户验证什么操作」。代号只允许存在于代码注释/文档/记忆文件内部。**注意：用户在修复单语境下自己会用 F001 这类编号提问，此时可沿用其编号作答。**
 - **🔴 首页菜单已移除（2026-10-08 用户决定）**：顶栏「首页」菜单项删除，**但首页仍是默认落地页**（hash 为空→ index route → DashboardPage）。原因：用户尚未设计好首页内容，不愿在正式菜单暴露半成品入口。**加回时必须同步三处**（已写进 `TopBar.tsx` 注释）：① `MENUS` 的 `{key:'home', label:'首页', icon:Home, path:ROUTES.dashboard}` ② `lucide` import 补回 `Home,`（否则 ts6133 未使用）③ `routeToTopKey` 补回首页分支 —— **且必须返回 null 而非悬空 key**，否则 `measure()` 的 querySelector 找不到 `[data-nav-value="home"]` → 滑块静默不定位。`dashboard.test.ts` 已锁「菜单不含首页」。
-- **🔴 测不出来的 UI 改动别硬测（2026-10-08 用户纠正）**：用户明确「我不用你测，你只要负责修改」。此前我在无浏览器环境下试图装 playwright 做点击实测，属绕路 —— **静态改动（菜单/路由/常量）用既有自动化验证即可**（tsc + vitest + eslint 足够覆盖），真机交互交用户点。**不要为验证而引入新依赖或起浏览器。**
+- **🟡 UI 改动现在可以自己点了（2026-12-03 用户改口，取代上一条的技术前提）**：Tauri 的 WebView2 就是 Chromium。
+  起应用带环境变量 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=9223"`，
+  再用**全局已装好**的 `@playwright/cli` 里那份 playwright `connectOverCDP('http://127.0.0.1:9223')`；
+  页面是 `http://localhost:1420/` 且 `window.__TAURI_INTERNALS__` 存在 ⇒ 点按钮真的打到 Rust 命令，不是空壳页。
+  **零新增依赖，`package.json` 不动**——上一条里「不要为验证引入新依赖」这半边仍然成立，
+  失效的是「没法驱动所以交用户点」那半边（用户 12-03 追问「webview 也是浏览器生态，为啥驱动不了」后实测：
+  这条路一直是通的，只是没人试过）。M0 起累计五批挂的「webview 排版待他点」欠项到此为止。
+  真点出来过三个静态检查原理上抓不到的缺陷：Rust 蛇形键 vs TS 驼峰（页面显示「第 NaN 行」）、
+  快照体积显示成「0 KB」、mapper SQL 引用了不存在的列（被 `Promise.allSettled` 吞掉且不打日志）。
 - **🔴 首页改名「工作台」，设计稿已定（2026-10-08）**：用户判断「首页只是入口页叫首页不准确，工作台才是每天驻留的那一屏」。设计稿 `.workspace/.future/工作台/工作台设计稿.html`（commit `a3ef186`）。布局：左列 活跃热力图→进行中的任务（拉高填空白）｜右列 工作日历→小纸条（幻灯片堆叠式）｜通栏 最近活动｜右下角 悬浮拨号盘（老式电话旋转+回弹）。**指标已实测真实数据**（会话 304、Token 13.17M、轮次 399、小分队 4/智能体 10），后续接代码无需重做数据层。
 - **🔴 三条 HTML/CSS 铁律（2026-10-08 两次返工换来）**：① **批量正则删CSS 必须带 `^` 行首锚点** —— 漏了锚点会跨行匹配到 JS 绑定，**整块 `<script>` 被误删**且当时无 git 备份，只能重写。改 HTML 前先入 git 或备份。② **改 HTML 稿前必查 div 开闭平衡 + script/style 配对 + `</body></html>`** —— 浏览器容错，肉眼看不出，但中途补了两次 `</div>` 才平衡（141/141）。③ **设计稿不要用 v1/v2/v3 分文件迭代**（用户明确「就在这一个文件里改」）—— 多版本会在备份丢失时无法回退。
 - **🔴「让 A 卡填 B 卡的空间」必须先确认同列（2026-10-08）**：任务卡拉高填热力图下方的空白，第一版只加 `height:100%` 完全没生效 —— 因为两者**不在同一列**。正确做法是引入 `.col-stack` 让每列纵向成栈，下方卡片 flex 吃掉上方留白。

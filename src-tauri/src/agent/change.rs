@@ -75,7 +75,13 @@ pub fn read_text(path: &Path) -> Snapshot {
 }
 
 /// 一处连续改动。行内容**含换行符**（模块注释第 4 条）。撤销 = 把 `new` 换回 `old`。
+///
+/// `rename_all = "camelCase"` 不是风格问题：这份 JSON 会被前端读出来显示行号，
+/// 而 TS 侧写的是 `oldStart`——两边键名不一致时 tsc 查不出来（`safeParse` 的返回值是
+/// 断言成某个形状的，不是校验出来的），症状是页面上出现「改前第 NaN 行起」。
+/// 仓库里凡是过给 TS 的结构都带这个属性（见 `agent/types.rs` 的 `ToolStep`）。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Hunk {
     /// 「改动前」文件里的起始行下标（0 起）。
     pub old_start: usize,
@@ -87,6 +93,7 @@ pub struct Hunk {
 
 /// 一次工具调用的逐块明细，即 `agent_run_change.hunks_json` 的形状。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChangePayload {
     /// true = 改动前这个路径上没有文件（本轮新建）。撤销掉它的块时把文件删掉，
     /// 而不是留一个空壳——空壳会让用户以为文件还在、只是内容没了。
@@ -963,6 +970,31 @@ mod tests {
             .unwrap()
             .try_get::<i64, _>("reverted")
             .unwrap()
+    }
+
+    /// 键名钉死：前端按 `oldStart` 读行号，这里输出成 `old_start` 页面就显示「第 NaN 行」。
+    /// 另一头由 `src/pages/agent-studio/runs.test.ts` 从源码抠字段名与 TS 接口比对，两边都不只手抄。
+    #[test]
+    fn hunks_json_uses_camel_case_keys_for_the_frontend() {
+        let p = payload("a
+b
+c
+", "a
+B
+c
+d
+");
+        let v: serde_json::Value = serde_json::to_value(&p).unwrap();
+        assert_eq!(v["created"], serde_json::json!(false));
+        assert!(v["hunks"].is_array(), "{v}");
+        let h = &v["hunks"][0];
+        for k in ["oldStart", "old", "newStart", "new"] {
+            assert!(h.get(k).is_some(), "hunks_json 缺键 {k}，前端读出来是 undefined：{h}");
+        }
+        assert!(
+            h.get("old_start").is_none(),
+            "别再输出蛇形键：TS 按 oldStart 读，行号会变成 NaN"
+        );
     }
 
     #[tokio::test]

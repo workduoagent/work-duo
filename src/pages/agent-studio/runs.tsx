@@ -46,6 +46,7 @@ import {
   STATUS_ORDER,
   endedReasonLabel,
   hunkLabel,
+  snapshotBytes,
 } from './runs-meta'
 import type { AgentRunStatus } from '@/types/database'
 import './runs.scss'
@@ -385,7 +386,7 @@ export default function RunRecordsPage() {
                       detail.snapshotFiles !== undefined
                         ? ` · ${detail.snapshotFiles} 个文件${
                             detail.snapshotBytes !== undefined
-                              ? ` / ${(detail.snapshotBytes / 1024).toFixed(0)} KB`
+                              ? ` / ${snapshotBytes(detail.snapshotBytes)}`
                               : ''
                           }`
                         : ''
@@ -757,13 +758,13 @@ export default function RunRecordsPage() {
                   {changeAction.change.op
                     ? ` · ${CHANGE_OP_LABELS[changeAction.change.op] ?? changeAction.change.op}`
                     : ''}
-                  {' · 共 '}
+                  {' · '}
                   {changeAction.change.hunks?.length ?? 0} 块
                 </p>
                 <p className="runs__change-confirm-warn">
-                  引擎会把这一次调用改的 {changeAction.change.hunks?.length ?? 0} 处内容写回改动前，
+                  引擎会把这一次调用改的 {changeAction.change.hunks?.length ?? 0} 块内容写回改动前，
                   <b>同一次运行里别处的改动不受影响</b>。
-                  {changeAction.change.created && '这一处新建了该文件，撤销后文件会被删掉而不是留成空文件。'}
+                  {changeAction.change.created && ' 这一处新建了该文件，撤销后文件会被删掉而不是留成空文件。'}
                 </p>
                 <p className="runs__rollback-note">
                   若这个文件在这次改动之后还被改过、或你在引擎之外动过它，引擎会拒绝并说明原因，
