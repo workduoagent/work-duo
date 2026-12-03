@@ -865,3 +865,21 @@ CREATE TABLE IF NOT EXISTS agent_run_inject
     delivered_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_run_inject_run ON agent_run_inject(run_id, created_at);
+
+-- ---------- v51：AgentStudio 升级 T5-c——断点续跑 + 两套收割器同纪律 ----------
+-- 两条 ALTER，列都与 init.sql v51 段同形（ddl-contract.test.ts 按列名集合比对，不看位置）。
+--
+-- ① agent_run.resumed_from：续跑算**新一次运行**（方案附录 E.4 #1 已采纳）。
+--    把两次中断并到一行会让 token、耗时、改动台账、快照全部串台，运行记录页也就
+--    答不出"这次比上次多干了什么"。NULL = 不是续跑来的。
+--    不回填：v51 之前没有续跑入口（agent_resume 是本批新增），指一个来源就是造假。
+-- ② agent_conversation_round.owner_pid：统一两套收割器的判据。
+--    轮次收割 sweep_orphan_rounds 此前不看归属，无条件给所有 end_time IS NULL 的行盖
+--    时刻；而 agent_run 的收割按 owner_pid 判无主。两个答案并存时的真症状：运行途中
+--    调一次 MCP 的 agent_sweep_orphan_rounds，正在跑的那一轮就被收尾成已结束。
+--    存量行留 NULL = 归属未知，按无主处理（与 agent_run.owner_pid IS NULL 同一口径）。
+ALTER TABLE agent_run ADD COLUMN resumed_from TEXT;
+ALTER TABLE agent_conversation_round ADD COLUMN owner_pid INTEGER;
+
+-- v51 的续跑来源索引（与 init.sql 同形）。新库建表时已带，存量库靠这一条补齐。
+CREATE INDEX IF NOT EXISTS idx_agent_run_resumed ON agent_run (resumed_from, started_at DESC);

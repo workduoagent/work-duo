@@ -140,6 +140,14 @@ const MECHANISMS = [
   { term: 'enqueue_run_guidance（运行中插话的唯一实现，命令与 MCP 共用了它）', probe: 'pub async fn enqueue_run_guidance(', mustHaveCodeHit: true, expectContractText: true, contractTerm: 'agent_submit_guidance' },
   { term: '插话排队到工具轮边界（不打断当前这一步）', probe: 'EFFECTIVE_AT', mustHaveCodeHit: true, expectContractText: true, contractTerm: 'next_tool_round' },
   { term: 'agent_run_inject（插话审计：queued → delivered | dropped）', probe: 'agent_run_inject', mustHaveCodeHit: true, expectContractText: true, contractTerm: 'agent_run_inject' },
+  // ── T5-c（2026-12-04）：断点续跑 + 授权键名实修正。每一条都是"对外说得出才用得上"的承诺 ──
+  { term: 'resume_run（单 Agent 跨进程续跑：新 run_id + resumed_from）', probe: 'pub async fn resume_run(', mustHaveCodeHit: true, expectContractText: true, contractTerm: 'agent_resume' },
+  { term: 'check_run_resume（能不能续、为什么不能，判据只在后端一处）', probe: 'pub async fn check_run_resume(', mustHaveCodeHit: true, expectContractText: true, contractTerm: 'agent_check_resume' },
+  { term: 'resume_source（按 (session, run) 取计划，被作废的不取）', probe: 'pub fn resume_source(', mustHaveCodeHit: true },
+  { term: '续跑只读快照，不再调 plan_to_graph 销毁恢复源（P5）', probe: 'resume_never_destroys_its_own_recovery_source', mustHaveCodeHit: true },
+  { term: '每步逐条消息进运行档案（P6：agent-subtask-transcript）', probe: 'agent-subtask-transcript', mustHaveCodeHit: true, expectContractText: true, contractTerm: 'agent-subtask-transcript' },
+  { term: 'host 授权键不许是空串（跨运行不互认的兜底闸）', probe: 'fn grant_key_usable(', mustHaveCodeHit: true },
+  { term: '轮次收割按 owner_pid 判无主（与 agent_run 同一条纪律）', probe: 'WHERE end_time IS NULL AND (owner_pid IS NULL OR owner_pid <> ?)', mustHaveCodeHit: true },
 ]
 const DECL_FILES = /src[\\/]types[\\/]|agent-mapper\.ts|mcpBridge-validate\.ts|src[\\/]core[\\/]mapper/
 const isComment = (l) => /^\s*(\/\/|\/\*|\*|#)/.test(l)
@@ -341,6 +349,33 @@ function checkEnums() {
     `这些模式在 SKILL.md 里没提过：${undocumented.join(',')}`, [`${rel(GATE_RS)}:as_str`])
   notes4.push(`台账 status 常量 ${Object.keys(st).length} 个：${Object.values(st).map((x) => x.value).join('|')}`)
   notes4.push(`ended_reason 常量 ${reasonVals.size} 个：${[...reasonVals].join('|')}`)
+  // T5-c：「这次中断为什么续不了」的原因码也是一张**对外词表**。加档而工具描述/SKILL.md
+  // 说不出，驱动方拿到没听过的 blockedBy 就只能猜——与 ended_reason 漏档同一类病。
+  {
+    const cmdAll = readSrc(COMMANDS_RS)
+    const blk = /pub mod resume_block \{([\s\S]*?)\n\}/.exec(cmdAll)
+    const blkBody = blk ? blk[1] : ''
+    const blkVals = [...blkBody.matchAll(/pub const [A-Z_]+: &str = "([a-z_]+)"/g)].map((m) => m[1])
+    const blkHay = JSON.stringify(tools) + skill
+    const blkGaps = blkVals.filter((v) => !blkHay.includes("'" + v + "'") && !blkHay.includes(v))
+    if (!blkVals.length) {
+      viol('enum', 'resume_block 词表', '没能从 commands.rs 解析出续跑原因码（结构被改，本项机检已失效）',
+        [`${rel(COMMANDS_RS)}:pub mod resume_block`])
+    } else if (blkGaps.length) {
+      viol('enum', 'resume_block 原因码未对外说明',
+        `这些「续不了」的原因码在工具描述与 SKILL.md 里都找不到：${blkGaps.join(',')}`,
+        [`${rel(COMMANDS_RS)}:pub mod resume_block`])
+    }
+    // 前端那份标签表必须全覆盖（漏一条 = 界面显示裸码，与终态原因是同一条判据）
+    const meta = readSrc(path.join(REPO_ROOT, 'src/pages/agent-studio/runs-meta.ts'))
+    const unlabeled = blkVals.filter((v) => !new RegExp(`\\b${v}:\\s*'`).test(meta))
+    if (unlabeled.length) {
+      viol('enum', 'runs-meta 漏配续跑原因标签',
+        `这些原因码前端没有中文标签（会显示成裸码）：${unlabeled.join(',')}`,
+        [`${rel(path.join(REPO_ROOT, 'src/pages/agent-studio/runs-meta.ts'))}:RESUME_BLOCK_LABELS`])
+    }
+    notes4.push(`resume_block 原因码 ${blkVals.length} 个：${blkVals.join('|')}`)
+  }
   notes4.push(`run_mode ${modeVals.length} 档：${modeVals.join('|')}`)
   return `④ 枚举：台账 ${Object.keys(st).length} 态 / reason ${reasonVals.size} 因 / run_mode ${modeVals.length} 档；违例 ${VIOLATIONS.filter((v) => v.check === 'enum').length}，WARN ${WARNS.filter((v) => v.check === 'enum').length}`
 }

@@ -56,7 +56,10 @@ use crate::agent::knowledge::knowledge;
 use crate::agent::knowledge::memory::{self, HeatmapPoint, MemoryItem};
 
 /// 前端入参（run_agent_task）。
-#[derive(serde::Deserialize)]
+///
+/// `Default` 是给 `resume_run` 用的：续跑只关心 plan_override / pre_completed /
+/// initial_context 三样材料，其余"本轮临时启停"的开关一概沿用角色配置（None）。
+#[derive(serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RunAgentTaskInput {
     pub agent_id: String,
@@ -209,6 +212,8 @@ pub async fn run_agent_task(
             agent_id: &input.agent_id,
             session_id: input.session_id.as_deref(),
             round_id: input.round_id.as_deref(),
+            // 前端这条入口不是续跑入口（续跑一律走 resume_run，见 check_run_resume 的核验）。
+            resumed_from: None,
         },
         &cfg,
     )
@@ -244,7 +249,10 @@ pub async fn run_agent_task(
                 run_limit,
             );
             // cfg 被 run_task 消耗，先捕获 run id 供 host_grant 清理（与 gate/审批写入同源）。
-            let host_run_id = cfg.round_id.clone();
+            // T5-c（修 P3）：这里必须是**真** run id——`tool_round` 写 grant 用的就是它，
+            // 清理键与写入键同源才清得掉。此前用 `cfg.round_id`，于是没有 roundId 的
+            // 运行（MCP 直驱）既清不掉、又能被别的运行跨任务命中同一空键。
+            let host_run_id = internal_rid.clone();
             // F014：run_task 包进独立 spawn 任务 + JoinError 检查——任务内 panic 原本会
             // 击穿本 spawn 块（finalize/emit/end_time 全跳过，前端整轮"进行中"直到重启），
             // 现把 panic 转成正常错误走既有非正常终态收尾路径。
@@ -285,10 +293,9 @@ pub async fn run_agent_task(
             }
             // 服务器托管（Host）：run 结束强制过期该 run 的全部 host_grant（设计稿 §7.2，
             // 「记住」仅限本任务内——正常/取消/超时任意出口都清理，跨 run 本就不互认）。
-            if let Some(rid) = host_run_id.as_deref() {
-                if !rid.is_empty() {
-                    crate::host::authz::cleanup_run_grants(&app_clone, rid).await;
-                }
+            // T5-c：清理键换成真 run id 后这里恒非空，保留判空只为兜住"没进过 spawn 作用域"的异常。
+            if !host_run_id.is_empty() {
+                crate::host::authz::cleanup_run_grants(&app_clone, &host_run_id).await;
             }
             match &run_outcome {
                 Ok(()) => {}
@@ -363,6 +370,23 @@ pub async fn run_task_ex(
     runtime: State<'_, AgentRuntime>,
     input: RunAgentTaskInput,
 ) -> Result<String, String> {
+    run_task_ex_with_origin(app, runtime.inner().clone(), input, None).await
+}
+
+/// `run_task_ex` 的实现内核（T5-c 抽出）。
+///
+/// 唯一多出来的入参是 `resumed_from`：续跑要在台账行上写下"这次是接着哪一次跑的"，
+/// 而它**不能**做成 `RunAgentTaskInput` 的字段——那是前端与 MCP 都能直接填的入参，
+/// 谁来都能声称"我接着那条跑"，台账就不作数了。只有 `resume_run` 这条经过
+/// 状态核验（见 `check_run_resume`）的路径才写得到它。
+/// 这也正是本批刻意不给 `agent_run` 加"续跑次数"之类派生列的原因：能由入参写出来的
+/// 事实不是事实。
+pub(crate) async fn run_task_ex_with_origin(
+    app: AppHandle,
+    runtime: AgentRuntime,
+    input: RunAgentTaskInput,
+    resumed_from: Option<&str>,
+) -> Result<String, String> {
     let run_id = next_run_id();
 
     // 20260919002：锁粒度 per-agent——同一 Agent 互斥，不同 Agent 可并行。
@@ -415,7 +439,7 @@ pub async fn run_task_ex(
     }
 
     let app_clone = app.clone();
-    let rt = runtime.inner().clone();
+    let rt = runtime.clone();
     let prompt = input.prompt.clone();
     let plan_override = input.plan_override.clone();
     let pre_completed: std::collections::HashSet<String> =
@@ -439,6 +463,8 @@ pub async fn run_task_ex(
             agent_id: &cfg.agent_id,
             session_id: cfg.session_id.as_deref(),
             round_id: cfg.round_id.as_deref(),
+            // v51（T5-c）：只有 resume_run 会带进来，普通运行恒 None。
+            resumed_from,
         },
         &cfg,
     )
@@ -518,6 +544,13 @@ pub async fn run_task_ex(
             if let Some(h) = watchdog {
                 let _ = h.abort();
             }
+            // T5-c（同类落点补全）：run 结束清理 host_grant 这件事此前**只有 `run_agent_task`
+            // 那条入口做了**，MCP 直驱的 `run_task_ex` 从来没清过——而"外部编程工具把 WorkDuo
+            // 当产品驱动"正是 MCP 链路。承诺（"run 结束强制过期该 run 的全部 host_grant"）写在
+            // run_agent_task 的注释里，却只对前端入口成立。两条入口现在共用同一段收尾。
+            if !rid_ledger.is_empty() {
+                crate::host::authz::cleanup_run_grants(&app_clone, &rid_ledger).await;
+            }
             match &run_outcome {
                 Ok(()) => {}
                 Err((_code, reason)) => {
@@ -587,6 +620,384 @@ pub async fn run_task_ex(
     });
 
     Ok(run_id)
+}
+
+/* ======================== T5-c 断点续跑（方案附录 E.2 第 2/3/4 步） ======================== */
+
+/// 「这次中断为什么续不了」的原因码。界面按它出文案，不在前端再猜一遍判据——
+/// 与 `run::status` / `run::reason` 同一纪律：词汇只在这一处定义（`fb9a91c` 的教训）。
+pub mod resume_block {
+    /// 台账里没有这条 run（建档失败，或 run_id 写错）。
+    pub const NO_RUN: &str = "no_run";
+    /// 角色档案已经不在了：续跑要重新装配运行配置，没角色就没法跑。
+    pub const NO_AGENT: &str = "no_agent";
+    /// 那次运行是跑完的（succeeded / partial / failed）——没有"断点"可接。
+    pub const NOT_INTERRUPTED: &str = "not_interrupted";
+    /// 还在跑，或正等人点头：那是"当前"，不是"断点"（E.3 明确不做跨进程接管在跑的运行）。
+    pub const STILL_ACTIVE: &str = "still_active";
+    /// 自由会话没有 session_id：图里的节点无从定位。
+    pub const NO_SESSION: &str = "no_session";
+    /// 没有工作目录：实体图落在 `<workspace>/.wd_mem/graph/`，没目录就没图。
+    pub const NO_WORKSPACE: &str = "no_workspace";
+    /// 图打不开（目录被删 / 换机器 / 工作空间已移走）。
+    pub const NO_GRAPH: &str = "no_graph";
+    /// 图里没有属于这次运行的未作废节点：要么从没进过规划，
+    /// 要么已被同会话后来的任务置 obsolete（P5 的销毁性）。
+    pub const NO_PLAN: &str = "no_plan";
+    /// 每一步都已闭环：剩下的是收尾，不是续跑。
+    pub const ALREADY_DONE: &str = "already_done";
+    /// 已经有一次运行接过它（带着那次的 run_id，界面指过去，而不是再开一条）。
+    pub const ALREADY_RESUMED: &str = "already_resumed";
+
+    /// 全部取值（机检拿它对账，防"加了档但界面漏配文案"——与 ended_reason 那张词表同法）。
+    pub const ALL: &[&str] = &[
+        NO_RUN,
+        NO_AGENT,
+        NOT_INTERRUPTED,
+        STILL_ACTIVE,
+        NO_SESSION,
+        NO_WORKSPACE,
+        NO_GRAPH,
+        NO_PLAN,
+        ALREADY_DONE,
+        ALREADY_RESUMED,
+    ];
+}
+
+/// 一次中断运行的可续性判定（运行记录页与 MCP 共用同一份，不各写一套）。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunResumeCheck {
+    pub run_id: String,
+    pub resumable: bool,
+    /// 不可续的原因码（`resumable=true` 时为 None）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<&'static str>,
+    /// 人读的那一句原因（界面直接显示，不再拼）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_detail: Option<String>,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_reason: Option<String>,
+    /// 这次运行的步骤总数 / 已闭环数 / 还没跑的步骤标题。
+    pub total_steps: usize,
+    pub done_steps: usize,
+    pub pending_titles: Vec<String>,
+    /// 已经接过它的那次运行（ALREADY_RESUMED 时给出）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resumed_by: Option<String>,
+}
+
+/// 台账行 + 恢复材料 + 原任务文本，一次读齐。
+///
+/// `check_run_resume` 与 `resume_run` 共用它，而不是各读一遍：判的时候说"能续"、
+/// 跑的时候读不到材料，是两个答案并存的另一种形态（本批要治的就是这一类）。
+async fn prepare_resume(
+    app: &AppHandle,
+    run_id: &str,
+) -> Result<(RunResumeCheck, Option<crate::agent::engine::graph::ResumeSource>, String), String> {
+    use crate::agent::run::status as st;
+    let pool = crate::agent::engine::round_compactor::get_pool(app).await?;
+    let row = sqlx::query(
+        "SELECT status, ended_reason, agent_id, session_id, round_id, workspace \
+         FROM agent_run WHERE run_id = ?",
+    )
+    .bind(run_id)
+    .fetch_optional(&pool)
+    .await
+    .map_err(|e| format!("读运行台账失败：{e}"))?;
+
+    // 不可续的每一种都要给出"为什么"和"那怎么办"，而不只是一个灰按钮
+    // （沿用 T3-a「无快照就写文字不写灰按钮」那条口径）。
+    let no = |blocked: &'static str,
+             detail: String,
+             status: String,
+             ended: Option<String>,
+             resumed_by: Option<String>,
+             steps: (usize, usize, Vec<String>)| {
+        (
+            RunResumeCheck {
+                run_id: run_id.to_string(),
+                resumable: false,
+                blocked_by: Some(blocked),
+                blocked_detail: Some(detail),
+                status,
+                ended_reason: ended,
+                total_steps: steps.0,
+                done_steps: steps.1,
+                pending_titles: steps.2,
+                resumed_by,
+            },
+            None,
+            String::new(),
+        )
+    };
+
+    let Some(row) = row else {
+        return Ok(no(
+            resume_block::NO_RUN,
+            "台账里查不到这次运行（可能是起播建档时数据库不可用，或 run_id 写错）。".to_string(),
+            String::new(),
+            None,
+            None,
+            (0, 0, Vec::new()),
+        ));
+    };
+    let status: String = row.try_get("status").unwrap_or_default();
+    let ended: Option<String> = row.try_get("ended_reason").ok().flatten();
+    let agent_id: String = row.try_get("agent_id").unwrap_or_default();
+    let session_id: Option<String> = row.try_get("session_id").ok().flatten();
+    let round_id: Option<String> = row.try_get("round_id").ok().flatten();
+    let workspace: Option<String> = row.try_get("workspace").ok().flatten();
+    let resumed_by: Option<String> = sqlx::query_scalar(
+        "SELECT run_id FROM agent_run WHERE resumed_from = ? ORDER BY started_at DESC LIMIT 1",
+    )
+    .bind(run_id)
+    .fetch_optional(&pool)
+    .await
+    .ok()
+    .flatten();
+
+    // 已经续跑过一次就不给第二次：重复续跑会开出两条平行分支，台账说不清哪条是正身。
+    if let Some(newer) = &resumed_by {
+        return Ok(no(
+            resume_block::ALREADY_RESUMED,
+            format!("这次运行已经由 {newer} 接过一次了。要看进展就去看那条，别在这条上再开一份。"),
+            status,
+            ended,
+            resumed_by.clone(),
+            (0, 0, Vec::new()),
+        ));
+    }
+    if status == st::RUNNING || status == st::AWAITING_DECISION {
+        return Ok(no(
+            resume_block::STILL_ACTIVE,
+            "这次运行还没结束（正在跑，或正等人点头）——续跑接的是已经断掉的运行，不抢当前这条。".to_string(),
+            status,
+            ended,
+            resumed_by,
+            (0, 0, Vec::new()),
+        ));
+    }
+    // 「跑完但打折」(partial) 与「跑完但失败」(failed) 都不算断点：步骤都走完了，
+    // 剩下的是重做而不是接着做。这条要说白，否则用户以为按钮坏了。
+    if status != st::BLOCKED && status != st::CANCELLED {
+        return Ok(no(
+            resume_block::NOT_INTERRUPTED,
+            format!("这次运行的终态是 {status}：步骤已经全部走完，没有中断点可接。要换个做法请重新发一次任务。"),
+            status,
+            ended,
+            resumed_by,
+            (0, 0, Vec::new()),
+        ));
+    }
+    let agent_alive: Option<i64> = sqlx::query_scalar("SELECT COUNT(*) FROM agent_info WHERE id = ?")
+        .bind(&agent_id)
+        .fetch_optional(&pool)
+        .await
+        .ok()
+        .flatten();
+    if agent_id.trim().is_empty() || agent_alive.unwrap_or(0) == 0 {
+        return Ok(no(
+            resume_block::NO_AGENT,
+            "这个角色已经删除或没记进台账——续跑要重新装配的运行配置（模型、权限档、绑定的技能与工具）已经不存在。".to_string(),
+            status,
+            ended,
+            resumed_by,
+            (0, 0, Vec::new()),
+        ));
+    }
+    let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) else {
+        return Ok(no(
+            resume_block::NO_SESSION,
+            "这次运行没有会话归属（自由会话那条通道不建会话），实体图里的节点无从定位。".to_string(),
+            status,
+            ended,
+            resumed_by,
+            (0, 0, Vec::new()),
+        ));
+    };
+    let Some(ws) = workspace.filter(|w| !w.trim().is_empty()) else {
+        return Ok(no(
+            resume_block::NO_WORKSPACE,
+            "这次运行没绑定工作目录，而计划与每步状态就落在那个工作目录的实体图里（.wd_mem/graph/）。".to_string(),
+            status,
+            ended,
+            resumed_by,
+            (0, 0, Vec::new()),
+        ));
+    };
+    let graph = match crate::agent::engine::graph::KnowledgeGraph::open(Some(&ws)) {
+        Ok(g) => g,
+        Err(e) => {
+            return Ok(no(
+                resume_block::NO_GRAPH,
+                format!("打不开这份工作空间的实体图：{e}"),
+                status,
+                ended,
+                resumed_by,
+                (0, 0, Vec::new()),
+            ))
+        }
+    };
+    let Some(mut src) = graph.resume_source(&sid, run_id) else {
+        // 图里没有这份计划了。说清是哪一种：被后来的任务作废，还是从没规划过。
+        let still_there: bool = graph
+            .session_tasks(&sid)
+            .iter()
+            .any(|n| n.props.get("status").and_then(|v| v.as_str()) != Some("obsolete"));
+        return Ok(no(
+            resume_block::NO_PLAN,
+            if still_there {
+                "图里那份计划属于同会话的**另一次**运行（这次运行的那份已经被后来的任务作废）。".to_string()
+            } else {
+                "这份工作目录的实体图里没有这次运行留下的计划——它可能在别的机器上跑的，或 .wd_mem 被清过。".to_string()
+            },
+            status,
+            ended,
+            resumed_by,
+            (0, 0, Vec::new()),
+        ));
+    };
+    if src.legacy {
+        // v51 之前写入的节点没有 runId，`resume_source` 退回按会话取。
+        // 那就必须确认这次运行确实是该会话最新的一次，否则会把后来那次的计划当成它的。
+        let latest: Option<String> = sqlx::query_scalar(
+            "SELECT run_id FROM agent_run WHERE session_id = ? ORDER BY started_at DESC LIMIT 1",
+        )
+        .bind(&sid)
+        .fetch_optional(&pool)
+        .await
+        .ok()
+        .flatten();
+        if latest.as_deref() != Some(run_id) {
+            return Ok(no(
+                resume_block::NO_PLAN,
+                "这次运行的计划早于断点续跑功能，无法确认图里那份计划是不是它的——只认「该会话最新一次运行」的那份。".to_string(),
+                status,
+                ended,
+                resumed_by,
+                (0, 0, Vec::new()),
+            ));
+        }
+    }
+    src.pre_completed.retain(|t| src.plan.tasks.iter().any(|x| &x.task_id == t));
+    let pending_titles: Vec<String> = src
+        .plan
+        .tasks
+        .iter()
+        .filter(|t| !src.pre_completed.contains(&t.task_id))
+        .map(|t| t.title.clone())
+        .collect();
+    let steps = (src.total_steps, src.pre_completed.len(), pending_titles.clone());
+    if pending_titles.is_empty() {
+        return Ok(no(
+            resume_block::ALREADY_DONE,
+            format!("这次运行的 {} 个步骤都已闭环，没有要接着做的了。", src.total_steps),
+            status,
+            ended,
+            resumed_by,
+            steps,
+        ));
+    }
+    // 原任务文本：优先轮次里的用户问题，退回图上的目标摘要。
+    let mut base = String::new();
+    if let Some(rid) = round_id.filter(|s| !s.trim().is_empty()) {
+        base = sqlx::query_scalar("SELECT user_question FROM agent_conversation_round WHERE id = ?")
+            .bind(&rid)
+            .fetch_optional(&pool)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+    }
+    if base.trim().is_empty() {
+        base = src.plan.goal_summary.clone();
+    }
+    // 点名"这是续跑"：不说，模型会把整份计划当新任务、连已闭环那几步一起重做一遍。
+    let prompt = format!("{base}\n\n（这是一次断点续跑：先前那次运行中断了。已闭环的步骤见下，别重做；从未完成的步骤接着干。）");
+    Ok((
+        RunResumeCheck {
+            run_id: run_id.to_string(),
+            resumable: true,
+            blocked_by: None,
+            blocked_detail: None,
+            status,
+            ended_reason: ended,
+            total_steps: steps.0,
+            done_steps: steps.1,
+            pending_titles: steps.2,
+            resumed_by: None,
+        },
+        Some(src),
+        prompt,
+    ))
+}
+
+/// 判定一条中断运行能不能从断点继续（运行记录页据此决定给不给按钮、说什么原因）。
+#[tauri::command]
+pub async fn check_run_resume(app: AppHandle, run_id: String) -> Result<RunResumeCheck, String> {
+    let (chk, _, _) = prepare_resume(&app, &run_id).await?;
+    Ok(chk)
+}
+
+/// 从断点继续一次中断的运行（T5-c）。返回**新的** run_id（E.4 #1：续跑算新一次运行）。
+///
+/// 移植的是小分队 `resume_squad_session` 的形状，不是新造第三套：
+///  - 拒绝重入 → 由 `run_task_ex_with_origin` 里的 per-agent 运行锁承接；
+///  - 从持久事实恢复 → 这里从**实体图**读计划与每步状态（图 JSONL 一直增量落盘，
+///    所以本批零新表零检查点列，见方案 E.3）；
+///  - done 节点跳过 → `pre_completed` 交给流水线，已闭环那几步不重跑；
+///  - 重写 owner_pid 防再被收割 → 这一条与小分队**不同**，理由写清楚：那边复用同一行
+///    会话记录，不 rewrite 就会被下次启动清扫再收一遍；这边续跑是新 run_id 新行，
+///    `open_run` 建档时就带本进程 PID，天然不会被误伤。刻意保留差异而不是照抄，
+///    是因为台账多了一列 `resumed_from`——"谁接着跑的"这件事本身变成可查的了。
+///
+/// 🔴 绕开 P5（`plan_to_graph` 是销毁性的）：恢复源在**开新运行之前**一次读干净
+/// （`prepare_resume` 返回 `ResumeSource` 快照）。新运行起来后确实会再写一遍图，
+/// 但它用的是刚读出来的那份快照，不会回头去读已被置 obsolete 的节点。
+#[tauri::command]
+pub async fn resume_run(
+    app: AppHandle,
+    runtime: State<'_, AgentRuntime>,
+    run_id: String,
+) -> Result<String, String> {
+    let (chk, src, prompt) = prepare_resume(&app, &run_id).await?;
+    let Some(src) = src else {
+        return Err(format!(
+            "这次运行不能从断点继续：{}",
+            chk.blocked_detail.unwrap_or_else(|| "原因未知".to_string())
+        ));
+    };
+    let pool = crate::agent::engine::round_compactor::get_pool(&app).await?;
+    let row = sqlx::query("SELECT agent_id, session_id, workspace FROM agent_run WHERE run_id = ?")
+        .bind(&run_id)
+        .fetch_optional(&pool)
+        .await
+        .map_err(|e| format!("读运行归属失败：{e}"))?
+        .ok_or_else(|| "判定之后台账行消失了（数据库被外部改动？）".to_string())?;
+    let input = RunAgentTaskInput {
+        agent_id: row.try_get("agent_id").unwrap_or_default(),
+        prompt,
+        workspace: row.try_get("workspace").ok().flatten(),
+        session_id: row.try_get("session_id").ok().flatten(),
+        // 续跑**不复用**上一轮的 round_id：那一轮的转录已经封在库里（含 T5-a 回填那份
+        // 中止说明），再往同一行写会把"上次断在哪儿"抹掉，续跑也就无从对照。
+        // 没有 round_id 的运行不进会话正文（`run_task` 里"无 round_id，跳过回填"那条分支），
+        // 材料进运行档案——这正是运行记录页这条入口该有的归属。
+        round_id: None,
+        plan_override: Some(src.plan),
+        pre_completed: Some(src.pre_completed),
+        initial_context: Some(src.initial_context),
+        ..Default::default()
+    };
+    let new_run = run_task_ex_with_origin(app, runtime.inner().clone(), input, Some(&run_id)).await?;
+    tracing::info!(
+        "[agent] resume_run: 从 {run_id} 续跑为 {new_run}（已闭环 {} 步、待跑 {} 步）",
+        chk.done_steps,
+        chk.pending_titles.len()
+    );
+    Ok(new_run)
 }
 
 /// MCP 状态详情：在 `RunRecord` 基础上叠加「审批挂起」可观测性，供外部 Agent
@@ -2194,4 +2605,79 @@ pub async fn agent_build_event_fork(
     input: crate::agent::delivery::BuildEventForkInput,
 ) -> Result<crate::agent::delivery::BuildEventForkOutput, String> {
     crate::agent::delivery::build_event_fork(&app, &input).await
+}
+
+
+/* ======================== T5-c 断点续跑的机检 ======================== */
+
+#[cfg(test)]
+mod resume_tests {
+    use super::resume_block;
+
+    /// 原因词表自洽：不重名、不空、且每一条都是小写下划线（界面按它查文案）。
+    /// 加一档忘进 `ALL` 由下面那条前端测试挡（`runs.test.ts` 的续跑原因表）。
+    #[test]
+    fn resume_reason_vocabulary_is_clean() {
+        let mut seen = std::collections::HashSet::new();
+        for r in resume_block::ALL {
+            assert!(!r.is_empty(), "原因码不许是空串");
+            assert!(
+                r.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                "原因码 {r} 不符合小写下划线约定"
+            );
+            assert!(seen.insert(*r), "原因码 {r} 重复——两个不可续的场景共用了同一个答案");
+        }
+        assert_eq!(resume_block::ALL.len(), seen.len());
+    }
+
+    /// **防复发机检（P5）**：`commands.rs` 这条链路绝不许直接调 `plan_to_graph`。
+    ///
+    /// 续跑的恢复源是一次性快照（`prepare_resume` → `ResumeSource`）。谁在判定之后、
+    /// 开跑之前又去写一次图，`plan_to_graph` 会把同会话的旧节点整体置 obsolete（P5 的
+    /// 销毁性），恢复源就在手里被销毁——症状不是报错，而是**静默从空计划续跑**。
+    #[test]
+    fn resume_never_destroys_its_own_recovery_source() {
+        let src = include_str!("commands.rs");
+        let body = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            !body.contains(".plan_to_graph("),
+            "commands.rs 里出现了 plan_to_graph 调用——续跑会在读快照之后把快照本身作废（P5）"
+        );
+        // 次序钉死：先读快照、后起运行。反过来写就是"边跑边拆自己的脚手架"。
+        let read = body.find("prepare_resume(&app, &run_id)").expect("prepare_resume 调用点不见了");
+        let launch = body
+            .find("run_task_ex_with_origin(app, runtime.inner().clone(), input, Some(&run_id))")
+            .expect("resume_run 起运行的调用点不见了");
+        assert!(read < launch, "必须先读出恢复源快照，再起新运行");
+    }
+
+    /// **防复发机检（E.4 #1）**：`resumed_from` 只能由 `resume_run` 这条路写。
+    ///
+    /// 它刻意不是 `RunAgentTaskInput` 的字段——那是前端与 MCP 都能直接填的入参，
+    /// 谁来都能声称"我接着那条跑"，台账就不作数了。能填的入参写出来的不是事实。
+    #[test]
+    fn resumed_from_has_exactly_one_writer() {
+        let src = include_str!("commands.rs");
+        let body = src.split("#[cfg(test)]").next().unwrap_or(src);
+        // 只有内核接受这个参数，且两个调用点：普通入口恒 None，续跑入口带来源。
+        assert_eq!(
+            body.matches("resumed_from: Option<&str>").count(),
+            1,
+            "resumed_from 入参的定义处应当只有一处"
+        );
+        assert_eq!(
+            body.matches("run_task_ex_with_origin(").count(),
+            3,
+            "1 个定义 + 2 个调用点（run_task_ex 传 None / resume_run 传来源）"
+        );
+        assert!(body.contains("run_task_ex_with_origin(app, runtime.inner().clone(), input, None)"));
+        // 入参结构体里不许出现这个字段
+        let input_start = body.find("pub struct RunAgentTaskInput").expect("入参结构体找不到");
+        let input_body = &body[input_start..];
+        let input_end = input_body.find("\n}").unwrap_or(input_body.len());
+        assert!(
+            !input_body[..input_end].contains("resumed_from"),
+            "RunAgentTaskInput 又多出来一个 resumed_from 字段——外部可填的台账事实不是事实"
+        );
+    }
 }

@@ -3523,7 +3523,7 @@ async fn run_member_subtask(
             return Err(format!("成员子任务图初始化失败：{e}"));
         }
     };
-    graph.plan_to_graph(&plan, &session_id);
+    graph.plan_to_graph(&plan, &session_id, &run_id);
 
     // 工具注册表（镜像 run_task 分支 B：原生 + MCP；Skill 不再注册为工具，改由 run_subtask 注入 prompt）。
     let mut base = ToolRegistry::new();

@@ -56,6 +56,32 @@ export const ENDED_REASON_LABELS: Record<string, string> = {
   health_failed: '活体检查未通过（构建/测试不绿）',
 }
 
+/**
+ * 断点续跑「为什么不能续」→ 中文（与 Rust `commands::resume_block` 同源，T5-c）。
+ * 后端已经把 `blockedDetail` 写成完整一句，这张表只在**后端没给文案**时兜底；
+ * 兜底也原样显示裸码而不是写「未知」——露出来比吃掉好（同 ENDED_REASON_LABELS 的口径）。
+ */
+export const RESUME_BLOCK_LABELS: Record<string, string> = {
+  no_run: '台账里查不到这次运行',
+  no_agent: '角色已删除，运行配置无从装配',
+  not_interrupted: '那次运行已经跑完，没有断点可接',
+  still_active: '那次运行还没结束，续跑不抢当前这条',
+  no_session: '没有会话归属，图里的节点无从定位',
+  no_workspace: '没绑定工作目录，计划就落在那儿的实体图里',
+  no_graph: '这份工作目录的实体图打不开',
+  no_plan: '图里已不属于这次运行的计划（被后来的任务作废）',
+  already_done: '每一步都已闭环，没有要接着做的',
+  already_resumed: '这次运行已经被别的运行接过',
+}
+
+export function resumeBlockLabel(code: string | undefined): string {
+  if (!code) return '—'
+  return RESUME_BLOCK_LABELS[code] ?? code
+}
+
+/** 哪些终态才谈得上"从断点继续"（与 Rust `prepare_resume` 的判据一致，别在这里放宽）。 */
+export const RESUMABLE_STATUSES: AgentRunStatus[] = ['blocked', 'cancelled']
+
 /** 资产快照分组标题（`kind` 与 Rust `agent/run.rs::pin_kind` 同源）。 */
 export const PIN_KIND_LABELS: Record<string, string> = {
   role: '角色定义',

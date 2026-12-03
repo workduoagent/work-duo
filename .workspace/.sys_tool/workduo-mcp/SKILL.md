@@ -1,6 +1,6 @@
 ---
 name: workduo-mcp
-description: WorkDuo 桌面应用（Tauri2 + React19）内建 MCP Server 的集成指南。面向外部编程工具（AI IDE / Agent 框架等任意支持 MCP 的客户端），说明如何将 127.0.0.1:18755/mcp（Streamable HTTP）注册为标准 MCP Server，并以 UI 级真实链路驱动 WorkDuo 全模块（Agent 对话 / 本地插件 / 知识库 / 记忆宫殿 / 技能中心）。覆盖：100 个工具分层（S3 起含小分队 squad_* 14 个）、UI 级各模块流程、插件脚本范式（scripts/）、已知坑与根因修复。
+description: WorkDuo 桌面应用（Tauri2 + React19）内建 MCP Server 的集成指南。面向外部编程工具（AI IDE / Agent 框架等任意支持 MCP 的客户端），说明如何将 127.0.0.1:18755/mcp（Streamable HTTP）注册为标准 MCP Server，并以 UI 级真实链路驱动 WorkDuo 全模块（Agent 对话 / 本地插件 / 知识库 / 记忆宫殿 / 技能中心）。覆盖：102 个工具分层（S3 起含小分队 squad_* 14 个；T5-c 起含续跑 agent_check_resume / agent_resume）、UI 级各模块流程、插件脚本范式（scripts/）、已知坑与根因修复。
 agent_created: true
 ---
 
@@ -34,8 +34,8 @@ MCP 客户端 **UI 级**驱动 WorkDuo 全模块。
 - 端点：`POST http://127.0.0.1:18755/mcp`（Streamable HTTP；可选 `GET /mcp` SSE）。
 - 开关：`app_config.mcp_server_enabled`（默认启用）、`mcp_server_port`（默认 18755）。改端口/开关需重启 WorkDuo。
 - 启动位置：`src-tauri/src/mcp_server.rs::start_mcp_server`，在 app setup 中以独立 std 线程监听。
-- 工具分层，共 **100** 个（前缀按工具名的第一段算，与 `mcp-contract-check.mjs` ① 的口径同一份算法：
-  `agent_*` 39（含 `agent_server_bind`）= 引擎层 + 模块发现层 + Agent/会话 UI 意图层，
+- 工具分层，共 **102** 个（前缀按工具名的第一段算，与 `mcp-contract-check.mjs` ① 的口径同一份算法：
+  `agent_*` 41（含 `agent_server_bind`、T5-c 的 `agent_check_resume`/`agent_resume`）= 引擎层 + 模块发现层 + Agent/会话 UI 意图层，
   `kb_*` 15、`squad_*` 14、`skill_*` 10、`memory_*` 9、`plugin_*` 8、`server_*` 5）。
   引擎层含 `agent_get_run_progress`、`agent_sweep_orphan_rounds`、`agent_session_compact_status`、
   `agent_project_ensure`/`agent_project_list`、`agent_snapshot_list`/`agent_snapshot_rollback`。
@@ -56,7 +56,7 @@ WorkDuo 内建 MCP Server 是标准 Streamable HTTP 端点，可注册到**任�
 - URL：`http://127.0.0.1:18755/mcp`
 - 安全边界（MCP 对账 2026-12-03 核实，驱动方必读）：闸门**只判身份，不区分工具**——
   `decide_access` / `authorize` 之后没有 per-tool 权限档、没有按设备的白名单。
-  也就是说：拿到有效凭证（或本机回环且开了本机信任）的调用方，可以调 **100 个工具里的任意一个**，
+  也就是说：拿到有效凭证（或本机回环且开了本机信任）的调用方，可以调 **102 个工具里的任意一个**，
   包括 `kb_delete` / `agent_ui_delete` / `server_host_delete` / `agent_snapshot_rollback` 这类破坏性写路径。
   两条真实红线：① `server_host_save` 不接收凭证字段，服务器密码/私钥只能在 App「百宝箱 → 服务器」UI 录入
   （明文经外部会话记录会泄露）；② 浏览器页面发起的请求（带 `Origin` 头）一律 403，
@@ -93,14 +93,14 @@ curl -s -X POST http://127.0.0.1:18755/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
 
-应返回含 100 个工具的 `tools` 数组（2026-09-25 起含服务器托管层 server_host_* / agent_server_bind）。
+应返回含 102 个工具的 `tools` 数组（2026-09-25 起含服务器托管层 server_host_* / agent_server_bind；2026-12-04 T5-c 起含续跑两条）。
 
 > 注意：部分客户端会缓存工具清单。若改过 Rust 后工具数/签名没刷新，**重新加载该 MCP Server 连接**即可；
 > 也可直接打上面的 `tools/list` 端点绕过缓存核对。
 
 ---
 
-## 工具清单（100 个，按层）
+## 工具清单（102 个，按层）
 
 ### A. 引擎层（Rust 直调，无需前端）
 | 工具 | 作用 | 关键入参 |
@@ -118,7 +118,9 @@ curl -s -X POST http://127.0.0.1:18755/mcp \
 | `agent_get_run_trace` | 取**指定 run** 的轨迹缓冲；**返回外层是 `{"run_id":..., "trace":{...}}` 包裹**，取字段须先剥 `trace` 层：`r.trace.{events, thinking, reply, counts}`。#8 per-run：必须传 `run_id`（由 `agent_run_task` 返回的 `run_id`），按 run 取独立桶，**并发 run 互不串台**；不传则返回空桶 | `run_id`（必填，来自 `agent_run_task` 返回） |
 | `agent_get_run_history` | **历史 run 归档索引（台账 D4）**：按 `session_id`/`agent_id` 过滤（至少传一个）列 `agent_run_trace` 落盘表（v32），started_at 倒序默认 20 条；每条含 run_id / reply 首行 / tokens / 事件数——先选 run 再用 `agent_get_run_trace` 回放完整时间线（trace 内存 miss 自动回退查 DB，同一工具即可回放历史） | `session_id` 或 `agent_id`（至少一个），`limit` 可选 |
 | `agent_get_run_progress` | **长任务进度观测（P2-1）**：轮询这个而非干等。返回 `{status, elapsedSec, budgetSec, step, totalSteps, stepTitle, lastTool}`——elapsedSec 逼近 budgetSec 即将进入预算软窗口（最后 30s 停止发起新步骤）。step/totalSteps 来自规划事件（SIMPLE_CHAT 为 0/0） | `run_id`（必填） |
-| `agent_sweep_orphan_rounds` | **孤儿轮次按需清扫**：并发/取消/崩溃遗留 end_time IS NULL 轮次，此前仅启动时清扫；返回 {ok, swept}。用途：并发/取消后调用并断言无残留「进行中」轮次 | 无入参 |
+| `agent_sweep_orphan_rounds` | **孤儿轮次按需清扫**：并发/取消/崩溃遗留 end_time IS NULL 轮次，此前仅启动时清扫；返回 {ok, swept}。用途：并发/取消后调用并断言无残留「进行中」轮次。**T5-c 起按 `owner_pid` 判无主**（与 agent_run 同一条纪律）：本进程正在写的那一轮不会被盖 end_time，所以运行途中调它也安全 | 无入参 |
+| `agent_check_resume` | **断点续跑·判定（T5-c，只读）**：问"这条中断运行能不能续、不能的话是因为什么"。返回 `{runId, resumable, blockedBy?, blockedDetail?, status, endedReason?, totalSteps, doneSteps, pendingTitles[], resumedBy?}`。**先判后跑**：`agent_resume` 的拒绝原因就是这里的 `blockedDetail`，两边同一份判据（`commands::prepare_resume`），不许驱动方自己按 status 猜 | `run_id` |
+| `agent_resume` | **断点续跑·执行（T5-c）**：接着一条已断掉的运行往下跑，返回**新的** `run_id`。续跑算新一次运行（台账 `agent_run.resumed_from` 记来源）；计划与每步状态从**实体图**恢复（不新增检查点列），已闭环步骤跳过执行、其产出摘要作为基底；不再走一次 LLM 规划；只接 `blocked` / `cancelled`，正在跑的不抢 | `run_id` |
 | `agent_session_compact_status` | 会话滚动压缩状态+成本观测：{totalTurns,summaryRoundCount,pendingUncompacted,triggerThreshold(5),willTriggerNext,summaryChars,tokens{prompt,completion,tools},projectBound}；pendingUncompacted≥5 触发后台压缩；projectBound=false 时 .wd_mem/sessions 文件轨不落盘 | `sessionId` |
 | `agent_project_ensure` | 项目绑定（P-4，sessions 文件轨前置）：为会话/agent 绑定工作空间项目，projectBound=true 后 sessions 轨才落盘 | 见 `agent_list_*` 装配指引 |
 | `agent_project_list` | 列出已绑定项目（P-4 配套查询口） | 无入参 |
@@ -441,6 +443,39 @@ npm run squad:gate   # 同 gate
    前端 `src/pages/agent-studio/chat/guidance.test.ts`（三处状态词同源）与
    `src/assets/sql/ddl-contract.test.ts` 的 v50 段（init/updater 两路同形 + 写读闭环）。
 
+#### 2026-12-04 起（T5-c 断点续跑，外部驱动必读）
+
+1. **先判后跑**：`agent_check_resume(run_id)` 是唯一的可续性判据（Rust `commands::prepare_resume`，
+   前端运行记录页调的是同一个命令）。`agent_resume` 拒绝时返回的就是那句 `blockedDetail`——
+   两边同一份判据，不存在"这里说能续、那里报不能续"。
+2. **`blockedBy` 取值**（与 Rust `commands::resume_block` 同源，也是前端 `RESUME_BLOCK_LABELS` 的键）：
+   `no_run`（台账查不到）/ `no_agent`（角色已删除）/ `not_interrupted`（那次是跑完的：
+   `succeeded` | `partial` | `failed` 都没有断点）/ `still_active`（还在跑或正等人点头）/
+   `no_session`（自由会话没有会话归属）/ `no_workspace`（没绑工作目录）/
+   `no_graph`（那个工作目录的实体图打不开）/ `no_plan`（图里那份计划已不属于这次运行，
+   被同会话后来的任务作废了——P5 的销毁性）/ `already_done`（每步都闭环）/
+   `already_resumed`（已经被别的运行接过，`resumedBy` 给那条的 run_id）。
+3. **续跑算新一次运行**：`agent_resume` 返回**新的** `run_id`，台账 `agent_run.resumed_from`
+   记来源。要"这次比上次多干了什么"，就拿新 run 与旧 run 各查一次
+   `agent_get_run_progress` / `agent_get_status`。并到一行会把 token、耗时、改动台账、
+   快照全部串台，所以不做。
+4. **续跑的射程**（这条最容易被说错）：接得住"哪一步做完、产出是什么"——已闭环步骤跳过执行，
+   其摘要作为基底喂给未完成的步骤；**接不住"当时那张审批卡"**（卡片是内存 oneshot，结构上不可
+   序列化），也**不接管正在跑的运行**（只接 `blocked` / `cancelled`）。
+5. **每步的逐条消息看运行档案**：T5-c 起 `run_subtask` 把本步的完整报文交出来，落进
+   `agent-subtask-transcript` 事件 → 终态归档到 `agent_run_trace`，用
+   `agent_get_run_trace(run_id)` 读。刻意**不**并进 `agent_conversation_round.raw_messages_json`：
+   那一列会被下一轮装配原样展开回 prompt（历史轮全量回带的实测代价是 5 轮 50K），
+   复合轮次那一列仍是三条合成摘要——这是文档 previously 过度承诺、现在写明的那处（P6）。
+6. 机检：`cargo test --lib` 的 `agent::engine::graph::tests::resume_source_*`
+   （按 (session, run) 取计划；被后来任务作废的取不到）、
+   `agent::commands::resume_tests::*`（原因词表自洽 / 续跑不得自己销毁恢复源 / `resumed_from`
+   只有一个写方）、`host::authz::tests::grants_from_one_run_are_never_reused_by_another`
+   （授权键跨运行不互认）、`agent::engine::round_compactor::tests::sweep_closes_foreign_rounds_*`
+   （轮次收割按 `owner_pid`）、`agent::engine::pipeline::f014_tests::every_subtask_exit_carries_its_transcript`
+   （13 条出口逐条对齐）、`src/assets/sql/ddl-contract.test.ts` 的 v51 段、
+   前端 `src/pages/agent-studio/runs.test.ts` 的「断点续跑（T5-c）读侧口径」。
+
 ### 标准驱动循环（无人值守推荐形态）
 
 ```text
@@ -638,7 +673,7 @@ node scripts/kb_driver.mjs
 
 ## 集成核对清单
 
-- [ ] `tools/list` 返回 100 个工具（前缀分布 agent 39 / kb 15 / squad 14 / skill 10 / memory 9 / plugin 8 / server 5，与正文分层一致；由 mcp-contract-check.mjs ① 自动比对源码注册数与前缀分布）。
+- [ ] `tools/list` 返回 102 个工具（前缀分布 agent 41 / kb 15 / squad 14 / skill 10 / memory 9 / plugin 8 / server 5，与正文分层一致；由 mcp-contract-check.mjs ① 自动比对源码注册数与前缀分布）。
 - [ ] 端口 18755 有监听；外部编程工具已成功连上该 MCP Server。
 - [ ] 绑定 KB 的 Agent 跑「kb_chunks 的 id 字段格式是什么？」→ trace events 出现 `native__kb_search`，reply 引用 KB。
 - [ ] `plugin_upsert` 编写插件后 `plugin_test` 返回 `ok:true`；前端插件列表可见。

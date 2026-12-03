@@ -112,6 +112,10 @@ pub struct OpenRun<'a> {
     pub agent_id: &'a str,
     pub session_id: Option<&'a str>,
     pub round_id: Option<&'a str>,
+    /// 断点续跑：这一次是接着哪一次跑的（v51 新列，普通运行为 None）。
+    /// 续跑算**新一次运行**（方案附录 E.4 #1 已采纳）——两次中断并到一行会把 token、
+    /// 耗时、改动台账、快照全部串台，运行记录页就答不出"这次比上次多干了什么"。
+    pub resumed_from: Option<&'a str>,
 }
 
 /// 一条资产快照。
@@ -239,8 +243,8 @@ async fn open_run_in(pool: &sqlx::SqlitePool, o: &OpenRun<'_>, cfg: &AgentRuntim
     sqlx::query(
         "INSERT OR REPLACE INTO agent_run \
          (run_id, agent_id, agent_name, session_id, round_id, workspace, project_id, llm_model, \
-          status, started_at, owner_pid, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          status, started_at, owner_pid, created_at, resumed_from) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(o.run_id)
     .bind(o.agent_id)
@@ -256,6 +260,9 @@ async fn open_run_in(pool: &sqlx::SqlitePool, o: &OpenRun<'_>, cfg: &AgentRuntim
     .bind(now_ms())
     .bind(std::process::id() as i64)
     .bind(now_ms())
+    // v51（T5-c）：续跑来源。普通运行写 NULL 而不是空串——"没有来源"与"来源是空"
+    // 是两回事，后者会让 `WHERE resumed_from = ?` 把没续跑过的行也算进结果。
+    .bind(o.resumed_from)
     .execute(pool)
     .await
     .map_err(|e| format!("agent_run 建档失败：{e}"))?;
@@ -889,7 +896,7 @@ mod tests {
         let cfgv = cfg("你是测试角色");
         open_run_in(
             &pool,
-            &OpenRun { run_id: "r-1", agent_id: "agt-1", session_id: Some("s-1"), round_id: Some("round-1") },
+            &OpenRun { run_id: "r-1", agent_id: "agt-1", session_id: Some("s-1"), round_id: Some("round-1") , resumed_from: None },
             &cfgv,
         )
         .await
@@ -931,14 +938,14 @@ mod tests {
         // 同一份定义，两轮"装配后"的 system_prompt 不同（产物契约 / 能力大纲每轮都往里追加）。
         open_run_in(
             &pool,
-            &OpenRun { run_id: "r-a", agent_id: "agt-1", session_id: None, round_id: None },
+            &OpenRun { run_id: "r-a", agent_id: "agt-1", session_id: None, round_id: None , resumed_from: None },
             &cfg("你是测试角色\n\n### 产物契约\n- A.md"),
         )
         .await
         .unwrap();
         open_run_in(
             &pool,
-            &OpenRun { run_id: "r-b", agent_id: "agt-1", session_id: None, round_id: None },
+            &OpenRun { run_id: "r-b", agent_id: "agt-1", session_id: None, round_id: None , resumed_from: None },
             &cfg("你是测试角色\n\n### 产物契约\n- B.md"),
         )
         .await
@@ -956,7 +963,7 @@ mod tests {
             .unwrap();
         open_run_in(
             &pool,
-            &OpenRun { run_id: "r-c", agent_id: "agt-1", session_id: None, round_id: None },
+            &OpenRun { run_id: "r-c", agent_id: "agt-1", session_id: None, round_id: None , resumed_from: None },
             &cfg("你是测试角色（已改）"),
         )
         .await
@@ -983,7 +990,7 @@ mod tests {
         let pool = pool_with_tables().await;
         open_run_in(
             &pool,
-            &OpenRun { run_id: "t-1", agent_id: "agt-1", session_id: None, round_id: None },
+            &OpenRun { run_id: "t-1", agent_id: "agt-1", session_id: None, round_id: None , resumed_from: None },
             &cfg("你是测试角色"),
         )
         .await
@@ -1000,7 +1007,7 @@ mod tests {
         });
         open_run_in(
             &pool,
-            &OpenRun { run_id: "t-2", agent_id: "agt-1", session_id: None, round_id: None },
+            &OpenRun { run_id: "t-2", agent_id: "agt-1", session_id: None, round_id: None , resumed_from: None },
             &toggled,
         )
         .await
@@ -1019,7 +1026,7 @@ mod tests {
             .unwrap();
         open_run_in(
             &pool,
-            &OpenRun { run_id: "t-3", agent_id: "agt-1", session_id: None, round_id: None },
+            &OpenRun { run_id: "t-3", agent_id: "agt-1", session_id: None, round_id: None , resumed_from: None },
             &cfg("你是测试角色"),
         )
         .await
@@ -1033,7 +1040,7 @@ mod tests {
         let pool = pool_with_tables().await;
         open_run_in(
             &pool,
-            &OpenRun { run_id: "r-name", agent_id: "agt-1", session_id: None, round_id: None },
+            &OpenRun { run_id: "r-name", agent_id: "agt-1", session_id: None, round_id: None , resumed_from: None },
             &cfg("p"),
         )
         .await
@@ -1064,7 +1071,7 @@ mod tests {
         let cfgv = cfg("x");
         open_run_in(
             &pool,
-            &OpenRun { run_id: "r-2", agent_id: "agt-1", session_id: None, round_id: None },
+            &OpenRun { run_id: "r-2", agent_id: "agt-1", session_id: None, round_id: None , resumed_from: None },
             &cfgv,
         )
         .await

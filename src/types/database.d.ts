@@ -691,6 +691,12 @@ export interface AgentRunRow {
   snapshot_stamp: string | null
   snapshot_files: number | null
   snapshot_bytes: number | null
+  /**
+   * v51（T5-c 断点续跑）：这一次是接着哪一次跑的。`null` = 不是续跑来的。
+   * 续跑算**新一次运行**（方案附录 E.4 #1）——并到一行会把 token、耗时、
+   * 改动台账、快照全部串台。
+   */
+  resumed_from: string | null
   created_at: number
 }
 

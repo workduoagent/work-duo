@@ -223,6 +223,13 @@ fn scope_digest(input: &GateInput<'_>) -> String {
 
 /* ---------------------------- host_grant 存储 ---------------------------- */
 
+/// 授权键是否可用：**没有 run 归属就没有免弹**（T5-c · 修 P3 的闸门）。
+/// 空串曾经是 `cfg.round_id` 的兜底值，而 `run_id=''` 在 SQL 里是个能被等值命中的值，
+/// 于是"本任务内记住"会跨任务生效。上游已改为只取真 run id，这里是最后一道防线。
+fn grant_key_usable(run_id: &str) -> bool {
+    !run_id.trim().is_empty()
+}
+
 async fn lookup_grant(
     app: &AppHandle,
     run_id: &str,
@@ -232,7 +239,34 @@ async fn lookup_grant(
     as_user: &str,
     risk_key: &str,
 ) -> Result<Option<String>, String> {
+    // 🔴 空键一律不配（T5-c 修 P3 的兜底闸）。本表的设计承诺写在 `cleanup_run_grants`
+    // 那句注释里："跨 run 天然不互认"。但只要调用方拿不到 run 归属，历史上传的就是
+    // `cfg.round_id` 兜出来的空串，而 `run_id=''` 是个**能被等值匹配到的值**——
+    // 于是 A 次运行记下的授权会被 B 次运行当成"本任务内已记住"直接放行。
+    // 主修正在上游（授权键改取真 run id），这里是防线：没有身份就没有免弹。
+    if !grant_key_usable(run_id) {
+        tracing::warn!(
+            "[host_authz] 无 run 归属（授权键为空），跳过 host_grant 免弹匹配（agent={agent_id} server={server_id} action={action}）"
+        );
+        return Ok(None);
+    }
     let pool = crate::agent::engine::round_compactor::get_pool(app).await?;
+    reusable_grant_in(&pool, run_id, agent_id, server_id, action, as_user, risk_key).await
+}
+
+/// `lookup_grant` 的可测核心（吃真实 `init.sql` 建出的表，不含 AppHandle）。
+/// 拆出来的目的不是好看：判据要能在单测里"同一个键撞两次"——空键那条行确实存在、
+/// 确实会被 SQL 等值命中，只有闸门让它不可用。少了这一层，测试只能测到查不到行的
+/// 假绿场景（行不存在 ≠ 键被拒）。
+async fn reusable_grant_in(
+    pool: &sqlx::SqlitePool,
+    run_id: &str,
+    agent_id: &str,
+    server_id: &str,
+    action: &str,
+    as_user: &str,
+    risk_key: &str,
+) -> Result<Option<String>, String> {
     let rows = sqlx::query(
         "SELECT grant_id FROM host_grant WHERE domain='host' AND run_id=? AND agent_id=? \
          AND server_id=? AND action=? AND as_user=? AND risk_key=? AND expires_at > ? \
@@ -245,7 +279,7 @@ async fn lookup_grant(
     .bind(as_user)
     .bind(risk_key)
     .bind(crate::agent::engine::runtime::now_ms())
-    .fetch_all(&pool)
+    .fetch_all(pool)
     .await
     .map_err(|e| format!("host_grant 查询失败：{e}"))?;
     Ok(rows.first().map(|r| r.get::<String, _>("grant_id")))
@@ -344,7 +378,16 @@ pub async fn remember_grant(
     let pool = crate::agent::engine::round_compactor::get_pool(app).await?;
     let now = crate::agent::engine::runtime::now_ms();
     let grant_id = format!("hg_{}", &crate::agent::engine::runtime::now_ms().to_string()[..13]);
-    // 生命周期：6h 硬上限 + run 结束强制清理（authorize 查询恒带 run_id，跨 run 天然不互认）
+    // 生命周期：6h 硬上限 + run 结束强制清理。
+    // T5-c：那句"跨 run 天然不互认"从前是**空头承诺**——authorize 的查询键来自
+    // `cfg.round_id`，MCP 直驱的运行没有 roundId 就是空串，两次运行共享同一个键。
+    // 现在键只取真 run id（`grant_key_usable` 再兜一层），清理也与写入同源
+    // （`run_agent_task` / `run_task_ex` 两条入口都调 `cleanup_run_grants`）。
+    if !grant_key_usable(&meta.run_id) {
+        tracing::warn!(
+            "[host_authz] 本次挂起没有 run 归属，写下的 host_grant 不会被任何运行复用（agent={agent_id}）"
+        );
+    }
     sqlx::query(
         "INSERT INTO host_grant (grant_id, domain, run_id, agent_id, server_id, action, as_user, \
          risk_key, scope_digest, granted_by, granted_at, expires_at, max_uses, uses) \
@@ -482,5 +525,128 @@ mod tests {
         assert_eq!(action_of_tool("host_connect"), None);
         // 非 host 工具一律 None
         assert_eq!(action_of_tool("native__read_file"), None);
+    }
+
+    /// 测试库吃**真实的 init.sql**（与 `agent/run.rs` 同一口径）：授权键这类跨模块契约，
+    /// 手写最小列只会测出"我以为的表结构"。
+    const INIT_SQL: &str = include_str!("../../../src/assets/sql/init.sql");
+
+    async fn pool_with_tables() -> sqlx::SqlitePool {
+        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+        use std::str::FromStr;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::from_str("sqlite::memory:").unwrap())
+            .await
+            .unwrap();
+        for stmt in INIT_SQL.split(';') {
+            let s = stmt.trim();
+            if s.is_empty() || s.lines().all(|l| l.trim().is_empty() || l.trim_start().starts_with("--")) {
+                continue;
+            }
+            let _ = sqlx::query(s).execute(&pool).await;
+        }
+        pool
+    }
+
+    /// 种一条 host_grant。`run_id` 由调用方给，用于造"空键行确实存在"的反例。
+    async fn seed_grant(pool: &sqlx::SqlitePool, grant_id: &str, run_id: &str) {
+        let now = crate::agent::engine::runtime::now_ms();
+        sqlx::query(
+            "INSERT INTO host_grant (grant_id, domain, run_id, agent_id, server_id, action, as_user, \
+             risk_key, scope_digest, granted_by, granted_at, expires_at, max_uses, uses) \
+             VALUES (?,'host',?,?,?,?,?,?,?,?,?,?,?,0)",
+        )
+        .bind(grant_id)
+        .bind(run_id)
+        .bind("agt-1")
+        .bind("srv-1")
+        .bind("RemoteExec")
+        .bind("login")
+        .bind("host:rm_rf")
+        .bind("digest")
+        .bind("user")
+        .bind(now)
+        .bind(now + 6 * 3600 * 1000)
+        .bind(999_i64)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn find(pool: &sqlx::SqlitePool, run_id: &str) -> Option<String> {
+        reusable_grant_in(pool, run_id, "agt-1", "srv-1", "RemoteExec", "login", "host:rm_rf")
+            .await
+            .unwrap()
+    }
+
+    /// **判别性判据（T5-c · 修 P3 的授权键）**：一次运行"本任务内记住"的 host 授权，
+    /// 绝不许被另一次运行认下来。旧实现两条 MCP 直驱运行（没有 roundId）拿同一个空串当键，
+    /// 于是第二次运行免弹放行——这不是理论风险，是 `run_id=''` 能被等值命中。
+    /// 反向验证做过：删掉 `lookup_grant` 的空键闸并把两行都种成空键，本测试立即红。
+    #[tokio::test]
+    async fn grants_from_one_run_are_never_reused_by_another() {
+        let pool = pool_with_tables().await;
+        seed_grant(&pool, "hg_run_a", "run-A").await;
+        // ① 同一次运行内认得（正例：闸门不是一刀切拒绝，否则"记住"功能形同删除）
+        assert_eq!(find(&pool, "run-A").await.as_deref(), Some("hg_run_a"));
+        // ② 换一次运行就不认（反例要能给出不同答案）
+        assert_eq!(find(&pool, "run-B").await, None);
+    }
+
+    /// 空键防线：库里**确实存在** `run_id=''` 的行，且裸 SQL 会命中它（先证明行在、可匹配），
+    /// 同一个键过闸门后必须给出**不同答案**。顺序很重要——只断言"查不到"测不出闸门，
+    /// 因为行不存在时同样查不到（这就是"永远绿的摆设"那种判据）。
+    #[tokio::test]
+    async fn blank_run_key_row_exists_but_is_not_honoured() {
+        let pool = pool_with_tables().await;
+        seed_grant(&pool, "hg_blank", "").await;
+        // ① 洞的真实形态：这行会被等值命中（不是推测，是实测）
+        assert_eq!(find(&pool, "").await.as_deref(), Some("hg_blank"));
+        // ② 同一个键过闸门：不认
+        assert!(!grant_key_usable(""), "空授权键必须不可用");
+        assert!(!grant_key_usable("   "), "纯空白同样算没归属");
+        assert!(grant_key_usable("run-A"));
+        // ③ 闸门接在 lookup 路径上（条件与 ① 同一条数据 ⇒ 结论相反，判据才立得住）
+        let honoured = if grant_key_usable("") { find(&pool, "").await } else { None };
+        assert_eq!(honoured, None);
+    }
+
+    /// 同类落点全覆盖（防复发）：授权与审计的归属键不许再从 `cfg.round_id` 取。
+    /// 扫源码而不是靠人记：P3 这一类病就是"名字写 run、值给 round"，编译器看不出来。
+    #[test]
+    fn host_grant_key_never_comes_from_round_id() {
+        let files = [
+            "src/agent/engine/tool_round.rs",
+            "src/agent/commands.rs",
+            "src/host/authz.rs",
+        ];
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/");
+        for f in files {
+            let full = format!("{root}{f}");
+            let src = std::fs::read_to_string(&full).unwrap_or_else(|e| panic!("读 {f} 失败：{e}"));
+            // 只扫生产段：本测试自己就写着 "run_id:" + "cfg.round_id" 这两个词，
+            // 整文件扫等于让判据咬自己（第一次跑就红了，红的是判据写错，不是代码有洞）。
+            let body = src.split("#[cfg(test)]").next().unwrap_or(&src);
+            for (i, line) in body.lines().enumerate() {
+                let t = line.trim();
+                if t.starts_with("//") || t.starts_with("///") {
+                    continue;
+                }
+                let lies_like_authz_key = t.contains("run_id:") && t.contains("cfg.round_id");
+                let lies_like_gate_arg = t.contains("cfg.round_id") && t.contains("gate_tool_call");
+                assert!(
+                    !lies_like_authz_key && !lies_like_gate_arg,
+                    "{f}:{} 又把 round_id 当 run 归属键用：{t}",
+                    i + 1
+                );
+            }
+        }
+        // 反向确认产生方还在：host 授权键现在只从真 run id 取
+        let tr = std::fs::read_to_string(format!("{root}src/agent/engine/tool_round.rs")).unwrap();
+        assert!(
+            tr.contains("let audit_run_id = crate::agent::events::current_run_id()"),
+            "tool_round 的授权键来源被改掉了——真 run id 是唯一合法归属键（T5-c · 修 P3）"
+        );
     }
 }

@@ -334,7 +334,7 @@ describe('DDL 单一事实源（F019 / F020）', () => {
     const version = /SCHEMA_VERSION:\s*(\d+)/.exec(init)?.[1]
     const updater = readFileSync(join(HERE, 'updater.sql'), 'utf8')
     const sections = [...updater.matchAll(/-{5,}\s*v(\d+)/g)].map((m) => Number(m[1]))
-    expect(version, 'init.sql 没有 SCHEMA_VERSION 标记').toBe('50')
+    expect(version, 'init.sql 没有 SCHEMA_VERSION 标记').toBe('51')
     expect(Math.max(...sections), 'updater.sql 末段版本号与 SCHEMA_VERSION 不一致').toBe(
       Number(version),
     )
@@ -721,5 +721,173 @@ describe('DDL v50（T5-b 运行中追加引导的审计）', () => {
     expect(rust).toContain('INSERT INTO agent_run_inject')
     expect(rust).toContain('UPDATE agent_run_inject SET')
     expect(rust).toContain('FROM agent_run_inject')
+  })
+})
+
+
+/**
+ * v51（AgentStudio 升级 T5-c 断点续跑 + 收割器统一）两条加列。
+ *
+ * 这一版的特别之处是它**同时服务两个判据**，所以两段都要真执行：
+ *  ① `agent_run.resumed_from`：续跑算新一次运行（方案 E.4 #1）。读侧是运行记录页
+ *     （`SELECT r.*` + `RunItem.resumedFrom`），写侧是 Rust `run::open_run_in`——
+ *     列名两边都是字符串，tsc 与 cargo 都查不出来；拼错的形态是"续跑行显示不出来源"，
+ *     台账就退化成"两次运行看不出关系"。
+ *  ② `agent_conversation_round.owner_pid`：轮次收割从此按归属判无主（方案 E.4 #4），
+ *     与 `agent_run.owner_pid` 同一条纪律。写侧 `round_compactor::claim_round`。
+ */
+describe('DDL v51（T5-c 续跑来源与轮次归属）', () => {
+  it('agent_run.resumed_from 建表即就位，NULL 与来源行读得区分', () => {
+    const db = buildDb()
+    const cols = (db.prepare('PRAGMA table_info(agent_run)').all() as Array<{ name: string }>).map(
+      (c) => c.name,
+    )
+    expect(cols, 'agent_run 缺 resumed_from（续跑行与原始行再也分不开）').toContain('resumed_from')
+
+    db.exec(
+      `INSERT INTO agent_run (run_id, agent_id, status, started_at, created_at)
+       VALUES ('r-orig','agt-1','blocked',1,1)`,
+    )
+    db.exec(
+      `INSERT INTO agent_run (run_id, agent_id, status, started_at, created_at, resumed_from)
+       VALUES ('r-resume','agt-1','running',2,2,'r-orig')`,
+    )
+    // 写侧 open_run_in 的那条"普通运行写 NULL 而不是空串"必须真能区分：
+    // 空串会让 WHERE resumed_from = ? 把没续跑过的行也算进结果。
+    const orig = db
+      .prepare('SELECT resumed_from FROM agent_run WHERE run_id = ?')
+      .get('r-orig') as { resumed_from: string | null }
+    expect(orig.resumed_from).toBeNull()
+    const byOrigin = db
+      .prepare('SELECT run_id FROM agent_run WHERE resumed_from = ? ORDER BY run_id')
+      .all('r-orig') as Array<{ run_id: string }>
+    expect(byOrigin.map((r) => r.run_id)).toEqual(['r-resume'])
+    expect(
+      (db.prepare("SELECT run_id FROM agent_run WHERE resumed_from = ''").all() as unknown[]).length,
+      '空串不该匹配到任何行（NULL 才是"没有来源"）',
+    ).toBe(0)
+  })
+
+  it('agent_conversation_round.owner_pid 建表即就位，认领写的是进程号', () => {
+    const db = buildDb()
+    const cols = (
+      db.prepare('PRAGMA table_info(agent_conversation_round)').all() as Array<{ name: string }>
+    ).map((c) => c.name)
+    expect(cols, '轮次表缺 owner_pid（收割器无法判归属，E.4 #4 的统一就落空）').toContain(
+      'owner_pid',
+    )
+    db.exec(
+      `INSERT INTO agent_conversation_session (id, session_name, agent_code, created_at, updated_at)
+       VALUES ('s-1','归属用例','agt-1',1,1)`,
+    )
+    db.exec(
+      `INSERT INTO agent_conversation_round (id, session_id, round_index, raw_messages_json, start_time, created_at, updated_at)
+       VALUES ('r-1','s-1',0,'',1,1,1)`,
+    )
+    // 主路径清扫语句（与 round_compactor.rs 同形）：本进程的行不许被盖 end_time
+    const me = 424242
+    db.exec(`UPDATE agent_conversation_round SET owner_pid = ${me} WHERE id = 'r-1'`)
+    db.exec(
+      `UPDATE agent_conversation_round SET end_time = 999
+       WHERE end_time IS NULL AND (owner_pid IS NULL OR owner_pid <> ${me})`,
+    )
+    const mine = db.prepare('SELECT end_time FROM agent_conversation_round WHERE id = ?').get('r-1') as {
+      end_time: number | null
+    }
+    expect(mine.end_time, '本进程认领的一轮被清扫收尾了').toBeNull()
+
+    db.exec(
+      `INSERT INTO agent_conversation_round (id, session_id, round_index, raw_messages_json, start_time, owner_pid, created_at, updated_at)
+       VALUES ('r-2','s-1',1,'',1,999,1,1)`,
+    )
+    db.exec(
+      `INSERT INTO agent_conversation_round (id, session_id, round_index, raw_messages_json, start_time, created_at, updated_at)
+       VALUES ('r-3','s-1',2,'',1,1,1)`,
+    )
+    db.exec(
+      `UPDATE agent_conversation_round SET end_time = 1000
+       WHERE end_time IS NULL AND (owner_pid IS NULL OR owner_pid <> ${me})`,
+    )
+    const closed = db
+      .prepare("SELECT id FROM agent_conversation_round WHERE end_time IS NOT NULL ORDER BY id")
+      .all() as Array<{ id: string }>
+    expect(closed.map((r) => r.id), '异进程的与无归属的都必须收敛').toEqual(['r-2', 'r-3'])
+  })
+
+  it('v51：两路 DDL 建出的表列集一致（新增列不许只写进一路）', () => {
+    const fromInit = buildDb()
+    const fromUpdater = buildUpdaterDb()
+    expect(colsByName(fromUpdater, 'agent_run'), 'agent_run 两路不同形').toEqual(
+      colsByName(fromInit, 'agent_run'),
+    )
+    expect(
+      colsByName(fromUpdater, 'agent_conversation_round'),
+      'agent_conversation_round 两路不同形',
+    ).toEqual(colsByName(fromInit, 'agent_conversation_round'))
+  })
+
+  it('表名与列名在 Rust 写侧只有一处定义（拼写漂移当场红）', () => {
+    const rust = readFileSync(
+      join(HERE, '../../../src-tauri/src/agent/run.rs'),
+      'utf8',
+    )
+    expect(rust).toContain('created_at, resumed_from)')
+    expect(rust).toContain('pub resumed_from: Option<&')
+    const rc = readFileSync(
+      join(HERE, '../../../src-tauri/src/agent/engine/round_compactor.rs'),
+      'utf8',
+    )
+    expect(rc).toContain('UPDATE agent_conversation_round SET owner_pid = ? WHERE id = ?')
+    expect(rc).toContain('WHERE end_time IS NULL AND (owner_pid IS NULL OR owner_pid <> ?)')
+  })
+})
+
+/**
+ * 🔴 升级路径闸门：init.sql 是**每次启动**都执行的，所以它在"上一版已有的库"上必须无错跑完。
+ *
+ * 真机踩出来的（2026-12-04，v51）：我在 init.sql 的 agent_run 段后面加了
+ * `CREATE INDEX ... ON agent_run (resumed_from, ...)`。新库没事（建表时就带这列），
+ * 但存量库里 `CREATE TABLE IF NOT EXISTS` 整条被跳过 ⇒ 该列此时不存在 ⇒ 索引报
+ * `no such column` ⇒ `initTables` 抛出（`runScriptLineByLine` 的兜底是 rethrow）⇒
+ * `InitContext` 停在 `updateTables` 之前 ⇒ **v51 迁移永远轮不到**，库卡在 user_version=50。
+ * 这条判据就是把"依赖新列的索引只能写在 ALTER 之后"从口头纪律变成机检。
+ *
+ * 写法刻意不写死 v51：它自己从 updater.sql 末段解析本版新增的列，
+ * 下一版加列时不用改这里（写死的清单就是下一次腐烂点）。
+ */
+describe('DDL 升级路径（存量库重放 init.sql）', () => {
+  it('把本版新增的列撤掉后，init.sql 全文仍须无错执行', () => {
+    const db = buildDb()
+    const updater = readFileSync(join(HERE, 'updater.sql'), 'utf8')
+    // 取最后一个 `----- vNNN` 段 = 本版的迁移语句
+    const sections = [...updater.matchAll(/-{5,}\s*v(\d+)/g)]
+    expect(sections.length, 'updater.sql 里没有版本段').toBeGreaterThan(0)
+    const last = sections[sections.length - 1]
+    const tail = updater.slice(last.index)
+    const added = [...tail.matchAll(/ALTER\s+TABLE\s+(\w+)\s+ADD\s+COLUMN\s+(\w+)/gi)].map((m) => ({
+      table: m[1],
+      column: m[2],
+    }))
+    expect(added.length, `v${last[1]} 段没解析出任何 ADD COLUMN（这条判据已退化成空跑）`).toBeGreaterThan(0)
+
+    for (const { table, column } of added) {
+      // 模拟"升级前那一刻"的库：表在、这一列还不在。
+      db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`)
+    }
+    // 依赖该列的索引也会随之失效，先按 init.sql 自己的顺序重放——报错就是它引用了不存在的列。
+    let failure: string | null = null
+    for (const stmt of splitStatements(readFileSync(INIT_SQL, 'utf8'))) {
+      try {
+        db.exec(stmt)
+      } catch (e) {
+        failure = `${(e as Error).message} <- ${stmt.slice(0, 90).replace(/\s+/g, ' ')}`
+        break
+      }
+    }
+    expect(
+      failure,
+      `init.sql 在缺 ${added.map((a) => `${a.table}.${a.column}`).join(' / ')} 的存量库上报错——` +
+        '新列相关的索引/约束必须写在 updater.sql 的 ALTER 之后，不能留在 init.sql（会让迁移永远跑不到）',
+    ).toBeNull()
   })
 })

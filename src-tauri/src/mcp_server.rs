@@ -714,6 +714,23 @@ async fn call_tool(app: &AppHandle, name: &str, args: &Value) -> Value {
                 Err(e) => json!({ "error": e }),
             }
         }
+        // T5-c 断点续跑：判定与执行两个入口，与前端运行记录页共用 commands 里同一条实现
+        // （通道不对等是本期要治的病：能看不能续的外部控制面只是半个产品）。
+        "agent_check_resume" => {
+            let run_id = args.get("run_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            match commands::check_run_resume(app.clone(), run_id).await {
+                Ok(r) => json!(r),
+                Err(e) => json!({ "error": e }),
+            }
+        }
+        "agent_resume" => {
+            let rt = app.state::<AgentRuntime>();
+            let run_id = args.get("run_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            match commands::resume_run(app.clone(), rt, run_id).await {
+                Ok(new_run) => json!({ "run_id": new_run }),
+                Err(e) => json!({ "error": e }),
+            }
+        }
         "agent_get_run_logs" => {
             let cursor = args.get("cursor").and_then(|v| v.as_u64()).map(|n| n as usize);
             let since_ts = args.get("since_ts").and_then(|v| v.as_str()).map(|s| s.to_string());
@@ -1663,6 +1680,39 @@ assistantAnswer/thinkingContent——否则 agent_conversation_round 的正文�
                 "agentId": { "type": "string", "description": "目标 Agent id（多任务并行时必填；省略则取唯一在跑任务）" },
                 "content": { "type": "string", "description": "要补的那一句话（≤2000 字，会被原样作为用户补充指示注入）" }
             }, "required": ["content"] }),
+        ),
+        tool(
+            "agent_check_resume",
+            "【断点续跑·判定】问「这条中断的运行能不能接着跑、不能的话是因为什么」（T5-c）。只读，不启动任何东西。\n\
+返回 {runId, resumable, blockedBy?, blockedDetail?, status, endedReason?, totalSteps, doneSteps, pendingTitles[], resumedBy?}。\n\
+【blockedBy 词表（与 Rust commands::resume_block 同源，界面按它出文案、不要自己猜）】\n\
+no_run 台账查不到 / no_agent 角色已删 / not_interrupted 那次是跑完的（succeeded|partial|failed 都没有断点）/\n\
+still_active 那次还在跑或正等人点头 / no_session 没会话归属 / no_workspace 没绑工作目录 /\n\
+no_graph 工作目录的实体图打不开 / no_plan 图里那份计划已不属于这次运行（P5：后来的任务会把它作废）/\n\
+already_done 步骤全部闭环 / already_resumed 已经被别的运行接过（resumedBy 给那条的 run_id）。\n\
+【续跑的射程，别当逐字恢复】接得住「哪一步做完、产出是什么」（已闭环步骤的结果当基底喂给后面），\n\
+接不住「那一步里模型逐条说过什么」——逐条报文要重新看 agent_get_run_trace 的 agent-subtask-transcript 事件；\n\
+正在等的那张审批卡也不会重现——卡片结构上是内存 oneshot（方案 E.1 P8），续跑是从步骤边界重新执行。",
+            json!({ "type": "object", "properties": {
+                "run_id": { "type": "string", "description": "要续的那次运行 id" }
+            }, "required": ["run_id"] }),
+        ),
+        tool(
+            "agent_resume",
+            "【断点续跑·执行】接着一条被中断的运行往下跑（T5-c），返回**新的** run_id。\n\
+与 squad_resume 对称：小分队早就有跨进程续跑，单 Agent 侧此前没有对应物（方案 E.1 P4——\n\
+「接着跑」只对内存里还留着计划的前端成立，关页面即不可达）。\n\
+【语义】\n\
+- 算**新一次运行**：新 run_id，台账记 resumed_from 指向被续的那次（并到一行会把 token、耗时、\n\
+  改动台账、快照全部串台，见方案附录 E.4 #1）。\n\
+- 从**实体图**恢复计划与每步状态，不新增检查点列；已闭环的步骤跳过执行，其产出摘要作为基底。\n\
+- 不再走一次 LLM 规划（plan_override 直接采用），也不允许任何路径把恢复源本身销毁（P5）。\n\
+- 只接已断掉的运行（blocked / cancelled）：正在跑的不抢（E.3 明确不做跨进程接管在跑的运行）。\n\
+- 续跑出来的新运行**不写进原会话正文**（round_id 不复用）：材料进运行档案，原那轮的转录保持封存可比对。\n\
+【先判后跑】调用前用 agent_check_resume 拿原因；不可续时本工具直接返回那句原因，不开新运行。",
+            json!({ "type": "object", "properties": {
+                "run_id": { "type": "string", "description": "被中断的那次运行 id（blocked / cancelled）" }
+            }, "required": ["run_id"] }),
         ),
         tool(
             "agent_get_run_logs",

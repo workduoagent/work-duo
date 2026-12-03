@@ -298,6 +298,12 @@ pub(crate) async fn run_tool_calls_round(
         );
 
         let step_id = call_id.clone();
+        // T5-c（修 P3）：授权与审计的归属键取**真** run id（台账、插话审计同一个值），
+        // 不再用 `cfg.round_id` 顶替。理由不是命名洁癖：MCP 驱动的运行常常没有 roundId，
+        // 于是 host_grant 的 `run_id=?` 条件在两条运行里都是空串 —— "本任务内记住"
+        // 变成"跨任务记住"，且 run 结束清理（`cleanup_run_grants`）因空键被整段跳过。
+        // 取不到 run 作用域时留 None/空，由 `host::authz` 的空键闸拒做授权匹配。
+        let audit_run_id = crate::agent::events::current_run_id();
         // Host 授权域分流（设计稿 §7.9）：host__* 走 HostAuthz（独立授权域）——
         // 绝不触碰本地 policy.rs 信号与 grants。三态：Proceed / Denied / NeedApproval。
         let mut host_denied: Option<String> = None;
@@ -308,7 +314,7 @@ pub(crate) async fn run_tool_calls_round(
                 app,
                 &cfg.agent_id,
                 cfg.session_id.as_deref(),
-                cfg.round_id.as_deref().unwrap_or(""),
+                &audit_run_id,
                 &tool_name,
                 &args,
             )
@@ -547,7 +553,7 @@ pub(crate) async fn run_tool_calls_round(
                 grant_key: None,
                 domain: None,
                 host_meta: None,
-                run_id: cfg.round_id.clone(),
+                run_id: Some(audit_run_id.clone()),
             };
             // 先注册后广播 + 成员事件分流 + 台账挂起态，语义同上方 Host 挂起点（走同一条 helper）。
             let suspended = approval.suspend(req.clone()).await;
@@ -652,7 +658,7 @@ pub(crate) async fn run_tool_calls_round(
                 grant_key: None,
                 domain: None,
                 host_meta: None,
-                run_id: cfg.round_id.clone(),
+                run_id: Some(audit_run_id.clone()),
             };
             // 先注册后广播 + 成员事件分流 + 台账挂起态，语义同上方两处挂起点（走同一条 helper）。
             // 审批挂起设独立超时，避免用户不点弹窗导致任务永久挂起。

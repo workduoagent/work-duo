@@ -67,7 +67,10 @@ pub struct ApprovalRequest {
     /// Host 审批卡片 / host_grant 写入所需的上下文（仅 domain=host 时携带）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_meta: Option<serde_json::Value>,
-    /// 本轮 run id（host_grant 生命周期与审计关联）。
+    /// 本次挂起所属的**真** run id（host_grant 生命周期与审计关联）。
+    /// T5-c 起它来自 `events::current_run_id()`，与 `agent_run` 台账同源；
+    /// 此前这里装的是 `cfg.round_id`（轮次 id），名字与值不一致，且没有 roundId 的
+    /// 运行会让授权键退化成空串——续跑要按这张卡回查时拼不出 join key。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
 }
@@ -484,6 +487,18 @@ pub struct SubTaskOutput {
     /// false = 引擎从文本/产物推断收口。此时 `run_pipeline` 必须往台账记一条降级原因，
     /// 让整轮落到 `partial` 而不是 `succeeded`——「跑完」不等于「干成」。
     pub submitted: bool,
+    /// 本步微 ReAct 的**逐条消息**（system/user/assistant/tool，按真实顺序）。
+    ///
+    /// T5-c 修 P6 的前半边：此前这份 Vec 只活在 `run_subtask` 的栈上，函数一返回就没了，
+    /// 于是"那次运行第 3 步里模型逐条说过什么"在库里根本不存在——而
+    /// `round_compactor` 的模块文档一直写着 `raw_messages_json` 是"当前轮完整 ChatMessage
+    /// 数组"（复合路径实际只有 3 条合成摘要）。照那句话设计续跑的人是在空地上盖楼。
+    ///
+    /// 🔴 刻意**不**并进 `raw_messages_json`：那一列会被 `build_request_messages` 原样展开
+    /// 回下一轮的 prompt（K3-4 #6 实测过代价：5 轮 50K、2 session 107K），把 8 个步骤的
+    /// 全量工具报文塞进去，等于把 T4-a 刚稳住的跨轮前缀重新吹散。它走运行档案
+    /// （`agent-subtask-transcript` 事件 → `agent_run_trace`），归属一次运行，不进装配链。
+    pub transcript: Vec<serde_json::Value>,
 }
 
 impl SubTaskOutput {
@@ -515,6 +530,8 @@ impl SubTaskOutput {
             evidence: String::new(),
             // 默认「未提交」：只有 `run_subtask` 读到提交槽那一处构造点才置 true（M1-A）。
             submitted: false,
+            // 基座一律留空：逐条消息只有 `run_subtask` 的出口才有（别处构造的是"没跑过"的步骤）。
+            transcript: vec![],
         }
     }
 }

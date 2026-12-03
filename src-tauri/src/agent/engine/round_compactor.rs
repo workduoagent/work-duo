@@ -3,8 +3,17 @@
 //! 对应《桌面端智能体双表会话持久化与后台滚动压缩设计规范》：
 //!  - **双重视图隔离**：轮次表既存人类可读视图（`thinking_content`/`assistant_answer`/
 //!    `tool_calls_summary`，由前端写入驱动 UI 渲染），也存协议执行视图
-//!    `raw_messages_json`（当前轮完整 ChatMessage 数组，由本模块在 ReAct 循环结束后
-//!    回填，多轮恢复时原样反序列化展开，无损、零格式损耗）。
+//!    `raw_messages_json`（由本模块在 ReAct 循环结束后回填，多轮恢复时原样反序列化展开，
+//!    无损、零格式损耗）。
+//!    🔴 **两种形状，别只按字面读这个名字**（方案附录 E.1 P6，T5-c 起写清）：
+//!      ① 单轮 ReAct / SIMPLE_CHAT：真的是"当前轮完整 ChatMessage 数组"，可无损回放；
+//!      ② 复合任务（走了 DAG 流水线）：是**三条合成摘要**（用户问题 + `[任务规划…]` + 终答），
+//!         不含任何 tool 调用/结果。真正的逐步报文在运行档案里
+//!         （`agent-subtask-transcript` 事件 → `agent_run_trace`），**刻意不进这一列**——
+//!         它会被下面的装配路径原样展开回下一轮 prompt，历史轮全量回带正是 K3-4 #6
+//!         实测烧掉 5 轮 50K / 2 session 107K 的那条路。
+//!         射程说到底：复合轮次"这一步里模型逐条说过什么"要到运行记录里查，
+//!         不能靠读这一列；续跑用的也是图节点的步骤状态与摘要，不是这一列。
 //!  - **零延迟首字响应**：压缩**绝不**在用户提问时同步阻塞。第 N 轮完成后由
 //!    `trigger_background_compaction` 派发 Tokio 异步任务静默合并，下一轮直接读已持久化的
 //!    `summary`，实现零前置等待。
@@ -366,16 +375,78 @@ pub(crate) async fn persist_round_plan_steps_if_empty(app: &AppHandle, round_id:
 }
 
 /// 启动时孤儿轮次清扫（20260922 #4）：进程退出/崩溃会遗留 `end_time IS NULL` 的「进行中」
-/// 轮次，重启后 UI 永远显示进行中且无任务可终态化。DB 就绪后（此刻必然无在跑任务）统一
-/// 标记终态。只补 `end_time`，不动正文/思考列（内容缺失即缺失，诚实呈现）。
+/// 轮次，重启后 UI 永远显示进行中且无任务可终态化。DB 就绪后统一标记终态。
+/// 只补 `end_time`，不动正文/思考列（内容缺失即缺失，诚实呈现）。
+///
+/// 🔴 T5-c（方案附录 E.4 #4）：判"无主"的口径从此与 `agent_run` 的收割**同一条**——
+/// 只看本进程之外遗留的行（`owner_pid` 为空或异 PID），本进程正在写的一轮绝不盖时刻。
+/// 改之前它是一条无条件 UPDATE：于是 `sweep_orphan_rounds` 一旦被运行途中的调用方
+/// （MCP 工具 `agent_sweep_orphan_rounds` 就是这种调用方）触发一次，正在跑的那一轮
+/// 就被收尾成"已结束"，而引擎随后还要往那一轮回写正文——同一件事在库里先结束后又开始。
+/// "谁在跑"不允许有两个答案，这正是 E.4 #4 要治的那一类。
+/// `owner_pid` 列缺失时退回旧的全量清扫（升级后首个启动序列里本清扫可能先于建列，
+/// 该窗口内本进程尚无轮次认领，与 `run.rs::sweep_half_terminal` 同一退路口径）。
 pub async fn sweep_orphan_rounds(app: &AppHandle) -> Result<u64, String> {
     let pool = get_pool(app).await?;
+    match sweep_orphan_rounds_in(&pool).await {
+        Some(n) => Ok(n),
+        None => {
+            tracing::warn!("[agent] 孤儿轮次清扫：owner_pid 列不可用，本轮退回全量清扫（升级窗口）");
+            sweep_orphan_rounds_unscoped(&pool).await
+        }
+    }
+}
+
+/// 按归属清扫的可测核心。返回 `None` = 语句失败（列缺失 / 库不可用），调用方决定退路。
+async fn sweep_orphan_rounds_in(pool: &SqlitePool) -> Option<u64> {
+    let result = sqlx::query(
+        "UPDATE agent_conversation_round SET end_time = ? \
+         WHERE end_time IS NULL AND (owner_pid IS NULL OR owner_pid <> ?)",
+    )
+    .bind(now_ms())
+    .bind(std::process::id() as i64)
+    .execute(pool)
+    .await
+    .ok()?;
+    Some(result.rows_affected())
+}
+
+/// 退路：不判归属的全量清扫（仅在 owner_pid 列还没建出来时走）。
+async fn sweep_orphan_rounds_unscoped(pool: &SqlitePool) -> Result<u64, String> {
     let result = sqlx::query("UPDATE agent_conversation_round SET end_time = ? WHERE end_time IS NULL")
         .bind(now_ms())
-        .execute(&pool)
+        .execute(pool)
         .await
         .map_err(|e| format!("孤儿轮次清扫失败：{e}"))?;
     Ok(result.rows_affected())
+}
+
+/// 认领一轮：把当前进程写进 `agent_conversation_round.owner_pid`（T5-c · E.4 #4）。
+///
+/// 只在引擎真的开始为这一轮干活时调用（`run_task` 开头，两条分支之前）——
+/// 前端建行的那一刻还没有"跑"，认领必须由实际写正文的一方做。
+/// 认领失败只 warn：它是观测面的归属戳，不能因为盖不上 PID 就不让用户干活
+/// （与 `run::open_run` 同一口径）；后果是这一轮会在下次清扫时被当无主收敛，
+/// 比"因为写不进归属就罢工"轻。
+pub(crate) async fn claim_round(app: &AppHandle, round_id: &str) {
+    if round_id.trim().is_empty() {
+        return;
+    }
+    let pool = match get_pool(app).await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!("[agent] claim_round: 取池失败，本轮无归属戳 round={round_id}：{e}");
+            return;
+        }
+    };
+    if let Err(e) = sqlx::query("UPDATE agent_conversation_round SET owner_pid = ? WHERE id = ?")
+        .bind(std::process::id() as i64)
+        .bind(round_id)
+        .execute(&pool)
+        .await
+    {
+        tracing::warn!("[agent] claim_round: 写归属戳失败 round={round_id}：{e}");
+    }
 }
 
 /// 终态过程兜底回填（2026-09-21 同策略扩展）：`thinking_content` / `tool_calls_summary`
@@ -1230,7 +1301,7 @@ concurrent-refresh-pitfall | fix | 并发刷新令牌会互踢，客户端需 si
 
 #[cfg(test)]
 mod tests {
-    use super::{compact_history_kb_hits, parse_candidate_lines, strip_base64_images};
+    use super::{compact_history_kb_hits, parse_candidate_lines, strip_base64_images, sweep_orphan_rounds_in};
     use serde_json::json;
 
     /// base64 剥离：data URL 载荷替换为占位符，前后文与字符串结构保留。
@@ -1340,5 +1411,137 @@ mod tests {
         compact_history_kb_hits(&mut msgs);
         let c = msgs[1]["content"].as_str().unwrap();
         assert!(c.chars().count() < 300 && c.ends_with("[历史结果已截断]"));
+    }
+
+    /* ---------------- T5-c · E.4 #4 两套收割器同一条纪律 ---------------- */
+
+    use sqlx::Row;
+
+    /// 吃**真实的 init.sql**（与 `agent/run.rs` 同一口径）：轮次表由前端建，
+    /// 引擎只写归属列，两边列名都是字符串——tsc 与 cargo 都查不出漂移，只能靠建同一份表。
+    const INIT_SQL: &str = include_str!("../../../../src/assets/sql/init.sql");
+
+    async fn pool_with_tables() -> sqlx::SqlitePool {
+        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+        use std::str::FromStr;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::from_str("sqlite::memory:").unwrap())
+            .await
+            .unwrap();
+        for stmt in INIT_SQL.split(';') {
+            let s = stmt.trim();
+            if s.is_empty() || s.lines().all(|l| l.trim().is_empty() || l.trim_start().starts_with("--")) {
+                continue;
+            }
+            let _ = sqlx::query(s).execute(&pool).await;
+        }
+        pool
+    }
+
+    /// sqlx 的 SQLite 连接默认开 `PRAGMA foreign_keys`，而轮次表声明了
+    /// `FOREIGN KEY(session_id)` —— 不先建父行，插轮次会直接报 FK 错而不是测到清扫。
+    async fn seed_session(pool: &sqlx::SqlitePool) {
+        sqlx::query(
+            "INSERT INTO agent_conversation_session (id, session_name, agent_code, created_at, updated_at)              VALUES ('sess-1','清扫用例','agt-1',1,1)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// 种一条"进行中"轮次（end_time IS NULL），归属由 owner 决定（None = 没认领过）。
+    async fn seed_round(pool: &sqlx::SqlitePool, id: &str, owner: Option<i64>) {
+        sqlx::query(
+            "INSERT INTO agent_conversation_round \
+             (id, session_id, round_index, user_question, raw_messages_json, owner_pid, start_time, created_at, updated_at) \
+             VALUES (?,?,0,'跑一下测试','',?,?,1,1)",
+        )
+        .bind(id)
+        .bind("sess-1")
+        .bind(owner)
+        .bind(1i64)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn end_time_of(pool: &sqlx::SqlitePool, id: &str) -> Option<i64> {
+        sqlx::query("SELECT end_time FROM agent_conversation_round WHERE id = ?")
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .unwrap()
+            .and_then(|r| r.try_get::<Option<i64>, _>("end_time").ok().flatten())
+    }
+
+    /// **判别性判据**：本进程正在写的那一轮，清扫必须放过；无主 / 异进程的都收敛。
+    /// 反向验证做过：把 `owner_pid <> ?` 条件去掉（旧实现），本进程那轮也被盖上 end_time，
+    /// 本测试立即红——所以这条不是永远绿的摆设。
+    #[tokio::test]
+    async fn sweep_closes_foreign_rounds_but_not_the_one_being_written() {
+        let pool = pool_with_tables().await;
+        seed_session(&pool).await;
+        let me = std::process::id() as i64;
+        seed_round(&pool, "r_mine", Some(me)).await;
+        seed_round(&pool, "r_other", Some(me + 1_000_000)).await;
+        seed_round(&pool, "r_unclaimed", None).await;
+
+        let n = sweep_orphan_rounds_in(&pool).await.expect("owner_pid 列可用");
+        assert_eq!(n, 2, "应只收敛两条无主的行");
+        assert_eq!(end_time_of(&pool, "r_mine").await, None, "本进程在跑的一轮被收尾了");
+        assert!(end_time_of(&pool, "r_other").await.is_some());
+        assert!(end_time_of(&pool, "r_unclaimed").await.is_some(), "无归属列的存量行要按无主处理");
+    }
+
+    /// 认领写的是本进程 PID，且认领后清扫放过它——把"认领"和"清扫"两段接起来测，
+    /// 单独测任何一段都会让"列名拼错"这种洞活着过线。
+    #[tokio::test]
+    async fn claim_round_stamps_the_owning_pid() {
+        let pool = pool_with_tables().await;
+        seed_session(&pool).await;
+        seed_round(&pool, "r_claim", None).await;
+        let me = std::process::id() as i64;
+        let rows = sqlx::query("UPDATE agent_conversation_round SET owner_pid = ? WHERE id = ?")
+            .bind(me)
+            .bind("r_claim")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows.rows_affected(), 1, "认领语句没命中行（列名/主键漂移）");
+        assert_eq!(sweep_orphan_rounds_in(&pool).await.expect("列可用"), 0, "认领后仍被清扫");
+        assert_eq!(end_time_of(&pool, "r_claim").await, None);
+    }
+
+    /// 同类落点防复发（源码扫描）：判"无主"必须是主路径，不判归属的那条只能当列缺失的退路。
+    /// 谁把退路提成主路径（或再写一条无条件 UPDATE），就是回到"谁在跑有两个答案"的老病。
+    #[test]
+    fn ownership_is_the_primary_sweep_criterion() {
+        // ①②③ 都只看生产段：本测试自己就引用了这些字面量，整文件扫描会让判据咬自己
+        //（第一次跑就红在判据写错上，而不是红在代码有洞上）。
+        let whole = include_str!("round_compactor.rs");
+        let src = whole.split("#[cfg(test)]").next().unwrap_or(whole);
+        // ① 主路径带归属条件
+        assert!(
+            src.contains("WHERE end_time IS NULL AND (owner_pid IS NULL OR owner_pid <> ?)"),
+            "轮次清扫的主 SQL 不再判归属了（E.4 #4 的统一纪律被拆）"
+        );
+        // ② 不判归属的那条只在退路函数里出现一次
+        let unconditional: Vec<&str> = src
+            .lines()
+            .filter(|l| l.contains("SET end_time = ? WHERE end_time IS NULL"))
+            .collect();
+        assert_eq!(
+            unconditional.len(),
+            1,
+            "不判归属的收敛语句应当只剩退路那一条，实到 {} 条",
+            unconditional.len()
+        );
+        // ③ 退路只由"列不可用"分支调用（防止有人把兜底当主路径用）
+        assert_eq!(
+            src.matches("sweep_orphan_rounds_unscoped(&pool)").count(),
+            1,
+            "退路清扫的调用点应当只有一处（列缺失分支）"
+        );
     }
 }

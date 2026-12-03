@@ -87,7 +87,15 @@ pub struct ToolContext {
     pub agent_id: String,
     /// 当前会话 ID（原生工具据此把跨会话记忆归属到会话；空闲/非运行态为 None）。
     pub session_id: Option<String>,
-    /// 当前 run id（服务器托管审计 server_exec_log 关联；无 run 场景为 None）。
+    /// 本次运行的**真** run id（`events::current_run_id()`，与 `agent_run` 台账同源；
+    /// 服务器托管审计 `server_exec_log` 据此关联）。无 run 场景为 None。
+    ///
+    /// 🔴 T5-c 修 P3「一名两义」的落点：此字段此前被单 Agent 路径赋成 `cfg.round_id`
+    /// （轮次 id），而小分队路径赋的是真 run id —— 同一个名字装两种 id，
+    /// 后果不只是读错，而是 host 授权键在无 roundId 的 MCP 运行里退化成空串，
+    /// 任何一次运行的授权都会被下一次运行认出"本任务内已记住"（见
+    /// `host::authz::lookup_grant` 的空键闸与 `grant_run_key_is_never_blank` 单测）。
+    /// 现在两条路径一律传真 run id，名字与值重新一致。
     pub run_id: Option<String>,
     /// HTTP 请求主机白名单（由 app_config.http_allowed_hosts 解析后透传）：空 = 不限制；
     /// 非空 = native__http_request 仅放行命中列表中的主机（含其子域）。

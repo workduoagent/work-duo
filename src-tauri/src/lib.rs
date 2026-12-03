@@ -212,6 +212,9 @@ pub fn run() {
             agent::commands::agent_export_run_package,
             agent::commands::agent_build_event_fork,
             agent::commands::branch_from_step,
+            // T5-c 断点续跑：判定与执行两条命令（前端运行记录页 + MCP agent_resume 共用）。
+            agent::commands::check_run_resume,
+            agent::commands::resume_run,
             agent::commands::list_memories,
             agent::commands::get_memory_heatmap,
             agent::commands::anchor_memory,

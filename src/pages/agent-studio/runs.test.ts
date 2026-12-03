@@ -7,10 +7,13 @@ import {
   COST_CHECK_LABELS,
   ENDED_REASON_LABELS,
   PIN_KIND_LABELS,
+  RESUME_BLOCK_LABELS,
+  RESUMABLE_STATUSES,
   STATUS_META,
   STATUS_ORDER,
   endedReasonLabel,
   hunkLabel,
+  resumeBlockLabel,
   snapshotBytes,
 } from './runs-meta'
 import { routeToTopKey } from '@/components/layout/TopBar'
@@ -240,5 +243,88 @@ describe('逐块改动台账的展示口径', () => {
     for (const k of Object.keys(COST_CHECK_LABELS)) {
       expect(keys, `标签表还挂着已不存在的判据 ${k}`).toContain(k)
     }
+  })
+})
+
+/**
+ * T5-c 断点续跑的读侧口径。
+ *
+ * 这一节守的是同一件事的两面：后端把"能不能续、为什么不能"算清楚了，
+ * 读侧只要有一次自己猜、漏配一条文案，用户看到的就又回到"点了才知道行不行"。
+ */
+describe('断点续跑（T5-c）读侧口径', () => {
+  const here = dirname(fileURLToPath(import.meta.url))
+  const commands = () =>
+    readFileSync(join(here, '../../../src-tauri/src/agent/commands.rs'), 'utf8')
+
+  /** 与终态原因同一手法：清单从 Rust 源里抠，手抄的那份永远绿。 */
+  it('每个「续不了」的原因码都有中文标签（清单取自 commands.rs 源码）', () => {
+    const block = /pub mod resume_block \{([\s\S]*?)\n\}/.exec(commands())?.[1] ?? ''
+    const codes = [...block.matchAll(/pub const \w+: &str = "([^"]+)"/g)].map((m) => m[1])
+    expect(codes.length, '没能从 commands.rs 里解析出 resume_block 常量').toBeGreaterThanOrEqual(8)
+    for (const c of codes) {
+      expect(RESUME_BLOCK_LABELS[c], `原因码 ${c} 在前端没有中文标签（会显示成裸码）`).toBeTruthy()
+    }
+    // ALL 清单必须与实际常量一致（加档不进 ALL = 后端自己漏登记）
+    const allBlock = /pub const ALL: &\[&str\] = &\[([\s\S]*?)\];/.exec(block)?.[1] ?? ''
+    const listed = [...allBlock.matchAll(/\b([A-Z_]+)\b/g)].map((m) => m[1])
+    expect(listed.length).toBe(codes.length)
+    for (const name of listed) {
+      const m = new RegExp(`pub const ${name}: &str = "([^"]+)"`).exec(block)
+      expect(m, `ALL 里登记的 ${name} 在常量区找不到`).toBeTruthy()
+      expect(codes).toContain(m![1])
+    }
+  })
+
+  it('兜不住的原因原样暴露，不兜成「未知」', () => {
+    expect(resumeBlockLabel('no_plan')).toContain('计划')
+    expect(resumeBlockLabel('brand_new_block')).toBe('brand_new_block')
+    expect(resumeBlockLabel(undefined)).toBe('—')
+  })
+
+  /**
+   * 判别性：这两类"续不了"在用户那儿是完全不同的处境——
+   * 一种是"这份计划已经不归你了"，一种是"其实没活要干了"。共用一句就等于没说。
+   */
+  it('计划被取代与步骤已跑完是两句不同的话', () => {
+    expect(RESUME_BLOCK_LABELS.no_plan).toBeTruthy()
+    expect(RESUME_BLOCK_LABELS.already_done).toBeTruthy()
+    expect(RESUME_BLOCK_LABELS.no_plan).not.toBe(RESUME_BLOCK_LABELS.already_done)
+    expect(RESUME_BLOCK_LABELS.still_active).not.toBe(RESUME_BLOCK_LABELS.not_interrupted)
+  })
+
+  /**
+   * 可续终态的集合必须与后端同一条（`prepare_resume` 里那句
+   * `status != BLOCKED && status != CANCELLED`）。放宽会造出"点了才报错"，
+   * 收窄会让能续的行默默不给按钮——两种都是答案分叉。
+   */
+  it('前端认为可续的终态与后端判据一致', () => {
+    const src = commands()
+    const body = src.split('#[cfg(test)]')[0]
+    const guard = body.indexOf('if status != st::BLOCKED && status != st::CANCELLED')
+    expect(guard, '后端"只有 blocked / cancelled 才谈得上续跑"那条判据不在了').toBeGreaterThan(-1)
+    expect([...RESUMABLE_STATUSES].sort()).toEqual(['blocked', 'cancelled'])
+  })
+
+  it('按钮只看后端结论，且不可续时写文字不写灰按钮', () => {
+    const page = readFileSync(join(here, 'runs.tsx'), 'utf8')
+    // 判据来源是 invoke 的结果，不是前端自己按 status 拼
+    expect(page).toContain("invoke<RunResumeCheck>('check_run_resume'")
+    expect(page).toContain('resume?.resumable &&')
+    // 不允许出现"前端自己判能不能续"的形态（对 status 直接三元出按钮）
+    expect(page).not.toMatch(/detail\.status === 'blocked'\s*&&\s*\(/)
+    // 不可续 → 一句原因，而不是一个 disabled 的按钮
+    expect(page).toContain('这次中断续不了')
+    expect(page).toContain('resume.blockedDetail')
+  })
+
+  it('续跑行显示来源，且点了会真的起新运行', () => {
+    const page = readFileSync(join(here, 'runs.tsx'), 'utf8')
+    expect(page).toContain('detail.resumedFrom')
+    expect(page).toContain("invoke<string>('resume_run'")
+    expect(page).toContain('从断点继续')
+    // 表行镜像也得有这一列，否则 `SELECT r.*` 拿回来了但类型里没有（tsc 查不出 SQL）
+    const row = readFileSync(join(here, '../../types/database.d.ts'), 'utf8')
+    expect(row).toContain('resumed_from: string | null')
   })
 })

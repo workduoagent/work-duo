@@ -16,7 +16,7 @@ import { useNavigate } from 'react-router-dom'
 import { listen } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
 import { useNotify } from '@/components/ui/notify'
-import { CircleStop, RefreshCw, Rows3, Sparkles, Wrench, FileText, Radio, ScrollText, Activity, RotateCcw, FileDiff, Gauge } from 'lucide-react'
+import { CircleStop, RefreshCw, Rows3, Sparkles, Wrench, FileText, Radio, ScrollText, Activity, RotateCcw, FileDiff, Gauge, Play } from 'lucide-react'
 import { Button, Tag, Drawer, Descriptions, ListState, Modal, Segmented, Select } from '@/components/ui'
 import { MarkdownRenderer } from '@/components/markdown/MarkdownRenderer'
 import {
@@ -25,6 +25,7 @@ import {
   listRuns,
   type RunAssetPin,
   type RunItem,
+  type RunResumeCheck,
 } from '@/core/mapper/agent-run-trace-mapper'
 import { getDefinitionRevision, listAgents } from '@/core/mapper/agent-mapper'
 import { listRunHealth, type RunHealthCheck } from '@/core/mapper/agent-health-mapper'
@@ -44,10 +45,12 @@ import {
   CHANGE_OP_LABELS,
   COST_CHECK_LABELS,
   PIN_KIND_LABELS,
+  RESUMABLE_STATUSES,
   STATUS_META,
   STATUS_ORDER,
   endedReasonLabel,
   hunkLabel,
+  resumeBlockLabel,
   snapshotBytes,
 } from './runs-meta'
 import type { AgentRunStatus } from '@/types/database'
@@ -77,6 +80,12 @@ export default function RunRecordsPage() {
   const [counts, setCounts] = useState<Record<AgentRunStatus, number> | null>(null)
   const [detail, setDetail] = useState<RunItem | null>(null)
   const [pins, setPins] = useState<RunAssetPin[]>([])
+  /**
+   * T5-c 断点续跑：这条中断运行"能不能续、不能的话是因为什么"。
+   * `null` 有两种意思，界面分开处理——没查完 / 这次运行压根不是中断态（不查）。
+   */
+  const [resume, setResume] = useState<RunResumeCheck | null>(null)
+  const [resuming, setResuming] = useState(false)
   /** T2 活体检查结果（agent_run_health）。空数组 = 这个工程没声明检查，或全部未跑。 */
   const [health, setHealth] = useState<RunHealthCheck[]>([])
   /** T3 回退确认（danger 二次确认——它会覆盖整个工作区的业务文件，必须让后果先看见）。 */
@@ -181,6 +190,16 @@ export default function RunRecordsPage() {
     getRunCost(run.runId).then(setCost).catch(() => setCost(null))
     setChangeAction(null)
     setChangeError(null)
+    // T5-c：判据在后端（`prepare_resume`），这里只取结论。
+    // 只谈得上续跑的那两个终态才去读实体图——给一条 succeeded 的运行查"能不能续"
+    // 是白跑一次磁盘读取，也会让文案区凭空多出一段没人会读的解释。
+    if (RESUMABLE_STATUSES.includes(run.status)) {
+      void invoke<RunResumeCheck>('check_run_resume', { runId: run.runId })
+        .then(setResume)
+        .catch(() => setResume(null))
+    } else {
+      setResume(null)
+    }
   }, [])
 
   /**
@@ -196,7 +215,28 @@ export default function RunRecordsPage() {
     setChangeError(null)
     setDefinition(null)
     setDefinitionMissing(null)
+    setResume(null)
+    setResuming(false)
   }, [])
+
+  /**
+   * T5-c 从断点继续：起一次**新**运行（台账记 resumed_from），已闭环的步骤不重跑。
+   * 按钮只在后端说 `resumable` 时出现；不可续时这里给的是那一句原因，不是灰按钮
+   * （沿用 T3-a「无快照就写文字不写灰按钮」的口径）。
+   */
+  const doResume = useCallback(async () => {
+    if (!detail || !resume?.resumable || resuming) return
+    setResuming(true)
+    try {
+      const newRun = await invoke<string>('resume_run', { runId: detail.runId })
+      message.success(`已从断点继续，新运行 ${newRun}`)
+      closeDetail()
+      void reload()
+    } catch (e) {
+      message.error(`续跑失败：${e instanceof Error ? e.message : String(e)}`)
+      setResuming(false)
+    }
+  }, [detail, resume, resuming, message, closeDetail, reload])
 
   /**
    * T3 一键回退：把该次运行开头那份快照还原回工作区。
@@ -370,6 +410,13 @@ export default function RunRecordsPage() {
                   {STATUS_META[detail.status].label}
                 </Tag>
               </Descriptions.Item>
+              {/* v51（T5-c）：这一行是"接着哪一次跑的"。没有它就答不出
+                  "这次为什么比上次多干了半步"——续跑算新一次运行，来源必须可见。 */}
+              {detail.resumedFrom && (
+                <Descriptions.Item label="续跑自">
+                  <code>{detail.resumedFrom}</code>
+                </Descriptions.Item>
+              )}
               <Descriptions.Item label="角色">{agentLabel(detail)}</Descriptions.Item>
               <Descriptions.Item label="开始">{formatDateTime(detail.startedAt)}</Descriptions.Item>
               <Descriptions.Item label="耗时">{formatDuration(detail.wallMs)}</Descriptions.Item>
@@ -758,6 +805,25 @@ export default function RunRecordsPage() {
                   回退到这次运行之前
                 </Button>
               )}
+              {/*
+                T5-c 从断点继续。三条纪律：
+                 ① 判据来自后端 `prepare_resume`，前端不按 status 自己猜"应该能续"；
+                 ② 不可续时**写文字不写灰按钮**（T3-a 的口径）——灰按钮只让人反复点，
+                    而"为什么续不了"本身就是这一屏要回答的问题；
+                 ③ 已经有下一次接过了，就给那条的链接，不再开第二条平行分支。
+              */}
+              {resume?.resumable && (
+                <Button
+                  variant="soft"
+                  size="sm"
+                  disabled={resuming}
+                  onClick={() => void doResume()}
+                >
+                  <Play size={14} />
+                  {resuming ? '正在接上…' : '从断点继续'}
+                </Button>
+              )}
+              {/* 关闭并重查（既有出口，位置排在续跑之后：先看能不能接上，再关窗） */}
               <Button
                 variant="ghost"
                 size="sm"
@@ -770,6 +836,17 @@ export default function RunRecordsPage() {
                 关闭并重查
               </Button>
             </div>
+            {resume && !resume.resumable && (
+              <p className="runs__cost-note">
+                <strong>这次中断续不了</strong>
+                {resume.blockedDetail ? `：${resume.blockedDetail}` : `：${resumeBlockLabel(resume.blockedBy)}`}
+                {resume.blockedBy === 'already_resumed' && resume.resumedBy && (
+                  <>
+                    （已接过去的那条运行：<code>{resume.resumedBy}</code>）
+                  </>
+                )}
+              </p>
+            )}
           </div>
         )}
       </Drawer>

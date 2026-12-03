@@ -320,12 +320,20 @@ impl AgentRuntime {
         // 出现两次）。与 cancel_flag / recovery 的启动重置同源同必要。
         task.plan_approval.reset();
 
+        // 0.15) 认领这一轮（T5-c · E.4 #4）：引擎从这里开始为它干活，所以归属戳由引擎盖。
+        // 不盖的话 `sweep_orphan_rounds` 只能"要么全不清、要么全清"——而它选的是全清，
+        // 于是运行途中一次清扫就能把正在跑的一轮收尾成已结束。
+        if let Some(round_id) = cfg.round_id.as_deref() {
+            crate::agent::engine::round_compactor::claim_round(app, round_id).await;
+        }
+
         // 0.2) 运行中追加引导（T5-b）：先把信箱绑到这一次 run 上，再挂收尾守卫。
         //
         // 归属 id 只能从这里取：`events::current_run_id()` 是 commands.rs 在 spawn 顶层注入的
         // task_local，两条运行链路（`run_agent_task` / `run_task_ex`）注的是同一个 rid，
-        // 也正是 `agent_run` 台账用的那个**真** run_id。刻意不用 `cfg.round_id`——那才是 P3
-        // 说的"一名两义"现场（`ToolContext.run_id` 被赋成 round_id），插话审计要跟台账同源。
+        // 也正是 `agent_run` 台账用的那个**真** run_id。刻意不用 `cfg.round_id`——那是 P3
+        // 说的"一名两义"源头，插话审计要跟台账同源。（T5-c 起下面的 `ToolContext.run_id`
+        // 也改成取同一个值，两处不再是"一处真一处顶替"。）
         // 取不到就不绑定：未绑定的信箱拒收插话（见 `guidance::claim`）。
         let guidance_rid = events::current_run_id();
         if guidance_rid.is_empty() {
@@ -388,12 +396,15 @@ impl AgentRuntime {
 
         // 2) 工作空间上下文
         let ws = cfg.workspace.as_ref().map(std::path::PathBuf::from);
+        // T5-c（修 P3）：`ToolContext.run_id` 从此只装**真** run id（与台账、插话审计、
+        // host 授权键同源），不再拿 `cfg.round_id` 顶替。取不到 run 作用域时留 None，
+        // 由 `host::authz` 的空键闸兜住——空串当授权键用等于"所有无 run 的运行共享授权"。
         let ctx = ToolContext {
             workspace: ws,
             sandbox_enabled: cfg.allow_sandbox,
             agent_id: cfg.agent_id.clone(),
             session_id: cfg.session_id.clone(),
-            run_id: cfg.round_id.clone(),
+            run_id: if guidance_rid.is_empty() { None } else { Some(guidance_rid.clone()) },
             http_allowed_hosts: cfg.http_allowed_hosts.clone(),
             run_outcomes: Default::default(),
             call_id: None,
@@ -696,7 +707,8 @@ impl AgentRuntime {
             .session_id
             .clone()
             .unwrap_or_else(|| format!("sess_{}", now_ms()));
-        graph.plan_to_graph(&plan, &session_id);
+        // runId 落节点（T5-c）：续跑要能把"这一次运行写的计划"从同会话的其它计划里拣出来。
+        graph.plan_to_graph(&plan, &session_id, &guidance_rid);
         // §3.2 分支重跑：把预完成的 head 步骤标记为 completed（流水线跳过执行），
         // 并补发 step_finished 让前端画布标记为「已完成」。
         let plan_total = plan.tasks.len();

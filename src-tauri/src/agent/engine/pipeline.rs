@@ -454,6 +454,27 @@ pub async fn run_pipeline(
             total_usage.0 += usage.0;
             total_usage.1 += usage.1;
             events::emit_token_update(app, total_usage.0, total_usage.1);
+            // T5-c（修 P6 的前半边）：这一步的逐条消息落进**运行档案**（`agent_run_trace`），
+            // 落点刻意不是 `raw_messages_json`——那一列会被 `build_request_messages` 原样展开
+            // 回下一轮 prompt（K3-4 #6 实测过代价），塞进 8 个步骤的全量工具报文等于把
+            // T4-a 刚稳住的跨轮前缀重新吹散。放在 cancelled 分支之前：被取消的那一步
+            // 恰恰是最需要"当时说到哪儿"的一步。
+            if !out.transcript.is_empty() {
+                let (t_step, t_title) = {
+                    let (s, t) = node_step_title(graph, &batch_ids[i]);
+                    (s, t)
+                };
+                events::push_event(
+                    "agent-subtask-transcript",
+                    &json!({
+                        "step": t_step,
+                        "title": t_title,
+                        "count": out.transcript.len(),
+                        "messages": out.transcript,
+                        "chars": out.transcript.iter().map(|m| m.to_string().chars().count()).sum::<usize>(),
+                    }),
+                );
+            }
             if out.cancelled {
                 return PipelineResult {
                     final_text: "任务已被用户取消。".to_string(),
@@ -1116,6 +1137,55 @@ fn fail_sig(out: &SubTaskOutput) -> String {
     }
 }
 
+/// 把这一步的逐条消息装进出栈结果（T5-c · 修 P6 的前半边）。
+///
+/// 为什么是一个函数而不是"每条出口自己写一遍 `transcript`"：`run_subtask` 有 **13 条出口**
+/// （取消 / LLM 失败 / 校验未过 / 预算熔断 / 正常闭环…），漏任何一条的后果不是报错，
+/// 而是那一步的 transcript 静默为空——恰好复现 P6 那个"看起来有、实际是空地"的形态。
+/// 出口统一包一层，编译器与下面的源码扫描（`every_subtask_exit_carries_its_transcript`）
+/// 一起钉住条数，新增出口不包就红。
+///
+/// 裁剪在这做而不在调用方做：越靠后的轮次越接近现场，`keep_recent_full` 保住尾部，
+/// 早先的工具报文压成占位——逐条消息的**结构与顺序**完整保留，体积有上限。
+fn with_transcript(mut out: SubTaskOutput, messages: &[Value]) -> SubTaskOutput {
+    out.transcript = clip_transcript(messages);
+    out
+}
+
+/// 逐步报文的体积上限（字符）。判据是"下一步/下一个人要能照着这段话接下去"，
+/// 不是"逐字节复刻模型收到过什么"——后者已经在 T4-a 的量测里证明会顶穿跨轮前缀。
+const TRANSCRIPT_MAX_CHARS: usize = 120_000;
+/// 尾部保留完整报文的条数（越靠后越要紧：最后的工具结果决定这一步的结论）。
+const TRANSCRIPT_KEEP_FULL: usize = 6;
+
+/// 裁剪逐步报文：保留 role / content 摘要 / tool_calls 名称与参数键，
+/// 超预算时把靠前的 tool 正文压成占位符。顺序与条数**不变**，所以回放时协议仍然自洽。
+fn clip_transcript(messages: &[Value]) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(messages.len());
+    let total: usize = messages.iter().map(|m| m.to_string().chars().count()).sum();
+    let need_trim = total > TRANSCRIPT_MAX_CHARS;
+    let keep_from = messages.len().saturating_sub(TRANSCRIPT_KEEP_FULL);
+    for (i, m) in messages.iter().enumerate() {
+        if !need_trim || i >= keep_from {
+            out.push(m.clone());
+            continue;
+        }
+        let mut clipped = m.clone();
+        if let Some(content) = m.get("content").and_then(|v| v.as_str()) {
+            if content.chars().count() > 400 {
+                if let Some(obj) = clipped.as_object_mut() {
+                    obj.insert(
+                        "content".to_string(),
+                        Value::String(format!("{}…[早期报文已裁剪]", runtime::clip(content, 200))),
+                    );
+                }
+            }
+        }
+        out.push(clipped);
+    }
+    out
+}
+
 /// 执行单个原子子任务（微 ReAct 循环，独立上下文）。
 /// 返回 (子任务结算输出, 本次真实 token 用量)。
 #[allow(clippy::too_many_arguments)]
@@ -1372,11 +1442,11 @@ async fn run_subtask(
                 task.step, round,
             );
             return (
-                SubTaskOutput {
+                with_transcript(SubTaskOutput {
                     cancelled: true,
                     failed_command: last_failed_command.clone(),
                     ..SubTaskOutput::base(&task, "任务已被用户取消".to_string(), false, &changed_files, &read_files)
-                },
+                }, messages.as_slice()),
                 usage,
             );
         }
@@ -1428,11 +1498,11 @@ async fn run_subtask(
                     // 取消优先：已取消不再重试，直接终止。
                     if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                         return (
-                            SubTaskOutput {
+                            with_transcript(SubTaskOutput {
                                 cancelled: true,
                                 failed_command: last_failed_command.clone(),
                                 ..SubTaskOutput::base(&task, "任务已被用户取消".to_string(), false, &changed_files, &read_files)
-                            },
+                            }, messages.as_slice()),
                             usage,
                         );
                     }
@@ -1451,10 +1521,10 @@ async fn run_subtask(
                                 task.step, round, code, runtime::clip(&llm_err, 200)
                             );
                             return (
-                                SubTaskOutput {
+                                with_transcript(SubTaskOutput {
                                     failed_command: last_failed_command.clone(),
                                     ..SubTaskOutput::base(&task, format!("LLM 调用失败（HTTP {code}，不可恢复）：{llm_err}"), false, &changed_files, &read_files)
-                                },
+                                }, messages.as_slice()),
                                 usage,
                             );
                         }
@@ -1466,10 +1536,10 @@ async fn run_subtask(
                             task.step, round, max_llm_retry, llm_err
                         );
                         return (
-                            SubTaskOutput {
+                            with_transcript(SubTaskOutput {
                                 failed_command: last_failed_command.clone(),
                                 ..SubTaskOutput::base(&task, format!("LLM 调用失败：{llm_err}"), false, &changed_files, &read_files)
-                            },
+                            }, messages.as_slice()),
                             usage,
                         );
                     }
@@ -1492,11 +1562,11 @@ async fn run_subtask(
                 task.step,
             );
             return (
-                SubTaskOutput {
+                with_transcript(SubTaskOutput {
                     cancelled: true,
                     failed_command: last_failed_command.clone(),
                     ..SubTaskOutput::base(&task, "任务已被用户取消".to_string(), false, &changed_files, &read_files)
-                },
+                }, messages.as_slice()),
                 usage,
             );
         }
@@ -1532,10 +1602,10 @@ async fn run_subtask(
                 }
                 Err(e) => {
                     return (
-                        SubTaskOutput {
+                        with_transcript(SubTaskOutput {
                             failed_command: last_failed_command.clone(),
                             ..SubTaskOutput::base(&task, format!("LLM 兜底调用失败：{e}"), false, &changed_files, &read_files)
-                        },
+                        }, messages.as_slice()),
                         usage,
                     );
                 }
@@ -1677,14 +1747,14 @@ async fn run_subtask(
                 summary
             };
             return (
-                SubTaskOutput {
+                with_transcript(SubTaskOutput {
                     artifacts,
                     failed_command: last_failed_command.clone(),
                     risk_target,
                     verified: step_verified,
                     evidence: step_evidence,
                     ..SubTaskOutput::base(&task, final_summary, success, &changed_files, &read_files)
-                },
+                }, messages.as_slice()),
                 usage,
             );
         }
@@ -1791,7 +1861,7 @@ async fn run_subtask(
                         }
                     };
                     return (
-                        SubTaskOutput {
+                        with_transcript(SubTaskOutput {
                             artifacts,
                             failed_command: last_failed_command.clone(),
                             verified: verified_flag,
@@ -1804,7 +1874,7 @@ async fn run_subtask(
                                 )
                             },
                             ..SubTaskOutput::base(&task, friendly, true, &changed_files, &read_files)
-                        },
+                        }, messages.as_slice()),
                         usage,
                     );
                 }
@@ -1857,11 +1927,11 @@ async fn run_subtask(
                                     text.chars().count()
                                 );
                                 return (
-                                SubTaskOutput {
+                                with_transcript(SubTaskOutput {
                                     failed_command: last_failed_command.clone(),
                                     evidence: "预算耗尽强制总结：模型基于已检索资料自主输出（暂定完成，建议人工复核）".into(),
                                     ..SubTaskOutput::base(&task, summary, true, &changed_files, &read_files)
-                                },
+                                }, messages.as_slice()),
                                 usage,
                             );
                             }
@@ -1873,7 +1943,7 @@ async fn run_subtask(
                 }
             }
             return (
-                SubTaskOutput {
+                with_transcript(SubTaskOutput {
                     failed_command: last_failed_command.clone(),
                     ..SubTaskOutput::base(&task, format!(
                         "子任务超过 {} 轮工具调用仍未闭环{}{}",
@@ -1887,7 +1957,7 @@ async fn run_subtask(
                             .map(|s| format!("；强制总结诊断（作为修复方向，勿重蹈覆辙）：{}", s))
                             .unwrap_or_default(),
                     ), false, &changed_files, &read_files)
-                },
+                }, messages.as_slice()),
                 usage,
             );
         }
@@ -1923,11 +1993,11 @@ async fn run_subtask(
         if stats.cancelled {
             tracing::info!("[agent] pipeline: 步骤 {} 因取消（审批通道撤销）收口", task.step);
             return (
-                SubTaskOutput {
+                with_transcript(SubTaskOutput {
                     cancelled: true,
                     failed_command: last_failed_command.clone(),
                     ..SubTaskOutput::base(&task, "任务已被用户取消".to_string(), false, &changed_files, &read_files)
-                },
+                }, messages.as_slice()),
                 usage,
             );
         }
@@ -2055,7 +2125,7 @@ async fn run_subtask(
                 }
             }
             return (
-                SubTaskOutput {
+                with_transcript(SubTaskOutput {
                     artifacts,
                     failed_command: if done { None } else { last_failed_command.clone() },
                     risk_target,
@@ -2063,7 +2133,7 @@ async fn run_subtask(
                     evidence,
                     submitted: true,
                     ..SubTaskOutput::base(&task, summary, done, &changed_files, &read_files)
-                },
+                }, messages.as_slice()),
                 usage,
             );
         }
@@ -2091,7 +2161,7 @@ async fn run_subtask(
                 task.step, consecutive_errors,
             );
             return (
-                SubTaskOutput {
+                with_transcript(SubTaskOutput {
                     failed_command: last_failed_command.clone(),
                     ..SubTaskOutput::base(&task, format!(
                         "连续 {} 轮工具调用全部失败，子任务受阻{}",
@@ -2101,7 +2171,7 @@ async fn run_subtask(
                             .map(|e| format!("；最近错误：{}", e.chars().take(300).collect::<String>()))
                             .unwrap_or_default(),
                     ), false, &changed_files, &read_files)
-                },
+                }, messages.as_slice()),
                 usage,
             );
         }
@@ -2200,7 +2270,7 @@ mod f014_tests {
     fn prepare_batch_skips_anomalous_nodes_without_panic() {
         let mut g = KnowledgeGraph::open(None).unwrap();
         let sid = "s-f014";
-        g.plan_to_graph(&dag2(), sid);
+        g.plan_to_graph(&dag2(), sid, "run-f014");
         let t1 = node_by_task(&g, sid, "t1");
         let t2 = node_by_task(&g, sid, "t2");
 
@@ -2271,4 +2341,35 @@ mod f014_tests {
         b.failed_command = Some("模型自称已完成但产物缺失".into());
         assert_ne!(sig, fail_sig(&b), "同一串文字落在动作位与文字位，签名必须不同");
     }
+
+    /// **防复发机检（T5-c · 修 P6）**：`run_subtask` 的每条出口都必须交出本步逐条消息。
+    ///
+    /// 拦的是这类事：有人新增一条 `return (SubTaskOutput { ... }, usage)`（新取消分支、
+    /// 新错误形态、预算改档…）却忘了包 `with_transcript`。症状不是编译错、不是运行报错，
+    /// 而是**那一步的 transcript 静默为空**——正好复现 P6 原本的形态："看着像落盘了，
+    /// 其实还是空地"。所以既逐条对齐、又把出口总数钉死。
+    #[test]
+    fn every_subtask_exit_carries_its_transcript() {
+        let src = include_str!("pipeline.rs");
+        let start = src.find("async fn run_subtask(").expect("run_subtask 找不到了");
+        // 函数体到第一个「顶格右花括号」为止（本文件的顶层函数都是这个写法）。
+        let end = start + src[start..].find("\n}").expect("run_subtask 的结束括号找不到");
+        // 本文件混用过换行风格：先归一化再数，否则判据会扫到 0 条——
+        // 红在「自己写错」而不是红在「代码有洞」，是最坏的一种红。
+        let body = src[start..end].replace("\r\n", "\n");
+        let exits = body.matches("return (\n").count();
+        let wrapped = body.matches("with_transcript(SubTaskOutput {").count();
+        assert!(exits > 0, "一条出口都没扫到——扫描窗口算错了，这条判据已经失效");
+        assert_eq!(
+            wrapped, exits,
+            "run_subtask 有 {exits} 条 `return (SubTaskOutput …)` 出口，只有 {wrapped} 条交出逐条消息（P6 会换个地方复发：那一步的 transcript 静默为空）"
+        );
+        // 出口总数钉死（T5-c 实测 13 条）：新增出口时这里必须跟着改，
+        // 改的时候就会被迫看见"这条出口要不要带上报文"这个问题。
+        assert_eq!(
+            exits, 13,
+            "run_subtask 的出口条数变了（钉的是 13）——新分支要么交出报文，要么显式说明为什么不带"
+        );
+    }
+
 }

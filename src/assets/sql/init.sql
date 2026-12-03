@@ -2,7 +2,7 @@
 -- Work Duo 本地数据库初始化脚本（DDL 单一事实源）
 -- 当前 schema 版本（台账 S11）：每次 DDL 变更时同步递增（与 updater.sql 末段版本号一致），
 -- SqlService.updateTables 读取此标记作为 user_version 封存目标。
--- SCHEMA_VERSION: 50
+-- SCHEMA_VERSION: 51
 -- 由 InitContext 在「每次启动」时幂等执行：
 --   - CREATE TABLE IF NOT EXISTS：表已存在则跳过，不会重建/丢数据；
 --   - INSERT OR IGNORE：种子已存在则跳过，不会重复插入。
@@ -484,6 +484,15 @@ CREATE TABLE IF NOT EXISTS agent_conversation_round
     -- 须靠 updater 补齐，mapper 读 r.segments_json 恒为 undefined。updater.sql 的同名列保留
     -- （新库执行 ALTER 时会命中 duplicate column name 分支被安全跳过，幂等）。
     segments_json      TEXT,
+    -- v51（T5-c · 统一两套收割器的纪律）：这一轮当前由哪个进程在写。
+    -- 此前 `sweep_orphan_rounds`（round_compactor.rs）不看归属，无条件给所有
+    -- `end_time IS NULL` 的行盖时刻；而同类的 `agent_run` 收割是按 `owner_pid` 判无主的
+    -- （run.rs::sweep_half_terminal）——"谁在跑"因此有两个答案。真症状不是理论：
+    -- MCP 工具 `agent_sweep_orphan_rounds` 在运行途中被调一次，就会把**正在跑的那一轮**
+    -- 收尾成已结束，前端随后回写正文时它已经带着 end_time 了。
+    -- 加列而不是加开关：判归属需要的事实本来就不在表里。
+    -- 存量行留 NULL = 归属未知，按无主处理（与 agent_run.owner_pid IS NULL 同一口径）。
+    owner_pid          INTEGER,
     FOREIGN KEY(session_id) REFERENCES agent_conversation_session(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_agent_round_session ON agent_conversation_round(session_id, round_index);
@@ -1035,11 +1044,25 @@ CREATE TABLE IF NOT EXISTS agent_run
     snapshot_stamp    TEXT,
     snapshot_files    INTEGER,
     snapshot_bytes    INTEGER,
+    -- v51（T5-c · 断点续跑）：这次运行是接着哪一次跑的（另一个 agent_run.run_id）。
+    -- 续跑算**新一次运行**（方案附录 E.4 #1 已采纳）：把两次中断并到一行，token、耗时、
+    -- 改动台账、快照全部串台，运行记录页就说不出"这次比上次多干了什么"。
+    -- NULL = 不是续跑来的（绝大多数行）。不回填历史：v51 之前根本没有续跑入口
+    -- （`agent_resume` 是本批新增），凭空指一个来源就是把没发生过的事写进台账。
+    resumed_from      TEXT,
     created_at        INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_agent_run_agent ON agent_run (agent_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_agent_run_session ON agent_run (session_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_agent_run_status ON agent_run (status, started_at DESC);
+-- v51 的续跑来源索引**刻意不在这里建**，只写进 updater.sql（在 ALTER 补齐列之后）。
+-- 理由与 `idx_agent_session_lookup`（见本文件 v46 段之前的那条注）完全相同：
+-- 存量库里 agent_run 表已存在 ⇒ 上面的 CREATE TABLE IF NOT EXISTS 被整条跳过 ⇒
+-- 这一列此时还不存在 ⇒ 这里建索引必然 "no such column: resumed_from"。
+-- 而 init.sql 是**每次启动**都执行的，`runScriptLineByLine` 的兜底又是 rethrow，
+-- 一条这样的索引就会让 initTables 抛错、`updateTables` 永远轮不到，v51 迁移彻底卡死
+-- （2026-12-04 真机踩到：dev 库 user_version 停在 50，两列都没建出来）。
+-- 判据由 ddl-contract.test.ts 的「存量库重放 init.sql 不许报错」钉住。
 
 -- 运行时的资产快照：钉住"这次到底用了哪些能力"。
 -- 修的不是 bug 是能力缺失——此前角色与资产零版本零快照，改了 prompt 无法回答

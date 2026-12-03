@@ -97,6 +97,26 @@ pub struct TaskContext {
     pub guidance: String,
 }
 
+/// 断点续跑的恢复源快照（`KnowledgeGraph::resume_source` 的产物）。
+///
+/// 之所以是一次性快照而不是让续跑流程直接持图：`run_task` 起来后会再调一次
+/// `plan_to_graph`，那一步会把同会话的旧节点整体置 `obsolete`（P5 销毁性）。
+/// 续跑必须在**动图之前**把要的东西全读干净，读出来的这份就是唯一依据。
+#[derive(Debug, Clone)]
+pub struct ResumeSource {
+    /// 恢复出的计划正本（含已闭环步骤，流水线据 `pre_completed` 跳过它们）。
+    pub plan: PlanDAG,
+    /// 已闭环（completed / skipped）的步骤 task_id。
+    pub pre_completed: Vec<String>,
+    /// 已闭环步骤的真实产出摘要，作为产物管道基底喂给未完成的步骤。
+    pub initial_context: String,
+    /// 非 obsolete 的步骤总数（用来判"这次运行其实已经跑完了"）。
+    pub total_steps: usize,
+    /// 是不是靠"节点没有 runId"兜上来的（v51 之前的旧图）。
+    /// 调用方必须据此再核一次归属，否则同会话后来那次的计划会被当成这次的。
+    pub legacy: bool,
+}
+
 /// 统一实体图。
 pub struct KnowledgeGraph {
     /// 持久化根目录（`.wd_mem/graph/`）。`None` 表示纯内存态（无工作空间，不落盘）。
@@ -888,7 +908,7 @@ impl KnowledgeGraph {
 
     /// 将 PlanDAG 写入图：每个 step → TaskNode（含 depends_on 边、BelongsTo 边），
     /// SessionNode 承载 goal_summary/initialContext。同 sessionId 旧节点置 obsolete（支持分支重跑）。
-    pub fn plan_to_graph(&mut self, plan: &PlanDAG, session_id: &str) {
+    pub fn plan_to_graph(&mut self, plan: &PlanDAG, session_id: &str, run_id: &str) {
         // 分支重跑/二次规划：把同会话旧节点置 obsolete，避免 topo_ready 混入上一轮任务。
         for id in self.session_task_ids(session_id) {
             self.set_task_status(&id, "obsolete");
@@ -914,6 +934,7 @@ impl KnowledgeGraph {
                 "intent": "COMPOSITE_TASK",
                 "riskLevel": "low",
                 "sessionId": session_id,
+                "runId": run_id,
                 "goalSummary": plan.goal_summary,
                 "initialContext": "",
             }),
@@ -929,6 +950,10 @@ impl KnowledgeGraph {
                     "status": "pending",
                     "step": t.step,
                     "sessionId": session_id,
+                    // v51（T5-c 断点续跑）：这份计划由哪一次运行写进来。续跑要按
+                    // (session, run) 精确找回"那次跑的计划"——只按 session 找会捞到同会话
+                    // 后来那一次的计划，那才是真正"静默从错上下文续跑"。
+                    "runId": run_id,
                     "taskId": t.task_id,
                     "dependsOn": t.depends_on,
                     "successCriteria": t.success_criteria,
@@ -992,6 +1017,126 @@ impl KnowledgeGraph {
             description,
             success_criteria,
             depends_on,
+        })
+    }
+
+    /// 断点续跑的恢复源（T5-c · 方案附录 E.2 第 1 步）。
+    ///
+    /// 形状照小分队 `resume_squad_session`（那边从 `contract_json` 恢复、done 节点跳过）——
+    /// 那是本仓唯一一套已验证的跨进程续跑实现，单 Agent 侧的等价物就是这个函数 +
+    /// `commands::resume_run`。**不新增表、不加检查点列**：每步状态本来就在图里增量落盘
+    /// （`set_task_status` → `persist_node`），再抄一份进 `agent_run` 就是第二份真相（E.3）。
+    ///
+    /// 三条过滤条件，每条都对应一个"静默错续跑"的形态：
+    ///  ① `status != "obsolete"`：`plan_to_graph` 是销毁性的（P5），同会话后来那次任务会把
+    ///     这份计划的节点置 obsolete。已被取代的计划**不能**接着跑——那是在跑别人的任务。
+    ///  ② `runId == 本次要续的 run`：只按 session 找，捞到的是同会话**当前**那份计划，
+    ///     不是被中断那一份。runId 是本批新写进图节点的（v51 之前的旧图没有，见 ③）。
+    ///  ③ 旧图兜底：没有 runId 的节点只在该 run 确属这张图里最新一次运行时才可采信
+    ///     （调用方拿 `legacy` 去核），否则一律算取不到——宁可说"这次中断续不了"，
+    ///     也不许猜一份计划出来跑。
+    pub fn resume_source(&self, session_id: &str, run_id: &str) -> Option<ResumeSource> {
+        let mut exact: Vec<(String, &GraphNode)> = Vec::new();
+        let mut legacy: Vec<(String, &GraphNode)> = Vec::new();
+        for id in self.session_task_ids(session_id) {
+            let node = match self.nodes.get(&id) {
+                Some(n) => n,
+                None => continue,
+            };
+            let status = node.props.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            if status == "obsolete" {
+                continue;
+            }
+            match node.props.get("runId").and_then(|v| v.as_str()) {
+                Some(rid) if rid == run_id => exact.push((id, node)),
+                Some(_) => {}
+                None => legacy.push((id, node)),
+            }
+        }
+        let (picked, is_legacy) = if !exact.is_empty() {
+            (exact, false)
+        } else {
+            (legacy, true)
+        };
+        if picked.is_empty() {
+            return None;
+        }
+        let mut tasks: Vec<crate::agent::types::PlanSubTask> = Vec::with_capacity(picked.len());
+        let mut pre_completed: Vec<String> = Vec::new();
+        let mut done_lines: Vec<String> = Vec::new();
+        for (id, node) in &picked {
+            let sub = match self.task_to_plan(id) {
+                Some(t) => t,
+                None => continue,
+            };
+            let status = node.props.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let closed = status == "completed" || status == "skipped";
+            if closed {
+                pre_completed.push(sub.task_id.clone());
+                let title = node.props.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let summary = node
+                    .props
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("（该步没留下摘要）")
+                    .to_string();
+                done_lines.push(format!(
+                    "步骤{}「{}」（{}）：{}",
+                    sub.step,
+                    title,
+                    if status == "skipped" { "已跳过" } else { "已完成" },
+                    summary
+                ));
+            }
+            tasks.push(sub);
+        }
+        if tasks.is_empty() {
+            return None;
+        }
+        tasks.sort_by_key(|t| t.step);
+        let goal = self
+            .nodes
+            .values()
+            .filter(|n| {
+                n.kind == NodeKind::Session
+                    && n.props.get("sessionId").and_then(|v| v.as_str()) == Some(session_id)
+                    && n.props.get("status").and_then(|v| v.as_str()) != Some("obsolete")
+            })
+            .find(|n| match n.props.get("runId").and_then(|v| v.as_str()) {
+                Some(rid) => rid == run_id,
+                None => is_legacy,
+            })
+            .and_then(|n| n.props.get("goalSummary").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .to_string();
+        let total_steps = tasks.len();
+        let initial_context = if done_lines.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "【断点续跑 · 先前那次运行已闭环的步骤】
+{}
+（以上是先前运行留下的结论，直接引用，不要重复产出）",
+                done_lines.join("
+")
+            )
+        };
+        Some(ResumeSource {
+            plan: PlanDAG {
+                goal_summary: if goal.trim().is_empty() {
+                    tasks
+                        .first()
+                        .map(|t| t.title.clone())
+                        .unwrap_or_else(|| "（续跑：原目标摘要缺失）".to_string())
+                } else {
+                    goal
+                },
+                tasks,
+            },
+            pre_completed,
+            initial_context,
+            total_steps,
+            legacy: is_legacy,
         })
     }
 
@@ -1123,6 +1268,7 @@ mod topo_tests {
         g.plan_to_graph(
             &dag(vec![(1, "t1", vec![]), (2, "t2", vec!["t1"]), (3, "t3", vec!["t1", "t2"])]),
             sid,
+            "run-gating",
         );
 
         assert_eq!(g.topo_ready(sid).len(), 1, "首轮只有无依赖的 t1 就绪（依赖门控生效）");
@@ -1148,6 +1294,7 @@ mod topo_tests {
         g.plan_to_graph(
             &dag(vec![(1, "t1", vec!["t2"]), (2, "t2", vec!["t1"])]),
             sid,
+            "run-cycle",
         );
         // 修复前：deps 恒空 → 两个任务都「就绪」，环静默按序跑完假报成功；
         // 修复后：ready 为空且未全完成 → pipeline 死锁分支可触发（诚实报错）。
@@ -1160,7 +1307,7 @@ mod topo_tests {
         let mut g = KnowledgeGraph::open(None).unwrap();
         let sid = "s-forward";
         // 模型违反「只引用前文步骤」软约束：t1 依赖后文的 t2
-        g.plan_to_graph(&dag(vec![(1, "t1", vec!["t2"]), (2, "t2", vec![])]), sid);
+        g.plan_to_graph(&dag(vec![(1, "t1", vec!["t2"]), (2, "t2", vec![])]), sid, "run-fwdref");
         let t2 = task_node_id(&g, sid, "t2");
         let ready = g.topo_ready(sid);
         assert_eq!(ready.len(), 1, "只有 t2 就绪");
@@ -1173,15 +1320,86 @@ mod topo_tests {
     fn skipped_dependency_satisfies() {
         let mut g = KnowledgeGraph::open(None).unwrap();
         let sid = "s-skip";
-        g.plan_to_graph(&dag(vec![(1, "t0", vec![]), (2, "t1", vec!["t0"])]), sid);
+        g.plan_to_graph(&dag(vec![(1, "t0", vec![]), (2, "t1", vec!["t0"])]), sid, "run-fwd");
         g.set_task_status(&task_node_id(&g, sid, "t0"), "skipped");
         assert_eq!(g.topo_ready(sid).len(), 1, "依赖被 skip 视为满足，t1 可就绪");
+    }
+    /* ---------------- T5-c 断点续跑：恢复源 ---------------- */
+
+    /// 只读图、按 (session, run) 取计划：`session_tasks` 返回的是**未作废**的节点集合，
+    /// 而 `plan_to_graph` 会把同会话旧节点整体置 obsolete（P5 的销毁性）。
+    /// 判别性在于"同会话两次运行"这个现场——只按 session 找的实现会在这里给出错误答案。
+    #[test]
+    fn resume_source_returns_only_the_named_run_plan() {
+        let mut g = KnowledgeGraph::open(None).unwrap();
+        let sid = "s-resume";
+        // 第一次运行：三步，做完第一步就断了。
+        g.plan_to_graph(
+            &dag(vec![(1, "r1a", vec![]), (2, "r1b", vec!["r1a"]), (3, "r1c", vec!["r1b"])]),
+            sid,
+            "run-1",
+        );
+        let n1 = g.find_task_node(sid, "r1a").unwrap();
+        g.set_task_status(&n1, "completed");
+        g.update_node(&n1, serde_json::json!({ "summary": "已经建好表" }));
+
+        let src = g.resume_source(sid, "run-1").expect("run-1 的计划应当取得到");
+        assert_eq!(src.total_steps, 3);
+        assert_eq!(src.pre_completed, vec!["r1a".to_string()], "只有真闭环的那步算已完成");
+        assert!(!src.legacy, "带 runId 的节点不该走旧图兜底");
+        assert_eq!(src.plan.tasks.len(), 3, "计划正本要含已闭环的步骤（依赖关系靠它才连得上）");
+        assert!(src.initial_context.contains("已经建好表"), "已闭环步骤的产出摘要必须带进续跑基底");
+        assert!(!src.initial_context.contains("r1b"), "没做完的步骤不许混进基底");
+
+        // 同会话第二次运行起来后，第一次那份被作废——此时**不许**再把 run-1 续出来。
+        g.plan_to_graph(&dag(vec![(1, "r2a", vec![]), (2, "r2b", vec!["r2a"])]), sid, "run-2");
+        assert!(
+            g.resume_source(sid, "run-1").is_none(),
+            "被后来任务作废的计划不得再被续跑（否则是在静默跑别人的任务）"
+        );
+        let src2 = g.resume_source(sid, "run-2").expect("run-2 的计划应当取得到");
+        assert_eq!(src2.total_steps, 2);
+        assert!(src2.pre_completed.is_empty(), "新一次运行从 0 步闭环开始");
+        assert!(src2.initial_context.is_empty(), "没有已闭环步骤就不该编出一段基底");
+    }
+
+    /// 全部步骤都闭环 ≠ 可续：这条判据给界面的"没有要接着做的"文案提供事实。
+    #[test]
+    fn resume_source_reports_all_closed_steps() {
+        let mut g = KnowledgeGraph::open(None).unwrap();
+        let sid = "s-alldone";
+        g.plan_to_graph(&dag(vec![(1, "a", vec![]), (2, "b", vec!["a"])]), sid, "run-x");
+        for t in ["a", "b"] {
+            let id = g.find_task_node(sid, t).unwrap();
+            g.set_task_status(&id, "completed");
+        }
+        let src = g.resume_source(sid, "run-x").unwrap();
+        // 恢复源本身仍然交回计划（要不要拒由调用方判），pre_completed 覆盖全部步骤。
+        assert_eq!(src.pre_completed.len(), 2);
+        assert_eq!(src.total_steps, 2);
+    }
+
+    /// 旧图（节点没有 runId）必须标 `legacy=true`，调用方据此再核归属。
+    /// 不标就会把"同会话当前那份计划"当成任何一次运行的计划——静默跑错任务。
+    #[test]
+    fn resume_source_flags_nodes_without_run_id_as_legacy() {
+        let mut g = KnowledgeGraph::open(None).unwrap();
+        let sid = "s-legacy";
+        g.plan_to_graph(&dag(vec![(1, "l1", vec![])]), sid, "run-legacy");
+        // 抹掉 runId，模拟 v51 之前写入的节点。
+        let id = g.find_task_node(sid, "l1").unwrap();
+        g.update_node(&id, serde_json::json!({ "runId": null }));
+        let src = g.resume_source(sid, "run-whatever").expect("无 runId 的节点走兜底分支");
+        assert!(src.legacy, "没有 runId 的节点必须标 legacy，交调用方核归属");
+        // 兜底只认这一份，且另一条 run 的 id 也能取到（正因如此才要 legacy 标志）
+        assert_eq!(src.total_steps, 1);
     }
 }
 
 #[cfg(test)]
 mod f015_tests {
     use super::*;
+
 
     fn tmp_path(tag: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("f015_{tag}_{}.jsonl", std::process::id()))

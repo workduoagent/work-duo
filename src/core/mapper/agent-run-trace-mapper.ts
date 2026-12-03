@@ -48,9 +48,46 @@ export interface RunItem {
   snapshotStamp?: string
   snapshotFiles?: number
   snapshotBytes?: number
+  /** v51（T5-c）：这次运行是接着哪一次跑的（续跑行才有）。 */
+  resumedFrom?: string
   /** 墙钟耗时（未结束的运行按当前时刻计，用于「跑了多久还卡着」判断）。 */
   wallMs: number
 }
+
+/**
+ * 一次中断运行的可续性判定（Rust `commands::RunResumeCheck` 的镜像）。
+ *
+ * 判据只在后端一处（`prepare_resume`）：前端不许自己按 status==='blocked' 猜"应该能续"——
+ * 那会造成"按钮给了、点了报错"与"其实能续却没按钮"两种错法。
+ */
+export interface RunResumeCheck {
+  runId: string
+  resumable: boolean
+  /** 不可续的原因码，与 Rust `commands::resume_block` 同源。 */
+  blockedBy?: ResumeBlockedBy
+  /** 后端已经写好的人读原因（界面直接显示，不再拼一遍）。 */
+  blockedDetail?: string
+  status: string
+  endedReason?: string
+  totalSteps: number
+  doneSteps: number
+  pendingTitles: string[]
+  /** 已经接过这条运行的新 run_id（already_resumed 时给出）。 */
+  resumedBy?: string
+}
+
+/** 不可续原因码（与 Rust `commands::resume_block::ALL` 同源，漏配由 runs.test.ts 挡）。 */
+export type ResumeBlockedBy =
+  | 'no_run'
+  | 'no_agent'
+  | 'not_interrupted'
+  | 'still_active'
+  | 'no_session'
+  | 'no_workspace'
+  | 'no_graph'
+  | 'no_plan'
+  | 'already_done'
+  | 'already_resumed'
 
 /** 一次运行钉住的资产。 */
 export interface RunAssetPin {
@@ -83,6 +120,7 @@ function runFromRow(r: RunRowWithProject): RunItem {
     snapshotStamp: r.snapshot_stamp ?? undefined,
     snapshotFiles: r.snapshot_files ?? undefined,
     snapshotBytes: r.snapshot_bytes ?? undefined,
+    resumedFrom: r.resumed_from ?? undefined,
     wallMs: Math.max(0, end - r.started_at),
   }
 }
