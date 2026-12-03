@@ -314,7 +314,8 @@ impl AgentRuntime {
         let session_background = crate::agent::engine::context::load_session_background(app, &cfg).await;
 
         // 阶段一：意图分流（规则短路优先，灰色地带走轻量 LLM 分类）。
-        let mut intent = crate::agent::engine::intent::classify_intent(&cfg, &prompt, Some(&task.cancel_flag), session_background.as_deref()).await;
+        // 第二个返回值是这次分类自己烧掉的 token（T4-a 补的账，旧实现直接丢弃）。
+        let (mut intent, intent_usage) = crate::agent::engine::intent::classify_intent(&cfg, &prompt, Some(&task.cancel_flag), session_background.as_deref()).await;
         // KB 已绑定 + SIMPLE_CHAT → 简单对话快路径（20260922 #1）：run_simple_chat 现已携带
         // native__kb_search 工具（kb_ids 非空时构造实例），纯 KB 问答跳过规划直接「检索→综合」，
         // 不再强制转 COMPOSITE（旧设计因空工具集导致 KB 不可检索而强制转换；网关慢时规划调用
@@ -374,7 +375,9 @@ impl AgentRuntime {
         // 注意：分支重跑（plan_override 存在）时即便意图被分为 simple_chat 也强制走复合路径，
         // 因为用户已显式给出待执行的 DAG，必须进入流水线。
         if intent.is_simple_chat() && plan_override.is_none() {
-            run_simple_chat(app, &cfg, &prompt, &task.cancel_flag, &simple_tools).await;
+            // 意图分类的开销作为种子传进去——简单对话分支没有 plan_usage 可并，
+            // 不传这笔就又丢了。
+            run_simple_chat(app, &cfg, &prompt, &task.cancel_flag, &simple_tools, intent_usage).await;
             // T2：简单对话分支同样要收尾体检。早先我只在复合分支后面挂了钩子，
             // 结果"回答一句就结束"的运行完全跳过了检查——而配置面的承诺是"每次运行收尾都执行"。
             // 承诺说过就要兑现：要么两处都跑，要么改文案；这里选跑（成本低，且漏跑正是台账说谎）。
@@ -397,6 +400,10 @@ impl AgentRuntime {
         } else {
             crate::agent::engine::planner::build_plan(&cfg, &prompt, cfg.workspace.as_deref(), Some(&task.cancel_flag), &registry, session_background.as_deref()).await
         };
+        // 意图分类那笔开销并入规划阶段（T4-a）。位置刻意放在取消检查之前：
+        // 规划完就被取消的运行同样真金白银付过这两次调用，漏掉它就是"取消的账不算"。
+        plan_usage.0 += intent_usage.0;
+        plan_usage.1 += intent_usage.1;
 
         // 规划期间用户可能已点击取消：规划完成后立即检查，避免拉起无意义的流水线。
         if task.cancel_flag.load(Ordering::SeqCst) {

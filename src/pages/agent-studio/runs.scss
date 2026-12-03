@@ -574,6 +574,16 @@
     }
   }
 
+  /* T4-a 的缓存判定行：这是结论不是注释，所以给一条自己的分隔 */
+  &__cost-cache {
+    margin: 4px 0 0;
+    padding-top: 4px;
+    border-top: 1px dashed var(--color-border);
+    font-size: 11px;
+    line-height: 1.6;
+    color: var(--color-foreground-muted);
+  }
+
   &__cost-note {
     margin: 4px 0 0;
     font-size: 11px;

@@ -1269,13 +1269,21 @@ async fn run_subtask(
                 .unwrap_or_default()
         })
         .unwrap_or_default();
-    let base_system = if graph_digest.is_empty() {
-        cfg.system_prompt.clone()
-    } else {
-        format!("{}\n\n{}", cfg.system_prompt, graph_digest)
-    };
     // 全局交互准则前置（任务完成后不弹「推荐」选择窗，符合用户设定）。
-    let system_prompt = format!("{}\n\n{}", GLOBAL_AGENT_RULES, base_system);
+    //
+    // T4-a：`system_prompt` 从此**只由起播时就定死的两段**组成——`GLOBAL_AGENT_RULES` 是编译期
+    // 常量，`cfg.system_prompt` 在 `load_config` 里只算一次并固化（config_loader.rs:726 注释）。
+    // 于是"一次运行内 messages[0] 逐字节不变"这条判据才立得住。
+    // 原先这里还拼了 `graph_digest`：它内含实时的节点数/边数/会话数与各步骤状态
+    // （`graph.rs:432-445`），**每个子任务都不同**，等于把整段最贵的前缀的缓存命中亲手打断
+    // ——实测累计 prompt 里 99.2% 是重复发送的基线，这一处就是基线里唯一会动的那段。
+    // 现在把它挪到 user 消息尾部（user 消息本来就每步都变，放那里不损失任何东西）。
+    let system_prompt = format!("{}\n\n{}", GLOBAL_AGENT_RULES, cfg.system_prompt);
+    let user_content = if graph_digest.is_empty() {
+        user_content
+    } else {
+        format!("{}\n\n{}", user_content, graph_digest)
+    };
     let mut messages: Vec<Value> = vec![
         json!({ "role": "system", "content": &system_prompt }),
         json!({
@@ -1469,6 +1477,12 @@ async fn run_subtask(
                             .cloned()
                             .unwrap_or_default(),
                         usage: u,
+                        // 非流式兜底通道不携带缓存命中数。这里填 None **不是**"网关没报"，
+                        // 而是"这条路径压根不推 `agent-llm-usage`"——该事件只在
+                        // `call_llm_stream` 成功分支里发（llm.rs:475），所以这个字段
+                        // 永远不会进事件流，也就不会把"没取"伪装成"没命中"。
+                        // 缓存命中数已经落在非流式的日志行里（call_llm 的 info）。
+                        cached_tokens: None,
                     };
                 }
                 Err(e) => {

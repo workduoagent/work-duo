@@ -653,6 +653,10 @@ export default function RunRecordsPage() {
                           : ` · 墙钟 ${formatDuration(s.wallMs)}`}
                         {s.toolMs > 0 ? ` · 工具 ${formatDuration(s.toolMs)}` : ''}
                         {s.toolUnexecuted > 0 ? ` · ${s.toolUnexecuted} 次未执行` : ''}
+                        {/* 报了 0 和没报是两句话：前者是"缓存机制在但没命中"，后者是"这个网关不透传" */}
+                        {s.cachedPromptTokens !== undefined
+                          ? ` · 命中缓存 ${s.cachedPromptTokens.toLocaleString()}`
+                          : ''}
                       </span>
                     </li>
                   ))}
@@ -707,6 +711,20 @@ export default function RunRecordsPage() {
                         .filter(([, v]) => v === false)
                         .map(([k]) => COST_CHECK_LABELS[k] ?? k)
                         .join('；')}——说明事件流里有这套口径没建模的东西，别把差额凑进某一步。`}
+                </p>
+                {/*
+                  T4-a 的判定行：聚合网关到底有没有把缓存命中报回来。
+                  "报了但全是 0" 与 "一次都没报" 必须分开说——前者的意思是
+                  缓存机制存在、我们的前缀还没吃到它（可修）；后者的意思是
+                  这个网关不透传该字段，光看客户端无法证明任何事（要换手段）。
+                */}
+                <p className="runs__cost-cache">
+                  {cost.cachedPromptTotal === undefined
+                    ? `网关未在响应里报缓存命中（${cost.recordedCalls} 次逐次用量事件都没有 prompt_tokens_details 字段）——本轮无法证明前缀有没有被复用。`
+                    : `网关报出缓存命中 ${cost.cachedPromptTotal.toLocaleString()} token，覆盖 ${cost.cachedReportedCalls}/${cost.recordedCalls} 次逐次用量调用` +
+                      (cost.totalPromptTokens > 0
+                        ? `，占整轮输入的 ${((cost.cachedPromptTotal / cost.totalPromptTokens) * 100).toFixed(0)}%`
+                        : '')}
                 </p>
                 {cost.unrecordedPromptTokens > 0 && (
                   <p className="runs__cost-note">

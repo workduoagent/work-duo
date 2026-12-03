@@ -879,13 +879,33 @@ pub fn emit_token_update(app: &AppHandle, prompt_tokens: u64, completion_tokens:
 /// 真实的上下文压力指标 = 最近一次请求的 prompt / contextLength。
 pub const EVT_LLM_USAGE: &str = "agent-llm-usage";
 
-pub fn emit_llm_usage(app: &AppHandle, prompt_tokens: u64, completion_tokens: u64) {
+/// 单次请求的用量载荷：比 `TokenUpdatePayload` 多一个缓存命中字段。
+///
+/// `cached_tokens` 用 `Option` 且**照常序列化**（不 skip）：
+/// `null` = 网关不透传 `usage.prompt_tokens_details`，`0` = 透传了但这次没命中。
+/// T4-a 的全部结论压在这个区分上——聚合成网关（api.apiget.store）到底有没有在做
+/// 自动前缀缓存，只有把两者分开才量得出来；塌成一个数字就会把答案反过来。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmUsagePayload {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: Option<u64>,
+}
+
+pub fn emit_llm_usage(
+    app: &AppHandle,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cached_tokens: Option<u64>,
+) {
     emit(
         app,
         EVT_LLM_USAGE,
-        &TokenUpdatePayload {
+        &LlmUsagePayload {
             prompt_tokens,
             completion_tokens,
+            cached_tokens,
         },
     );
 }

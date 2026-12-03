@@ -155,4 +155,41 @@ describe('运行成本归因（T3-c）', () => {
     expect(c.unrecordedPromptTokens).toBe(2906)
     expect(c.reconciles).toBe(true)
   })
+  /**
+   * T4-a 的缓存判定。`undefined`（网关不透传）与 `0`（透传了但没命中）
+   * 必须给出不同答案——把它们塌成一个数，"前缀有没有被复用"这个问题就永远答不了。
+   */
+  it('缓存命中：网关没报与报了 0 是两件事', () => {
+    const withCache = [
+      stepEv(0, 'step_started', 1),
+      mk('agent-llm-usage', 10, { promptTokens: 500, completionTokens: 5, cachedTokens: 400 }),
+      mk('agent-llm-usage', 20, { promptTokens: 500, completionTokens: 5, cachedTokens: 0 }),
+      stepEv(30, 'step_finished', 1),
+    ]
+    const a = aggregateRunCost(withCache, { promptTokens: 1000, completionTokens: 10 })
+    expect(a.cachedPromptTotal).toBe(400)
+    expect(a.cachedReportedCalls, '报了 0 也算"报过"，否则覆盖率会虚高').toBe(2)
+    expect(a.steps[0].cachedPromptTokens).toBe(400)
+
+    // 同一个 usage 事件但完全没有 cachedTokens 字段 ⇒ 整轮判"网关未报"
+    const noField = [
+      stepEv(0, 'step_started', 1),
+      mk('agent-llm-usage', 10, { promptTokens: 500, completionTokens: 5 }),
+      stepEv(30, 'step_finished', 1),
+    ]
+    const b = aggregateRunCost(noField, { promptTokens: 500, completionTokens: 5 })
+    expect(b.cachedPromptTotal, '一次都没报时必须是 undefined，不能是 0').toBeUndefined()
+    expect(b.cachedReportedCalls).toBe(0)
+    expect(b.steps[0].cachedPromptTokens).toBeUndefined()
+    // 全 0 命中：机制存在但没吃到 ⇒ cachedPromptTotal 是 0 而不是 undefined
+    const allZero = [
+      stepEv(0, 'step_started', 1),
+      mk('agent-llm-usage', 10, { promptTokens: 500, completionTokens: 5, cachedTokens: 0 }),
+      stepEv(30, 'step_finished', 1),
+    ]
+    const c = aggregateRunCost(allZero, { promptTokens: 500, completionTokens: 5 })
+    expect(c.cachedPromptTotal).toBe(0)
+    expect(c.cachedReportedCalls).toBe(1)
+  })
+
 })

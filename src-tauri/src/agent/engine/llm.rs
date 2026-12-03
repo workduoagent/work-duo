@@ -186,9 +186,7 @@ pub(crate) async fn call_llm(
     );
 
     let request_started = Instant::now();
-    let client = crate::net::apply_proxy(reqwest::Client::builder(), &cfg.network_proxy)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let client = shared_client(&cfg.network_proxy);
     let url = normalize_chat_url(&cfg.llm_base_url);
 
     // 观测打点（支柱③）：等待期间每 LLM_WAIT_TICK 输出一条「仍在进行中」。
@@ -336,21 +334,22 @@ pub(crate) async fn call_llm(
         data.get("choices").and_then(|v| v.as_array()).map(|v| v.len()).unwrap_or(0)
     );
     // 提取真实 token 用量（prompt / completion），供会话累计展示，替代前端估算。
-    let usage = data
-        .get("usage")
-        .and_then(|u| u.as_object())
-        .and_then(|u| {
-            let p = u.get("prompt_tokens").and_then(|v| v.as_u64());
-            let c = u.get("completion_tokens").and_then(|v| v.as_u64());
-            match (p, c) {
-                (Some(p), Some(c)) => Some((p, c)),
-                _ => None,
-            }
-        })
-        .unwrap_or((0, 0));
+    let usage_obj = data.get("usage").and_then(|u| u.as_object());
+    let (usage_pair, cached_tokens) = match usage_obj {
+        Some(u) => read_usage(u),
+        None => (None, None),
+    };
+    let usage = usage_pair.unwrap_or((0, 0));
     tracing::info!(
-        "[agent] call_llm: 非流式 usage prompt={} completion={}",
-        usage.0, usage.1
+        "[agent] call_llm: 非流式 usage prompt={} completion={} 缓存命中={}",
+        usage.0,
+        usage.1,
+        // 非流式通道（规划 / 意图 / 会话提炼）不推 `agent-llm-usage`，所以这条只能先落在日志里。
+        // 但规划那 ~2900 token 正是归因第三桶的主体，它有没有吃到缓存同样要量得到——
+        // "网关未报"和"命中 0"要在这里就分开，事后就分不出了。
+        cached_tokens
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "网关未报".to_string())
     );
     // 注：非流式通道（规划/提炼）不推送窗口占用——无 app 句柄且 input 量小（~1.4K），
     // 窗口压力指标以执行期流式调用为准（agent-llm-usage）。
@@ -425,6 +424,62 @@ pub(crate) struct StreamOutcome {
     /// 跨所有 ReAct 轮累计即为整轮任务的真实消耗，替代前端基于「仅首尾文本」的估算
     /// （旧估算会把 system prompt / 工具定义 / 中间工具往返全部漏掉，导致 token 严重低估）。
     pub(crate) usage: (u64, u64),
+    /// 网关报的**命中缓存的 prompt token 数**（OpenAI 兼容协议里的
+    /// `usage.prompt_tokens_details.cached_tokens`）。
+    ///
+    /// `None` 与 `Some(0)` 是两件事，必须分开：`None` = 这个网关根本不透传该字段，
+    /// `Some(0)` = 透传了但这次没命中。T4-a 的全部判断都压在这一个区分上——
+    /// 聚合网关（api.apiget.store）到底有没有在做自动前缀缓存，
+    /// 只有把这两个值区分开才量得出来。用 0 冒充 None 会把"网关不报"
+    /// 误判成"缓存无效"，反过来也一样。
+    pub(crate) cached_tokens: Option<u64>,
+}
+
+/// 共享 HTTP 客户端（T4-a）。
+///
+/// 旧实现在**每次** LLM 调用里 `Client::builder().build()` 一个新客户端，两处
+/// （流式与非流式）都是。代价不只是多分配一个对象：reqwest 的连接池挂在 Client 上，
+/// 每轮新建等于池子永远是空的，一次 30 步的运行要做 30 次 TCP+TLS 握手——
+/// "长跑"的时间成本里有相当一块根本不是模型慢，是我们自己在反复握手。
+///
+/// key 用代理配置的序列化结果：同一份设置自然复用同一个 Client（连接池才真的能复用），
+/// 用户改了代理设置就走到另一个 key，不需要额外的失效逻辑。
+fn shared_client(proxy: &crate::agent::types::NetworkProxy) -> reqwest::Client {
+    static POOL: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, reqwest::Client>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let key = serde_json::to_string(proxy).unwrap_or_default();
+    // 锁中毒（某个持有者 panic 过）不能把整轮运行拖崩：拿脏数据重建即可。
+    let mut map = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = map.get(&key) {
+        return c.clone();
+    }
+    let client = crate::net::apply_proxy(reqwest::Client::builder(), proxy)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    map.insert(key, client.clone());
+    client
+}
+
+/// 解析一段 `usage` 对象：`(prompt, completion)` 与缓存命中数。
+///
+/// 两个返回值都用 `Option`，且**语义不同**不能合并：
+/// 前者缺字段 = 这个网关压根没回 usage（老问题，已有兜底）；
+/// 后者缺字段 = 网关不透传 `prompt_tokens_details`，这正是 T4-a 要测的东西本身。
+/// 所以这里绝不能用 `unwrap_or(0)` 把"没报"说成"命中 0 token"。
+fn read_usage(u: &serde_json::Map<String, Value>) -> (Option<(u64, u64)>, Option<u64>) {
+    let pair = match (
+        u.get("prompt_tokens").and_then(|v| v.as_u64()),
+        u.get("completion_tokens").and_then(|v| v.as_u64()),
+    ) {
+        (Some(p), Some(c)) => Some((p, c)),
+        _ => None,
+    };
+    let cached = u
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(|v| v.as_u64());
+    (pair, cached)
 }
 
 /// 流式调用 LLM（SSE）：聚合本轮的正文、推理与 tool_calls，返回给 ReAct 循环决策。
@@ -472,7 +527,7 @@ pub(crate) async fn call_llm_stream(
                 // 该次的 prompt/completion——前端「窗口占用」环据此展示（此前误用任务级
                 // 累计，5 步任务的 91 万被显示成 713% 窗口）。
                 if o.usage.0 > 0 {
-                    events::emit_llm_usage(_app, o.usage.0, o.usage.1);
+                    events::emit_llm_usage(_app, o.usage.0, o.usage.1, o.cached_tokens);
                 }
                 // 零输出（正文与 tool_calls 皆空）且非取消：疑似网关流式断流，
                 // 重试一次避免浪费已喂的 prompt 却拿不到任何 token。
@@ -522,9 +577,7 @@ async fn call_llm_stream_once(
     );
 
     let request_started = Instant::now();
-    let client = crate::net::apply_proxy(reqwest::Client::builder(), &cfg.network_proxy)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let client = shared_client(&cfg.network_proxy);
     let url = normalize_chat_url(&cfg.llm_base_url);
 
     let mut body = json!({
@@ -622,6 +675,8 @@ async fn call_llm_stream_once(
     let mut tc_acc: std::collections::BTreeMap<u64, (String, String, String)> = Default::default();
     // 真实 token 用量累计（OpenAI 把 usage 放在最后一个 chunk 之前；不同网关位置略有差异，每片都取最新非空值）。
     let mut usage: (u64, u64) = (0, 0);
+    // 缓存命中单独一条：见 StreamOutcome::cached_tokens —— 取不到要留 None，不能塌成 0。
+    let mut cached_tokens: Option<u64> = None;
     // 流式两道超时（支柱① 终态铁律）：
     // ① 整体墙钟（stream_total）——生成超长内容时总时长也必须有上限；
     // ② 单 chunk 静默（chunk_timeout）——SSE 流中途长时间无任何数据即判定断流。
@@ -745,11 +800,14 @@ async fn call_llm_stream_once(
                     }
                     // 累计真实 token 用量（prompt / completion）
                     if let Some(u) = json.get("usage").and_then(|v| v.as_object()) {
-                        if let (Some(p), Some(c)) = (
-                            u.get("prompt_tokens").and_then(|v| v.as_u64()),
-                            u.get("completion_tokens").and_then(|v| v.as_u64()),
-                        ) {
-                            usage = (p, c);
+                        let (pair, cached) = read_usage(u);
+                        if let Some(pc) = pair {
+                            usage = pc;
+                        }
+                        // 只有网关真报了才覆盖；没报就保持 None——用 0 冒充"没报"
+                        // 会把"网关不透传缓存字段"误判成"缓存命中为 0"，结论正好相反。
+                        if cached.is_some() {
+                            cached_tokens = cached;
                         }
                     }
                 }
@@ -786,11 +844,14 @@ async fn call_llm_stream_once(
                         r_throttle_buf.push_str(&reasoning_piece);
                     }
                     if let Some(u) = json.get("usage").and_then(|v| v.as_object()) {
-                        if let (Some(p), Some(c)) = (
-                            u.get("prompt_tokens").and_then(|v| v.as_u64()),
-                            u.get("completion_tokens").and_then(|v| v.as_u64()),
-                        ) {
-                            usage = (p, c);
+                        let (pair, cached) = read_usage(u);
+                        if let Some(pc) = pair {
+                            usage = pc;
+                        }
+                        // 只有网关真报了才覆盖；没报就保持 None——用 0 冒充"没报"
+                        // 会把"网关不透传缓存字段"误判成"缓存命中为 0"，结论正好相反。
+                        if cached.is_some() {
+                            cached_tokens = cached;
                         }
                     }
                 }
@@ -833,6 +894,7 @@ async fn call_llm_stream_once(
         reasoning,
         tool_calls,
         usage,
+        cached_tokens,
     })
 }
 

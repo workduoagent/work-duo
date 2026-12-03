@@ -297,11 +297,25 @@ impl ToolRegistry {
     }
 
     /// 生成给 LLM 的 tools 数组（OpenAI function-calling 格式）。
+    ///
+    /// **必须按工具名排序**（T4-a）。`self.tools` 是 HashMap，迭代顺序不保证稳定，
+    /// 而这个数组是整段请求里最长的一份"每次调用都重发"的前缀——顺序一变，
+    /// 网关侧任何按前缀命中的缓存都从这里断掉，而且**同一份注册表在两次运行间
+    /// 可能给出不同顺序**，连"同角色同题两轮首调用逐字节相同"这条判据都立不住。
+    /// 同文件的 `planner_digest`（下方）与 `simple_chat.rs` 的工具收集本来就排了序，
+    /// 之前只有主执行路径漏了这一步。
+    ///
+    /// ⚠️ 排序会改变 tools 数组顺序，而顺序对模型是提示的一部分 ⇒ 属可观察行为变化，
+    /// 验收要真机对比一轮，不能只看单测绿。
     pub fn get_tools_for_llm(&self) -> Vec<serde_json::Value> {
-        self.tools
-            .values()
-            .map(|t| t.tool_definition())
-            .collect()
+        // 注册表的键就是 `tool.name()`（见 `register`），按它排即按工具名排。
+        let mut named: Vec<(&String, serde_json::Value)> = self
+            .tools
+            .iter()
+            .map(|(name, t)| (name, t.tool_definition()))
+            .collect();
+        named.sort_by(|a, b| a.0.cmp(b.0));
+        named.into_iter().map(|(_, def)| def).collect()
     }
 
     /// 规划器能力摘要（台账 S6：工具「提示与能力同源」自动化）。
@@ -592,5 +606,75 @@ mod path_guard_tests {
             !sibling.starts_with(base),
             "组件级比对不应把兄弟目录误判为在 base 之内"
         );
+    }
+}
+
+#[cfg(test)]
+mod registry_order_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// 只为钉住「tools 数组按工具名排序」这条不变量的假工具。
+    ///
+    /// 排序是 T4-a 的前置条件：`self.tools` 是 HashMap，迭代顺序不保证稳定，
+    /// 而这个数组是每次 LLM 调用都要重发的最长一段前缀——顺序一抖，
+    /// 网关侧按前缀命中的缓存就断在这里，连"同角色同题两轮首调用逐字节相同"都立不住。
+    struct StubTool(&'static str);
+
+    #[async_trait]
+    impl AgentTool for StubTool {
+        fn name(&self) -> String {
+            self.0.to_string()
+        }
+        fn tool_definition(&self) -> serde_json::Value {
+            serde_json::json!({ "type": "function", "function": { "name": self.0 } })
+        }
+        fn check_permission(&self, _args: &serde_json::Value) -> PermissionLevel {
+            PermissionLevel::ReadSafe
+        }
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Read
+        }
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+            _ctx: &ToolContext,
+        ) -> Result<String, ToolError> {
+            Ok(self.0.to_string())
+        }
+    }
+
+    fn names(defs: &[serde_json::Value]) -> Vec<String> {
+        defs.iter()
+            .map(|d| d["function"]["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// 注册顺序故意打乱；输出必须按名字升序，且重复调用逐字节一致。
+    #[test]
+    fn tools_array_is_sorted_by_name_so_the_prefix_is_reproducible() {
+        let mut reg = ToolRegistry::new();
+        for n in [
+            "native__write_file",
+            "native__edit_file",
+            "custom__zeta",
+            "native__read_file",
+            "alpha_tool",
+        ] {
+            reg.register(Arc::new(StubTool(n)));
+        }
+        let got = names(&reg.get_tools_for_llm());
+        assert_eq!(
+            got,
+            vec![
+                "alpha_tool",
+                "custom__zeta",
+                "native__edit_file",
+                "native__read_file",
+                "native__write_file"
+            ],
+            "tools 数组没按名字排序 ⇒ 前缀会在不同运行间抖动"
+        );
+        assert_eq!(got, names(&reg.get_tools_for_llm()), "同一注册表两次取出的顺序不一致");
     }
 }

@@ -106,6 +106,9 @@ pub(crate) async fn run_simple_chat(
         prompt: &str,
         cancel: &Arc<AtomicBool>,
         simple_tools: &[(String, std::sync::Arc<dyn crate::agent::engine::tools::AgentTool>)],
+        // 意图分类阶段的真实开销（T4-a）：简单对话分支没有 plan_usage 可并，
+        // 由调用方把它作为种子传进来，否则这笔钱又没人记。
+        intent_usage: (u64, u64),
     ) {
         let mut messages = match crate::agent::engine::context::build_context_messages(app, cfg, prompt).await {
             Ok(m) => m,
@@ -116,7 +119,7 @@ pub(crate) async fn run_simple_chat(
             }
         };
         let round_base = messages.len().saturating_sub(1);
-        let mut task_usage: (u64, u64) = (0, 0);
+        let mut task_usage: (u64, u64) = intent_usage;
 
         // 裁剪 + 配对自检（历史轮次可能很长）。
         let mut trimmed = trim_history(&messages);

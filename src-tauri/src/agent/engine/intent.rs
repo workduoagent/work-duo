@@ -52,12 +52,18 @@ const WEAK_TASK_HINTS: &[&str] = &[
 /// 2026-09-26 指代断链修复：分类器此前只能看到当前一句话——「搜索**这个国家**的详细信息」
 /// 因指代不明被误判 COMPOSITE_TASK（规划器同样看不到上文，规划出「请用户补充国家名」的
 /// 废步骤）。注入背景后分类器能结合上文判断任务性质。
+/// 返回 `(意图档案, 本次分类真实消耗的 token)`。
+///
+/// 第二个返回值是 T4-a 补的：旧实现把 `call_llm` 的 usage 绑成 `_usage` 直接丢掉，
+/// 于是这笔开销**在任何台账里都不存在**——用户付了钱，`agent_run.prompt_tokens` 里没有它，
+/// 归因区只能把它塞进"记账减去逐次用量事件"那个残差桶里，看起来像规划开销的一部分。
+/// 规则短路（0 成本判定）返回 `(0, 0)`，那是真的没调用。
 pub async fn classify_intent(
     cfg: &AgentRuntimeConfig,
     prompt: &str,
     cancel: Option<&Arc<AtomicBool>>,
     session_background: Option<&str>,
-) -> IntentProfile {
+) -> (IntentProfile, (u64, u64)) {
     let trimmed = prompt.trim();
     let len = trimmed.chars().count();
     let lower = trimmed.to_lowercase();
@@ -69,7 +75,7 @@ pub async fn classify_intent(
     // 含弱信号但无强工具的短消息（如「帮我分析一下」）仍走 LLM，避免误判闲聊漏掉复合任务。
     if len <= 20 && !has_strong && !has_weak {
         tracing::info!("[agent] intent: 规则短路 → SIMPLE_CHAT（len={len} 无强/弱工具信号）");
-        return profile("SIMPLE_CHAT", "规则短路：短消息且无工具关键词");
+        return (profile("SIMPLE_CHAT", "规则短路：短消息且无工具关键词"), (0, 0));
     }
     // 短路 1.5（v2-F2，2026-09-27）：纯输出格式约束问答 → SIMPLE_CHAT。
     // 用户明确「只输出 X、禁止解释」且全句无文件/执行动词时，句中的 json/代码 等
@@ -86,12 +92,12 @@ pub async fn classify_intent(
     .any(|k| lower.contains(k));
     if wants_pure_output && !mentions_file_or_exec {
         tracing::info!("[agent] intent: 规则短路 → SIMPLE_CHAT（纯输出格式问答，无文件/执行动词）");
-        return profile("SIMPLE_CHAT", "规则短路：纯输出格式问答（无文件/执行动词）");
+        return (profile("SIMPLE_CHAT", "规则短路：纯输出格式问答（无文件/执行动词）"), (0, 0));
     }
     // 短路 2：命中强工具信号且描述较长 → 明显复合任务，直接判。
     if has_strong && len >= 30 {
         tracing::info!("[agent] intent: 规则短路 → COMPOSITE_TASK（命中强工具关键词）");
-        return profile("COMPOSITE_TASK", "规则短路：命中强工具任务关键词");
+        return (profile("COMPOSITE_TASK", "规则短路：命中强工具任务关键词"), (0, 0));
     }
 
     // 灰色地带 → LLM 轻量分类（非流式、0 工具）。
@@ -132,9 +138,14 @@ risk_level（low/medium/high/critical，涉及删除/安装/执行/改系统/部
     // 命中率高的瞬态自愈。调用层 Err 不重试：网关级故障立即重试成功率低、徒增延迟（4xx 类按
     // 20260918001B 修A原则本就不重试），双重失败后走信号定向降级。
     let mut parsed: Option<IntentProfile> = None;
+    // 分类调用的真实开销。重试两次就两次都算——每次都是真发出去的请求，
+    // 只记最后一次会低估，那是把网关抖动成本抹平掉。
+    let mut spent: (u64, u64) = (0, 0);
     for attempt in 1..=2 {
         match runtime::call_llm(cfg, &messages, &[], cancel).await {
-            Ok((resp, _usage)) => {
+            Ok((resp, usage)) => {
+                spent.0 += usage.0;
+                spent.1 += usage.1;
                 let content = extract_content(&resp);
                 match parse_intent_json(&content) {
                     Some(mut p) => {
@@ -165,8 +176,8 @@ risk_level（low/medium/high/critical，涉及删除/安装/执行/改系统/部
         }
     }
     match parsed {
-        Some(p) => p,
-        None => fallback("分类结果解析失败", prompt),
+        Some(p) => (p, spent),
+        None => (fallback("分类结果解析失败", prompt), spent),
     }
 }
 

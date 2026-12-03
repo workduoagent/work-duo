@@ -45,6 +45,13 @@ export interface TraceEvent {
     type?: string
     promptTokens?: number
     completionTokens?: number
+    /**
+     * 网关报的命中缓存的 prompt token 数（T4-a 起由 Rust 侧透传）。
+     * `undefined` = 这个网关不透传该字段；`0` = 透传了但这次没命中。
+     * **两者必须分开**：聚合网关到底有没有在做自动前缀缓存，全靠这个区分判定，
+     * 塌成一个数就会把"没报"读成"没命中"，结论正好相反。
+     */
+    cachedTokens?: number | null
     plan?: { step?: number; total?: number; title?: string; status?: string }
     step?: { step?: number; durationMs?: number; status?: string; toolName?: string }
   }
@@ -70,6 +77,13 @@ export interface RunCostStep {
   toolMs: number
   /** 没有 `durationMs` 的工具调用数：审批跳过 / 拒绝 / 超时 / 未执行，它们本来就没跑。 */
   toolUnexecuted: number
+  /**
+   * 这一步里网关报过缓存命中的那些调用，命中了多少 prompt token。
+   * `undefined` = 这一步的所有调用都没报（不是"命中 0"）。
+   */
+  cachedPromptTokens?: number
+  /** 这一步报过缓存的调用次数（用于区分"报了 0"与"整步都没报"）。 */
+  cachedReportedCalls: number
 }
 
 /** 一次运行的成本归因。 */
@@ -87,7 +101,19 @@ export interface RunCost {
     toolCalls: number
     toolMs: number
     toolUnexecuted: number
+    cachedPromptTokens?: number
+    cachedReportedCalls: number
   }
+  /**
+   * 整轮由网关报出的缓存命中 prompt token 合计。
+   * `undefined` = **这个网关一次都没透传 `prompt_tokens_details`**——
+   * 这就是 T4-a 要的判定结果：聚合网关（api.apiget.store）没有在做自动前缀缓存，
+   * 稳定前缀的收益只能靠它以后开始透传、或换显式缓存参数去拿。
+   * 注意这与"报了但都是 0"不同，后者说明缓存机制存在但没命中。
+   */
+  cachedPromptTotal?: number
+  /** 报过缓存命中的调用次数（0 且 cachedPromptTotal 有值是不可能的；两者一起才说得清覆盖面）。 */
+  cachedReportedCalls: number
   /**
    * 记账减去所有 `agent-llm-usage` 事件 = **不发这个事件的调用**合计
    * （规划、意图分类）。由减法得出，所以它本身不构成校验；
@@ -140,6 +166,8 @@ const emptyBucket = () => ({
   toolCalls: 0,
   toolMs: 0,
   toolUnexecuted: 0,
+  cachedPromptTokens: undefined as number | undefined,
+  cachedReportedCalls: 0,
   wallMs: undefined as number | undefined,
   title: undefined as string | undefined,
   total: undefined as number | undefined,
@@ -179,6 +207,10 @@ export function aggregateRunCost(
   let usagePrompt = 0
   let usageCompletion = 0
   let recordedCalls = 0
+  // 缓存命中单独两条计数：`cachedCalls === 0` 表示这个网关一次都没透传该字段，
+  // 与 `cachedPrompt === 0 && cachedCalls > 0`（透传了但从未命中）是两个不同结论。
+  let cachedPrompt = 0
+  let cachedCalls = 0
 
   for (const e of ordered) {
     const p = e.payload ?? {}
@@ -220,6 +252,14 @@ export function aggregateRunCost(
       usagePrompt += p.promptTokens ?? 0
       usageCompletion += p.completionTokens ?? 0
       recordedCalls += 1
+      // 只有网关真报了才累加：`0` 要计入（说明缓存机制存在但没命中），
+      // `undefined`/`null` 不能当成 0 计进合计——那会把"没透传"伪装成"没命中"。
+      if (typeof p.cachedTokens === 'number') {
+        b.cachedPromptTokens = (b.cachedPromptTokens ?? 0) + p.cachedTokens
+        b.cachedReportedCalls += 1
+        cachedPrompt += p.cachedTokens
+        cachedCalls += 1
+      }
     }
     if (e.event === 'agent-task-done' || e.event === 'agent-task-error') close(ts)
   }
@@ -238,6 +278,8 @@ export function aggregateRunCost(
       toolCalls: b.toolCalls,
       toolMs: b.toolMs,
       toolUnexecuted: b.toolUnexecuted,
+      cachedPromptTokens: b.cachedPromptTokens,
+      cachedReportedCalls: b.cachedReportedCalls,
     }))
 
   const unrecordedPromptTokens = totals.promptTokens - usagePrompt
@@ -278,7 +320,11 @@ export function aggregateRunCost(
       toolCalls: outside.toolCalls,
       toolMs: outside.toolMs,
       toolUnexecuted: outside.toolUnexecuted,
+      cachedPromptTokens: outside.cachedPromptTokens,
+      cachedReportedCalls: outside.cachedReportedCalls,
     },
+    cachedPromptTotal: cachedCalls > 0 ? cachedPrompt : undefined,
+    cachedReportedCalls: cachedCalls,
     unrecordedPromptTokens,
     unrecordedCompletionTokens,
     totalPromptTokens: totals.promptTokens,
