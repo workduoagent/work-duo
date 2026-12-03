@@ -5,30 +5,41 @@
 > **接续顺序**：先读 `MEMORY.md`（长期约定与铁律）→ 再读本文件 → 需要历史再翻 `archive/`。
 > 说明：2026-10-09 起项目记忆统一在本目录（原 `.workbuddy/memory/` 已迁入并入库），换设备只需读本目录。
 
-## 当前进行中（2026-12-02 刷新）
+## 当前进行中（2026-12-03 刷新）
 
 **AgentStudio 升级项目**（立项方案：`.workspace/.future/AgentStudio升级/AgentStudio升级方案-v1.md`）
 
 | 里程碑 | 内容 | 净开发 | 状态 |
 |---|---|---|---|
 | M0 | 运行身份（`agent_run` 实体 + 起播建档 + 运行记录页） | 5 人日 | ✅ **真机 5 轮自测通过** |
-| M1 | 模式（四档）与审批（副作用定档 + 终态由工具提交） | 12 人日 | ⬜ 下一个 |
-| M2 | 项目与规则（角色版本化、挂工程、三层指令） | 10 人日 | ⬜ |
-| M3 | 权限规则文件与沙箱边界统一 | 6 人日 | ⬜ |
+| M1 | 模式（四档）与审批（副作用定档 + 终态由工具提交 + 取消分家） | 12 人日 | ✅ 完成（含 12-03 补做三项，见方案「M1-3③ 落地实况」） |
+| M2 | 项目与规则（角色版本化、挂工程、三层指令、修模型参数覆盖与上限） | 10 人日 | ✅ **代码完成 + 真机四条判据通过**（schema v46，见方案「M2 落地实况」） |
+| M3 | 权限规则文件与沙箱边界统一 | 6 人日 | ⬜ 下一个 |
 | M4 | 逐块 Diff、快照回退、斜杠命令、排队追加、成本归因 | 14 人日 | ⬜ |
+
+- **SOP 阶段划分不属于 M2**（用户 12-03 更正）：它填的是支柱二 = 编排层（任务与产物 / 门禁），
+  与 `.workspace/.future/SOP重做/` 那份组织者控制台方案是同一件事的两半，两条线互不依赖。
+- M2 交付的四件：`agent_definition_revision`（角色版本，起播引用时落版，台账角色钉改记 `v{N}`）、
+  `agent_project_ref` + `agent_run.project_id`（授权集合 vs 本次绑定，越界不拦只标注）、
+  `agent/engine/rules.rs`（全局 `~/.workduo/rules.md` + 子目录 `MEMORY.md`，仓库层通道未动，
+  子目录 > 仓库 > 全局）、模型参数真生效（私有副本逐键覆盖 + camelCase→线协议名）与上限 3 全链路解除。
+- **留了可点现场**：dev 库角色 `zz-m2-clickable` 绑 `.workspace/.tmp/m2-a|m2-b` 两个工程，
+  run `…-4`（v1）/ `…-5`（v2）；运行记录页抽屉里点角色钉的 `v1`/`v2` 可读回那一版定义正文。验完待删。
+- 未验项（诚实计数）：全局层只到单测（没在用户 home 建文件）、MCP 服务数那半没真跑 4 个服务、
+  webview 排版仍待用户看。
+- 基线数字（M2 后实测）：`cargo test --lib` **302**｜`vitest` **249 / 30 文件**｜`tsc` 0 error｜
+  `SCHEMA_VERSION` **46**。
+- schema 版本：41 → 42（M0）→ 44（M1-2 run_mode）→ 45（删死列）→ **46**（M2 定义层）。
+- 新增 Tauri 事件 `agent-run-started`；`agent-task-done` / `agent-task-error` 载荷加 `runId`。
 
 - **RSI 本期不做**（用户决定）；**不参照 LoopForge**，对标 Claude Code / Codex / Cursor / WorkBuddy / Qoder CN。
 - 判定：**不重写引擎**（Rust `agent/` 37,336 行），只推翻骨架四件 ≈4,200 行。
-- schema 版本：41 → **42**（`agent_run` / `agent_run_asset_pin`）。
-- 新增 Tauri 事件 `agent-run-started`；`agent-task-done` / `agent-task-error` 载荷加 `runId`。
-- 待用户补充（不阻塞 M1）：他的 SOP 阶段划分、每阶段交付什么、每阶段谁点头 —— M2 开工前需要。
 - **M0 真机自测结论**（经内建 MCP 驱动 5 轮，只读开库核对）：起播即建档、取消带终态原因、
   跑一半强杀后重启自动收敛为「中断」——三条全部验到；取消的运行保留部分 token。
 - **自测顺带抓出两级回归并修掉**：F014 把 `run_task` 包进 `tokio::spawn` 后 task_local 作用域断了，
   导致 #8 per-run 轨迹隔离、F007 事件归属戳、`agent_run_trace` 三列归属**同时静默失效**
   （即外部工具经 MCP 读轨迹的通道此前一直是空的）。修法见
   `.workspace/.memory/archive/2026-12-02.md`，已加回归锚单测。
-- 仍未验：运行记录页在 Tauri webview 里的实际排版（无可驱动的浏览器，且不自装依赖）。
 
 ## 当前状态（2026-10-07 刷新）
 

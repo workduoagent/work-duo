@@ -173,12 +173,12 @@ PR/CI 门禁、席位与共享积分、OS 级沙箱（Seatbelt/bwrap/Win ACL）�
 
 | # | 要谁定 | 现状 | 不定的代价 |
 |---|---|---|---|
-| 1 | Cargo.lock 里 33 个 crate 净升级（含 tauri 2.12.0→2.12.2），非本会话所动、无法归因 | **留在工作树未提交** | 依赖升级改构建产物且不好回退，我不替你决定；悬着会一直脏 |
+| 1 | Cargo.lock 里 33 个 crate 净升级（含 tauri 2.12.0→2.12.2），非本会话所动、无法归因 | ~~留在工作树未提交~~ **已提交**（`79eb5b9`，lock 里 tauri=2.12.2 实测）；工作树只剩 `src-tauri/Cargo.toml` 报 modified，但字节与 HEAD 完全一致（md5 相同、CR 计数 0）⇒ 属 stat 缓存假脏，不是改动 | 已结项；再遇到 status 报脏先用 `tr -dc '\r' \| wc -c` + md5 判真伪，别当改动记账 |
 | 2 | 只读规划档计划批准后，本次运行自动升为受控执行（`runtime.rs`，两处 if） | 已实现已提交 | 不升则批了仍处处被拒，等于空转 |
 | 3 | 完全权限档恒不升档，连 `.env` 也不弹卡 | 已实现已提交（`gate.rs::escalate` 首行 return None） | 该档承诺"全放行只留痕"，加例外就是说谎 |
 | 4 | 恢复卡 15 分钟无人应答自动跳过 | 已实现已提交（`4bdebd3`） | 以前无限等，夜间任务会挂到天亮 |
 | 5 | 第 4 步撤"记住授权"：撤掉后"批准一次同类不再问"消失，受控档每次越界写都要点 | **已做**（撤两套留一套，见下） | 唯一行为倒退：批准计划不再预授权敏感清单 |
-| 6 | M2 开工前：SOP 阶段划分 / 每阶段交付物 / 每阶段谁点头 | **缺** | 我只能自己编一版，他再改，反而更慢 |
+| 6 | ~~M2 开工前：SOP 阶段划分 / 每阶段交付物 / 每阶段谁点头~~ **这条撤销**：SOP 属编排层（支柱二），与 M2 定义层无关，见 §8 更正 | 不成立（我列错了依赖） | 无 |
 | 7 | 服务器中心那个「本任务内记住（L1 免弹）」开关（`allow_grant_memory`）**是死的** | **已删**（`986aec1`，已推送） | 见下条事故记录 |
 
 **第 7 项执行时的一次事故（2026-12-03 09:3x，必须留档）**：为实跑 UPDATE 语句，
@@ -278,6 +278,102 @@ grep `version|revision|history` 零命中。所以这一条是**新建**，不�
 | 2 | 子目录层用什么文件名 | 沿用 `MEMORY.md`（在子目录里同名），便于和仓库层心智一致 |
 | 3 | 一个角色的多工程授权，UI 在哪配 | 编辑向导第 1 步加一项；现有第 7 步是"绑定服务器"，不混用 |
 
+## M2 开工前实况核对（2026-12-03，逐条回读代码 + 只读开真库）
+
+> 给开 M2 的会话。**这一节里的东西别再重新推导**，它是拿代码和真库验过的，
+> 其中有 4 条和本文更早的说法不一致，不一致的地方以本节为准（每条都给了出处）。
+> 真库环境：dev 实例 `%APPDATA%\com.workduo.dev\workduo.db`，`user_version=45`，
+> 13 个角色 / 4 个工程 / 34 条 run / 198 条资产钉。
+
+### 与本文早期说法的四处偏差
+
+| # | 早期说法 | 实况 | 出处 |
+|---|---|---|---|
+| 1 | §3 支柱三「没有工程概念」 | **工程实体早就有**：`agent_project` 表（v13 起）含 `root_path UNIQUE` 与 `custom_rules`；会话→工程的外键也早就有 | `src/assets/sql/init.sql:403-416`、`:439`、`:448` |
+| 2 | §3 支柱三「注入通道已存在，是把归属关系接上」 | 比这还完整：`custom_rules` → Slot 0 的注入**已经在跑**，只是没人往里写 | `src-tauri/src/agent/engine/context.rs:361-393` |
+| 3 | §2 #10「角色的模型参数被静默覆盖」 | 不止被覆盖——**就算传下去也不生效**（键名是 camelCase，线协议要 snake_case），且前端还有一条会把私有参数写成 NULL 的静默路径 | 见下「模型参数这条其实是三处」 |
+| 4 | §7.5 待确认 #1「依赖升级留在工作树未提交」 | 已提交（`79eb5b9`，lock 里 tauri=2.12.2）；工作树只剩 `Cargo.toml` 报 modified 而字节与 HEAD 一致，属 stat 假脏 | md5 相同 + CR 计数 0 |
+
+### 三条要新建的东西，落点已经确认过
+
+**A. 角色版本化**
+- 全仓 `grep revision src-tauri/src/agent/` = **零命中**，`agent_info` 也没有版本列
+  （22 列清单见 `init.sql:227-260`）⇒ 这条是**新建**，不是"对齐已有"。
+- 挂点现成：`run.rs:187` 起播时已经现读 `agent_info.name, system_prompt` 算摘要（`run.rs:129`），
+  落版就写在这条链上；`agent_run_asset_pin` 的注释已预留"M2 角色版本化落地后同一列改记版本号"
+  （`init.sql:1031-1032`）。
+- 摘要口径的铁律照旧：算 `agent_info.system_prompt`（落库定义本体），
+  不要算 `cfg.system_prompt`（`config_loader.rs:591` 起每轮追加产物契约/能力大纲，会漂）。
+
+**B. 角色挂工程**
+- 缺的只有角色↔工程那张关系表（`agent_project_ref` 零命中）和 UI；工程 CRUD 已全：
+  `src/core/mapper/agent-project-mapper.ts:82-235`（list/get/create/ensure/update/delete）。
+- `agent_run` **没有** `project_id` 列，只有 `workspace`（`init.sql:1006`）；
+  Rust 侧没有任何地方从 `agent_project.root_path` 推导 workspace——真源在前端
+  （`src/pages/agent-studio/chat/useSessionWorkspace.ts:372-392`：选目录 → `ensureProjectByPath`
+  → `record_fs_scope_grant(scopeKey='project:'+id)` → 写会话的 `project_id`）。
+  ⇒ 台账要补的是"本次绑定的工程 id"，workspace 照旧单独记（本轮绑的那个根，不是授权列表）。
+- 向导现在是 **7 步**（`wizard.tsx:35-43`），第 1 步 `StepBasic.tsx` 里已有运行模式分段
+  （`:170-190`）；"授权工程"多选加在这一步。文档头部那句"共 4 步"是旧的。
+
+**C. 三层指令装载**
+- **仓库层的文件不在工程根**：实际是 `<root>/.wd_mem/knowledge/MEMORY.md`
+  （`wd_mem.rs:307`，兼容旧 `<root>/MEMORY.md` / `project_memory.md` 回退 `:313`/`:320`），
+  由 `config_loader.rs:664-671` 注入，**门槛是 workspace 非空，与有没有绑工程无关**。
+  ⇒ 子目录层扫描必须跳过 `.wd_mem`，否则把仓库层自己再读一遍（双份 token）。
+- **子目录层今天完全没有**：`build_tree_index`（`wd_mem.rs:154-166`）只走固定 4 目录白名单
+  （`knowledge/artifacts`、`sessions`、`runtime/scripts`、`runtime/data`）、深度 2、50 条上限，
+  且只取首行标题不取正文——它不是嵌套规矩扫描，别拿它复用。
+- 全局层落点默认 `~/.workduo/rules.md`；Rust 侧没有 `dirs` 依赖，取 home 走
+  `app.path().home_dir()`（现成用法 `fs_scope_grant.rs:165-171`）。
+- `agent_project.custom_rules` 真库里 4 行**全是 NULL**，消费者是 `context.rs:388`，
+  生产者只有 mapper/mcpBridge，**没有任何 UI**。本轮不动它（不删列，DROP COLUMN 不可逆且没点头），
+  新增的两层与它并存注入，将来要不要归一单独拍。
+
+### 模型参数这条其实是三处（不是一个缺陷）
+
+1. **取错源**：`config_loader.rs:95` 只 `SELECT base_url, api_key, model_name, config FROM models`，
+   `:104` 取的是 `models.config`，`:813` 直接 `llm_config: llm_config` 赋成模型那份。
+   全仓 `agent_info.llm_config` 无任何读取点——角色的私有副本从来没进过请求。
+2. **进了也不生效**：`llm.rs:228`（非流）与 `llm.rs:544`（流式）都是
+   `for (k,v) in obj { if k != "model" && k != "messages" && k != "stream" { body[k] = v } }`
+   ——原样塞键名。真库里角色的副本是
+   `{contextLength, maxImages, maxTokens, reasoning, stream, supportedInputs, temperature, topP, visionDetail}`，
+   OpenAI 线协议认的是 `max_tokens` / `top_p`，所以**这 9 个键里只有 `temperature` 和
+   `reasoning`（`:245` 有特判归一化）按对的名字到达模型**；其余 6 个
+   （`maxTokens`/`topP`/`contextLength`/`visionDetail`/`supportedInputs`/`maxImages`）
+   原样发给网关，属垃圾字段。`stream` 两处都用 `k != "stream"` 挡了，没坏。
+3. **前端静默清空**：`agent-mapper.ts:368` 是 `llm_config = excluded.llm_config`，
+   而 `toJson():47-50` 对 `undefined` 返回 `null` ⇒ 任何不带 llmConfig 的 upsert
+   （第二个调用方 `src/core/mcpBridge.ts:189`，`mcpBridge-validate.ts:69` 把它当可选）
+   会把角色私有参数写成 NULL。
+
+顺带一条能省 M2 一步的实况：**技能其实已经是懒加载**——
+`skill_adapter.rs:86-95` 只在技能被调用时才返回 SKILL.md 正文，工具面里只有名字+描述。
+所以"解除上限 3"不会线性炸 prompt，支柱五那条的"懒加载"部分已经在位。
+
+上限 3 的落点是 **4 处，改一处不够**：Rust `config_loader.rs:29-30`（常量）、
+`:216`（MCP 服务截断）、`:336`（技能截断）；前端 `draft.ts:23`/`:27`（常量）、
+`StepSkill.tsx:46-49,93-95,127` 与 `StepMcp.tsx:85-91,170,186-191,246`（阻断 toast + `n/3` 计数）、
+`wizard.tsx:123-138`（保存时的硬校验）。
+
+### M2 验收口径（他能亲手点验的）
+
+| 条 | 点法 | 判据 |
+|---|---|---|
+| 版本还原 | 改一次角色定义，回看历史 run | 历史 run 的角色版本号不变，新 run 落到 N+1；点开能读到**那一版**的正文 |
+| 两工程不同行为 | 同一角色，两个临时工程各放一份要求不同输出标记的 MEMORY.md | 同一个 prompt 跑两轮，产出里的标记跟着工程变（要能给出不同答案才算数） |
+| 参数真生效 | 给某角色把最大输出设成 1 | 请求体预览日志出现 `max_tokens`（而不是 `maxTokens`），且回复真的被截断 |
+| 上限解除 | 挂 4 个技能 / 4 个 MCP 服务 | 不再被截成 3，向导不再弹阻断 |
+
+### 进度台账补记
+
+M1 于 2026-12-03 收口（记账来源：提交 `3c2fbaf` 终态提交制/取消分家/四档验收、`fb9a91c` 状态词汇统一、
+`8a2f256` v45 删死列；本轮只复验了 `native__submit_step_result` 在位与 `user_version=45`，
+未逐项复验 M1 全部行为）。**M2 未开工**，输入已齐。
+
+---
+
 ## 8. 待用户补充（不阻塞 M0/M1）
 
 **SOP 阶段划分**：支柱二"任务与产物 / 门禁"两格要填实际内容——分几段、每段交付什么、每段谁点头。
@@ -298,6 +394,8 @@ grep `version|revision|history` 零命中。所以这一条是**新建**，不�
 |---|---|---|---|
 | 2026-12-02 | 立项 | ✅ 完成 | 方案定稿并批准开工 |
 | 2026-12-02 | M0 运行身份 | ✅ 代码完成，待真机点验 | schema v42 + `agent/run.rs` + 运行记录页 |
+| 2026-12-03 | M1 模式与审批 | ✅ 完成（含补做三项） | 四档 + 词表清零 + 参数级升档 + 超时=拒绝 + 撤记住授权 + 终态提交制；详见「M1-3③ 落地实况」与本节下方 M2 段的台账补记 |
+| 2026-12-03 | M2 项目与规则 | ✅ 代码完成 + 真机四条判据过 | schema v46；定义层四件全部落地，详见文末「M2 落地实况」 |
 
 ### M0 落地实况（2026-12-02）
 
@@ -695,3 +793,115 @@ error       = 步骤 1「创建终态验证文件」失败后被跳过，未真�
 `approval_grants` 仍在：计划批准时把敏感清单写进 grants，执行期同信号免打扰。
 它和第 4 步的三套"记住授权"是同一族，按施工图顺序在第 4 步一起撤——
 本轮先不撤，否则计划门禁（闸 1）当场失去意义。
+
+---
+
+## M2 落地实况（2026-12-03，定义层四件）
+
+### 数据面 v46
+- `init.sql` `SCHEMA_VERSION` 45 → 46：新增 `agent_definition_revision`（8 列，`UNIQUE(agent_id,revision)`，
+  主键取 `agent_id#revision` 这种确定性串——省掉再造一个 id 生成器）、
+  `agent_project_ref`（5 列，`UNIQUE(agent_id,project_id)`，与 `agent_skill_ref` 同构：代理主键 + 无外键，
+  级联清理交给 mapper）；`agent_run` 补 `project_id`。
+- `updater.sql` 追加 v46 段；存量库那条 `ALTER ADD COLUMN project_id` 只能落在列尾（新库是建表序），
+  因此 **`ddl-contract.test.ts` 两条"同形"断言从比 PRAGMA 原序改成比列集（去掉 cid）**——
+  原序比对在 v46 当场假红，而列集才是真契约（所有 SQL 都按列名取）。
+- 新增 3 例 DDL 契约：定义层建表就位 + 唯一约束真挡得住重复落版 + 写读闭环 + 孤儿授权可见。
+- `database.d.ts` 补 `AgentDefinitionRevisionRow` / `AgentProjectRefRow` / `AgentRunRow.project_id`。
+
+### 角色版本化（新文件 `src-tauri/src/agent/definition.rs`，约 240 行）
+- 四格聚合文档（身份 / 任务与产物 / 门禁 / 能力引用）由 `agent_info` 平铺列 + 五张关联表**现场导出**；
+  文档正文**不含版本号**——含了每次重算摘要都不同，等于每跑一轮落一版。
+- 落版点在起播建档（`run.rs::open_run_in`）：与最新版 digest 相同就复用版本号，不同才 +1；
+  反复跑同一版不累积（单测断言 `revision_count == 1`）。
+- 能力引用取**设计时的关联表**而不是 `cfg`：`cfg` 含会话内临时启停（`@` 提及 / 面板移除），
+  拿它算版本就是把"临时关了个技能"记成定义变更。反例锚：
+  单测 `session_toggle_does_not_bump_version_but_real_mount_does`。
+- `agent_run_asset_pin` 里 `kind='role'` 的 digest 从 16 位摘要改成 `v{N}`（`init.sql` v42 注释早预留的那一步）。
+  **这是对外口径变更**，写进了 SKILL.md（按 `len==16` 校验 digest 的脚本会当场失效）。
+- 运行记录页：点角色钉上的 `v3` 弹窗读回**那一版**正文；M2 之前那批 run 取不到时明说
+  "版本正文从升级后开始记，旧账不回填"，不兜假数据。
+- 「任务与产物」这一格写的是**未单列**而不是编一段话——它属编排层（SOP 那条线），M2 不吞。
+- 旧列一列未删（决定 #7 的双写口径；删旧列不可逆，等你点头）。
+
+### 角色挂工程
+- `agent_project_ref` = 授权集合（1 角色 : N 工程），`agent_run.project_id` = 本次绑定，分列分述。
+- 入参三态：**缺省＝不动、空数组＝清空、非空＝只授权这几个**（沿用 `kbIds`/`serverIds` 那条
+  "外部更新不许静默清空"的防线）。
+- 越界**不拦**：真边界是 workspace / PathGuard，授权清单不增加任何安全边界；硬拦只会逼你
+  "先改定义才能去新工程"。做法是清单非空且本次不在其中时，对话页提示一句、台账照实记；
+  **空清单＝不限定，13 个存量角色行为零变化、一句都不弹**。
+- 向导第 1 步新增「授权工程」卡片（`StepBasic.tsx`）；`deleteAgent` / `deleteProject` 双向级联清理，
+  `deleteAgent` 同时清 `agent_definition_revision`（角色没了那些正文就没人再读，留着是只涨不消的 TEXT）。
+
+### 三层指令（新文件 `src-tauri/src/agent/engine/rules.rs`，约 250 行含 5 项单测）
+- 全局层 `~/.workduo/rules.md`（缺失即跳过，不报错）+ 子目录层（工程内嵌套 `MEMORY.md`）。
+  **仓库层 `.wd_mem/knowledge/MEMORY.md` 的通道与文案一字未动**，本模块不重复注入（重复=双份 token）。
+- 装载发生在**起播那一刻**（`config_loader` 拼进系统提示），不是每次组上下文都扫盘——
+  运行中途改文件不该悄悄改写本轮系统提示，否则台账解释不了当轮行为。
+- 有界：深度 ≤3、子目录 ≤8 份、单文件 ≤4000 字、总量 ≤12000 字；
+  被上限挤掉的在注入块末尾写「另有 N 份未注入」——**不静默丢**（§2 #11 那道"上限 3"最坏的就是静默）。
+- 跳过 `.wd_mem` / `.git` / `node_modules` / `target` / `dist` / `build` 等与所有点开头目录；
+  根级 `MEMORY.md` 排除（那是仓库层）。
+- 每份被采纳的规矩同时钉成 `kind='rule'` 资产钉（`ref_id`=路径、`ref_name`=层名、`digest`=正文摘要），
+  「那次吃了哪几份规矩」因此进了台账。
+- 注入块末尾写裁决声明：**子目录 > 仓库 > 全局**（追加 + 声明优先级，不做文本替换——
+  真替换会把全局那层从提示里抹掉，你看不见自己哪条规矩没生效）。
+
+### 模型参数与上限
+- 合并：`models.config` 打底、`agent_info.llm_config` 逐键覆盖；`0` 与 `false` 算"显式设过"
+  （否则用户关掉的开关被模型默认偷偷打开）。单测 3 条。
+- 投递：新增 `llm.rs::apply_llm_params`，非流式与流式两个调用点共用；camelCase→线协议名
+  （`maxTokens→max_tokens`、`topP→top_p`、`frequencyPenalty→frequency_penalty`、`presencePenalty→presence_penalty`、
+  `stop` 逗号串转数组），**白名单投递**，非请求字段（`contextLength`/`visionDetail`/`supportedInputs`/`maxImages`）
+  不再发给网关；`stream` 屏蔽与 `reasoning` 归一化照旧。单测 2 条。
+- 前端：`upsertAgent` 的 `llm_config` 改 `COALESCE(excluded…, 原值)`——缺省＝别动，空对象＝显式清空。
+- 上限 3 **全链路解除**（4 处）：Rust 两个常量与两处静默截断、`draft.ts` 两个常量、
+  `StepSkill` / `StepMcp` 的阻断 toast 与 `n/3` 计数、`wizard` 保存校验。
+  MCP 工具总数 ≤10 与插件 ≤10 两条保留（它们拦的是进上下文的工具条数，且文案说清了拦的是哪个字段）。
+
+### 真机四条判据（dev 实例 `com.workduo.dev`，经内建 MCP 驱动，非模拟）
+
+| 判据 | 实测结果 |
+|---|---|
+| 同一角色在两个工程跑出**不同行为** | 同一个 prompt：工程 A 回 `MARKER: ALPHA-BACKEND`、工程 B 回 `MARKER: BRAVO-BACKEND`（模型原话："依据已注入的 backend/MEMORY.md 子目录规矩"）；两条 run 的 `kind='rule'` 钉**同路径不同摘要** `85ec8bae…` vs `d2f5cd3c…` |
+| 改定义后历史 run 版本号不变、新版落 N+1 | 三轮定义变更 → `v1 / v2 / v3` 三行版本记录；早先两次 run 的角色钉**仍是 v1**；v1 正文里查不到 v2 才加进去的字样（反向断言） |
+| 参数按线协议名到达网关 | 日志 `call_llm: 请求体预览` 首键是 `"max_tokens":8192`；整份日志里 `maxTokens` 出现 **0 次**、`contextLength` **0 次** |
+| 挂 4 个技能不再截成 3 | 两轮日志都是 `load_config 完成: … skill_tools=4` |
+
+顺带被真机验到的两件事：`COALESCE` 生效（一次不带 `llmConfig` 的 `agent_ui_update` 之后，
+库里私有参数原样存活）；`deleteAgent` 级联生效（探针角色删除后
+`agent_project_ref` / `agent_definition_revision` / `agent_skill_ref` 残留均为 0，而 4 条 run 台账保留）。
+
+### 自检
+`cargo check --all-targets` 零告警｜`cargo test --lib` **302 全绿**（本轮新增 12 条：
+run 版本 2 / rules 5 / llm 参数 2 / config 合并 3）｜`tsc --noEmit` 0 error｜
+eslint（改动文件）0 error｜`vitest run` 30 文件 **249 全绿**｜5 个改动模块 vite 转译 HTTP 200。
+
+### 我多做的 / 没做的（诚实计数）
+
+多做的三处：
+1. `mcpBridge-validate.ts` 顺手把 `runMode` / `serverIds` 补进载荷白名单——原先它们不是"不允许传"而是
+   **不校验类型**，外部传个数字也会被原样写库。
+2. 运行抽屉加了「工程」行，并且工程被删后显示"工程记录已删除（id）"而不是空白。
+3. 契约文档纠正一处旧错记：`autoToolExecMode` 被 runMode 取代是 **v44**，文档写的 v43。
+
+没做的四项：
+1. 全局层 `~/.workduo/rules.md` **只验到单测**，没在你 home 目录建文件（建了会悄悄改变你之后每一次运行）。
+   要真机验这一层，你说一句我建了再删。
+2. MCP **服务数**那半没有真跑 4 个服务（本机没接够可用服务），只验到截断分支已删（grep 零命中）
+   + 前端不再拦；技能侧是真跑出来的 4。
+3. 运行记录页在 Tauri webview 里的实际排版我仍然看不了（同 M0 那一项）——留给你点。
+4. 授权清单的**读**回显没做：`agent_ui_get` 至今不返回 `kbIds`/`skillIds`/`serverIds`，
+   `projectIds` 同样只在写路径。这是既有缺口，本轮没扩（扩它属契约面另议）。
+
+顺带纠正文末旧账一处：「第 2 步没做完的部分」写着 `classify_tier` 未动、`approval_grants` 仍在——
+实际分别已由 `0a1552b` 与 `50336bd` 收掉（上方「第 4 步实况」那张表是对的，这段旧文没跟着改）。
+
+### 留给你点验的现场（我建在 dev 库里，验完说一声我就删）
+- 角色「M2 点验探针（临时）」identifier `zz-m2-clickable`，绑两个工程 `m2-a` / `m2-b`
+  （目录 `.workspace/.tmp/m2-a`、`.workspace/.tmp/m2-b`，各含一条不同末行标记的 `backend/MEMORY.md`）。
+- 两次运行：`run-1796283496084-4`（工程 A，角色钉 v1）与 `run-1796283563997-5`（工程 B，角色钉 v2）。
+- 点法：智能体首页 →「运行记录」→ 打开任一 succeeded 行 → 抽屉里有「工程」行、
+  可点开的角色定义 `v1`/`v2`、以及「规矩文件」那两条同路径不同摘要的钉。
+- 库里另有上一轮遗留的 M1 探针角色 `24b545c8`「门禁真机探针（临时）」——不是我这次建的，我没动它。
