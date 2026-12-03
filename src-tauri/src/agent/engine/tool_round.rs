@@ -98,37 +98,6 @@ fn tool_command(args: &Value) -> Option<String> {
     }
 }
 
-/// 精确行级 diff（LCS）：返回 (新增行数, 删除行数)。
-/// 规模保护：任一侧超过 4000 行时退化为「行数差」，避免 O(n*m) DP 抖动。
-fn diff_line_counts(before: Option<&str>, after: Option<&str>) -> (u32, u32) {
-    let b: Vec<&str> = before.map(|s| s.lines().collect()).unwrap_or_default();
-    let a: Vec<&str> = after.map(|s| s.lines().collect()).unwrap_or_default();
-    if b.is_empty() && a.is_empty() {
-        return (0, 0);
-    }
-    if b.len() > 4000 || a.len() > 4000 {
-        return (
-            a.len().saturating_sub(b.len()) as u32,
-            b.len().saturating_sub(a.len()) as u32,
-        );
-    }
-    let n = b.len();
-    let m = a.len();
-    // dp[i][j] = b[i..] 与 a[j..] 的 LCS 长度
-    let mut dp = vec![vec![0u32; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            dp[i][j] = if b[i] == a[j] {
-                dp[i + 1][j + 1] + 1
-            } else {
-                dp[i + 1][j].max(dp[i][j + 1])
-            };
-        }
-    }
-    let lcs = dp[0][0];
-    ((m as u32).saturating_sub(lcs), (n as u32).saturating_sub(lcs))
-}
-
 /// 「这个工具没被执行」的现场信息——Skip 与 Timeout 两条分支共用同一份记账。
 struct UnexecutedTool<'a> {
     step_id: &'a str,
@@ -789,15 +758,20 @@ pub(crate) async fn run_tool_calls_round(
             }
         }
 
-        // 文件变更类工具：执行前快照原内容，执行后对比得出精确增删行数（前端工具行 +N/-M）。
-        let before_snapshot: Option<String> = if beh.file_mutating {
+        // 文件变更类工具：执行前把目标解析成绝对路径并抄下原文，执行后对比得出增删行数
+        // 与逐块改动（前端工具行 +N/-M，逐块台账见 `agent::change`）。
+        //
+        // 路径只解析一次（原来前后各调一次 PathGuard::check，也就是两次 canonicalize）：
+        // 台账要按路径分组、撤销要按路径查后续改动，前后各解析一遍会把同一个文件
+        // 记成两个 key（文件存在时带 `\\?\` 前缀、新建时不带）。
+        let diff_target: Option<std::path::PathBuf> = if beh.file_mutating {
             path_arg
                 .as_deref()
                 .and_then(|p| crate::agent::engine::tools::PathGuard::check(p, ctx).ok())
-                .and_then(|abs| std::fs::read_to_string(abs).ok())
         } else {
             None
         };
+        let before_snapshot = crate::agent::change::read_before(diff_target.as_deref());
         // 执行工具（台账 D5：注入本次调用的 call_id——host__exec 流式输出事件据此
         // 关联前端工具步骤卡片；其余工具忽略该字段，零影响）
         let call_ctx = ToolContext {
@@ -829,14 +803,17 @@ pub(crate) async fn run_tool_calls_round(
                 ("failed".into(), t)
             }
         };
-        // 精确 diff：文件变更类工具对比执行前后快照，得出 +N/-M（后端 LCS，非前端估算）。
+        // 精确 diff：文件变更类工具对比执行前后，得出 +N/-M（后端 LCS，非前端估算），
+        // 顺手把这次改动落进逐块台账 `agent_run_change`（T3-b）。落库失败只 warn。
         let (lines_added, lines_removed) = if beh.file_mutating {
-            let after_snapshot = path_arg
-                .as_deref()
-                .and_then(|p| crate::agent::engine::tools::PathGuard::check(p, ctx).ok())
-                .and_then(|abs| std::fs::read_to_string(abs).ok());
-            let (a, r) = diff_line_counts(before_snapshot.as_deref(), after_snapshot.as_deref());
-            (Some(a), Some(r))
+            crate::agent::change::record_after(
+                app,
+                &tool_name,
+                op,
+                diff_target.as_deref(),
+                before_snapshot.as_ref(),
+            )
+            .await
         } else {
             (None, None)
         };

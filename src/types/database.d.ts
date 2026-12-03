@@ -702,3 +702,33 @@ export interface AgentRunAssetPinRow {
   ref_name: string | null
   digest: string | null
 }
+
+/**
+ * 逐块改动台账表（agent_run_change，schema v49 / T3-b）行映射。
+ *
+ * 一行 = **一次工具调用**对**一个文件**的改动，`hunks_json` 里是那次调用产生的所有块。
+ * 撤销粒度就是这个「一次调用」，不是 git 那种任意挑一块——所以撤销前面一块时要靠
+ * `seq` 判断同一文件后面还有没有未撤销的改动（有就拒绝，行号已经漂了）。
+ *
+ * 三个 NULL 各自的意思别混：
+ *  - `hunks_json = null`：这一处不能按块撤销（move 不记目标端 / 单侧超 4000 行 /
+ *    有一侧不是 UTF-8 文本），只能走「恢复该文件到运行前」。
+ *  - `added = null` 或 `removed = null`：连行数都给不出，因为内容根本没读到。
+ *    填 0 会被前端显示成「改了但一行没动」，那是把未知说成已知。
+ *  - `op = null`：这个工具没声明操作动词（`ToolBehavior.op` 允许为 None）。
+ */
+export interface AgentRunChangeRow {
+  run_id: string
+  seq: number
+  tool: string
+  /** 绝对路径，已剥 Windows 的 `\\?\` 前缀（同一个文件的两种写法会归成一个 key）。 */
+  path: string
+  op: string | null
+  added: number | null
+  removed: number | null
+  /** JSON 文本 `{created, hunks:[{old_start, old[], new_start, new[]}]}`；行内容含换行符。 */
+  hunks_json: string | null
+  /** 1 = 已撤销（撤销动作本身要记账，否则第二次点会把内容往回写第二遍）。 */
+  reverted: number
+  created_at: number
+}

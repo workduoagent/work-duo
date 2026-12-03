@@ -16,7 +16,7 @@ import { useNavigate } from 'react-router-dom'
 import { listen } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
 import { useNotify } from '@/components/ui/notify'
-import { CircleStop, RefreshCw, Rows3, Sparkles, Wrench, FileText, Radio, ScrollText, Activity, RotateCcw } from 'lucide-react'
+import { CircleStop, RefreshCw, Rows3, Sparkles, Wrench, FileText, Radio, ScrollText, Activity, RotateCcw, FileDiff } from 'lucide-react'
 import { Button, Tag, Drawer, Descriptions, ListState, Modal, Segmented, Select } from '@/components/ui'
 import { MarkdownRenderer } from '@/components/markdown/MarkdownRenderer'
 import {
@@ -28,14 +28,24 @@ import {
 } from '@/core/mapper/agent-run-trace-mapper'
 import { getDefinitionRevision, listAgents } from '@/core/mapper/agent-mapper'
 import { listRunHealth, type RunHealthCheck } from '@/core/mapper/agent-health-mapper'
+import {
+  groupChangesByFile,
+  hunkLineText,
+  listRunChanges,
+  restoreFileToRunStart,
+  revertChange,
+  type RunChange,
+} from '@/core/mapper/agent-change-mapper'
 import { agentEditPath } from '@/core/router/paths'
 import { isTauri } from '@/core/config'
 import { formatDateTime, formatDuration, formatRelativeTime } from '@/utils/format'
 import {
+  CHANGE_OP_LABELS,
   PIN_KIND_LABELS,
   STATUS_META,
   STATUS_ORDER,
   endedReasonLabel,
+  hunkLabel,
 } from './runs-meta'
 import type { AgentRunStatus } from '@/types/database'
 import './runs.scss'
@@ -68,6 +78,22 @@ export default function RunRecordsPage() {
   const [health, setHealth] = useState<RunHealthCheck[]>([])
   /** T3 回退确认（danger 二次确认——它会覆盖整个工作区的业务文件，必须让后果先看见）。 */
   const [rollback, setRollback] = useState<{ busy: boolean } | null>(null)
+  /**
+   * T3-b 逐块改动台账（agent_run_change）。
+   * 空数组的意思是「没记到逐块改动」，**不等于「这次运行没改文件」**——
+   * zip 解压 / 下载存盘 / 沙箱脚本 / 插件写入都不落这张表（见下方覆盖面文案）。
+   */
+  const [changes, setChanges] = useState<RunChange[]>([])
+  /**
+   * 撤销一块 / 恢复整个文件的二次确认。
+   * 被拒的原因要留在框里而不是闪一条 toast：拦住的是「这个文件后面还有 3 处改动」
+   * 这种用户读完才能决定下一步的信息，一闪而过等于没告知。
+   */
+  const [changeAction, setChangeAction] = useState<
+    { kind: 'revert'; change: RunChange } | { kind: 'restore'; path: string } | null
+  >(null)
+  const [changeBusy, setChangeBusy] = useState(false)
+  const [changeError, setChangeError] = useState<string | null>(null)
   /**
    * M2 角色定义还原：点角色钉上的 `v3` 才去库里取那一版正文（不在列表里预取，
    * 一条定义文档 1~3KB，200 条运行全取就是白烧一次查询）。
@@ -142,6 +168,23 @@ export default function RunRecordsPage() {
     setDetail(run)
     getRunAssetPins(run.runId).then(setPins).catch(() => setPins([]))
     listRunHealth(run.runId).then(setHealth).catch(() => setHealth([]))
+    listRunChanges(run.runId).then(setChanges).catch(() => setChanges([]))
+    setChangeAction(null)
+    setChangeError(null)
+  }, [])
+
+  /**
+   * 关抽屉要连带清掉两个附属区与三个弹窗的状态。弹窗尤其不能只关抽屉：
+   * 否则画面没了、弹窗还浮着，点进去读的是上一轮运行的数据。
+   */
+  const closeDetail = useCallback(() => {
+    setDetail(null)
+    setHealth([])
+    setChanges([])
+    setChangeAction(null)
+    setChangeError(null)
+    setDefinition(null)
+    setDefinitionMissing(null)
   }, [])
 
   /**
@@ -160,15 +203,41 @@ export default function RunRecordsPage() {
       })
       message.success(text)
       setRollback(null)
-      setDetail(null)
-      setHealth([])
+      closeDetail()
       void reload()
     } catch (e) {
       // 失败要把原因留在脸上：回退是最容易留下半截状态的动作，一闪而过等于没告知
       setRollback({ busy: false })
       message.error(`回退失败：${e instanceof Error ? e.message : String(e)}`)
     }
-  }, [detail, message, reload])
+  }, [detail, message, reload, closeDetail])
+
+  /**
+   * T3-b 撤销一块 / 把整个文件恢复到运行前。
+   *
+   * 两个动作的粒度不同，数据来源也不同：撤销块用的是台账里那份「改动前内容」，
+   * 恢复整文件用的是 T3-a 绑定的整盘快照——后者还能救那些没进逐块清单的写入
+   * （zip / 沙箱 / 插件），前者不会连带影响别的文件。
+   * 成功后必须重查改动列表：撤销会写 `reverted=1`，不重查画面就停在「这块还能再撤一次」。
+   */
+  const doChangeAction = useCallback(async () => {
+    if (!detail || !changeAction) return
+    setChangeBusy(true)
+    setChangeError(null)
+    try {
+      const text =
+        changeAction.kind === 'revert'
+          ? await revertChange(detail.runId, changeAction.change.seq)
+          : await restoreFileToRunStart(detail.runId, changeAction.path)
+      message.success(text)
+      setChanges(await listRunChanges(detail.runId))
+      setChangeAction(null)
+    } catch (e) {
+      setChangeError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setChangeBusy(false)
+    }
+  }, [detail, changeAction, message])
 
   const agentLabel = useCallback(
     (r: RunItem) => r.agentName ?? agentNames[r.agentId] ?? '角色已删除',
@@ -193,6 +262,9 @@ export default function RunRecordsPage() {
       ...[...ids].map((id) => ({ value: id, label: agentNames[id] ?? id })),
     ]
   }, [runs, agentNames])
+
+  /** 逐块改动按文件分组（撤销与恢复都按文件说话，按调用顺序读不出"这个文件现在什么样"）。 */
+  const fileGroups = useMemo(() => groupChangesByFile(changes), [changes])
 
   return (
     <div className="runs">
@@ -277,13 +349,7 @@ export default function RunRecordsPage() {
         open={!!detail}
         width={620}
         title={detail ? `运行 ${detail.runId}` : ''}
-        onClose={() => {
-          setDetail(null)
-          setHealth([])
-          // 关抽屉顺手关定义弹窗：否则画面没了、弹窗还浮着，点进去的是一轮的旧数据
-          setDefinition(null)
-          setDefinitionMissing(null)
-        }}
+        onClose={closeDetail}
       >
         {detail && (
           <div className="runs__detail">
@@ -430,6 +496,118 @@ export default function RunRecordsPage() {
               </>
             )}
 
+            {/*
+              T3-b 逐块改动：一行 = 一次工具调用，撤销把那次调用产生的块一起退掉，
+              别的调用产生的块不动。这正是 T3-a 整盘快照补不上的那一档粒度——
+              整盘只有"全留"和"全丢"两个选项，改坏 2 个写对 8 个时用户只能逐文件手工恢复。
+            */}
+            <h4 className="runs__detail-sub">
+              <FileDiff size={14} />
+              文件改动（{fileGroups.length} 个文件 · {changes.length} 处）
+            </h4>
+            {/*
+              覆盖面文案是这一区的一部分，不是脚注：只列了 file_mutating 工具的改动，
+              少了这句，"清单里没有"就会被读成"没改过"。
+            */}
+            <p className="runs__changes-scope">
+              这里只列引擎<b>逐块记到</b>的改动。zip 解压、下载存盘、沙箱脚本与插件写的文件
+              不进这份清单，所以「清单里没有」不等于「没改过」——那部分只能用整盘快照还原
+              （下方「回退到这次运行之前」）。
+            </p>
+            {changes.length === 0 ? (
+              <p className="runs__detail-empty">
+                没有逐块改动记录：要么这轮确实没动文件，要么改动都来自上面那些不记块的工具。
+              </p>
+            ) : (
+              <ul className="runs__files">
+                {fileGroups.map((g) => (
+                  <li key={g.path} className="runs__file">
+                    <div className="runs__file-head">
+                      <code className="runs__file-path" title={g.path}>
+                        {g.path}
+                      </code>
+                      <span className="runs__file-nums">
+                        +{g.changes.reduce((n, c) => n + (c.added ?? 0), 0)} /{' '}
+                        -{g.changes.reduce((n, c) => n + (c.removed ?? 0), 0)}
+                      </span>
+                      {/*
+                        没快照时不给灰按钮，在这一区顶上说一句为什么（与"运行前快照"那行同一判据）。
+                      */}
+                      {detail.snapshotStamp && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => setChangeAction({ kind: 'restore', path: g.path })}
+                        >
+                          <RotateCcw size={12} />
+                          恢复该文件到运行前
+                        </Button>
+                      )}
+                    </div>
+                    <ul className="runs__changes">
+                      {g.changes.map((c) => (
+                        <li
+                          key={c.seq}
+                          className={`runs__change${c.reverted ? ' is-reverted' : ''}`}
+                        >
+                          <div className="runs__change-head">
+                            <span className="runs__change-who">
+                              第 {c.seq} 处 · {c.tool}
+                              {c.op ? ` · ${CHANGE_OP_LABELS[c.op] ?? c.op}` : ''}
+                            </span>
+                            <span className="runs__change-nums">
+                              {c.added === undefined && c.removed === undefined
+                                ? '未记录行数'
+                                : `+${c.added ?? 0} / -${c.removed ?? 0}`}
+                            </span>
+                            {!c.blocked && (
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                danger
+                                onClick={() => setChangeAction({ kind: 'revert', change: c })}
+                              >
+                                <RotateCcw size={12} />
+                                撤销这一处
+                              </Button>
+                            )}
+                          </div>
+                          {c.blocked && <p className="runs__change-note">{c.blocked}</p>}
+                          {c.hunks?.map((h, i) => (
+                            <details
+                              key={`${h.oldStart}-${h.newStart}-${i}`}
+                              className="runs__hunk"
+                            >
+                              <summary>{hunkLabel(h)}</summary>
+                              <div className="runs__hunk-body">
+                                {h.old.map((l, j) => (
+                                  <div key={`d${j}`} className="runs__hunk-line is-del">
+                                    <span className="runs__hunk-sign">-</span>
+                                    <span className="runs__hunk-text">{hunkLineText(l)}</span>
+                                  </div>
+                                ))}
+                                {h.new.map((l, j) => (
+                                  <div key={`a${j}`} className="runs__hunk-line is-add">
+                                    <span className="runs__hunk-sign">+</span>
+                                    <span className="runs__hunk-text">{hunkLineText(l)}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            </details>
+                          ))}
+                        </li>
+                      ))}
+                    </ul>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {!detail.snapshotStamp && changes.length > 0 && (
+              <p className="runs__changes-scope">
+                这次运行没有整盘快照，所以只能逐块撤销，做不到「把某个文件整个退回运行前」。
+              </p>
+            )}
+
             <div className="runs__detail-actions">
               <Button
                 variant="soft"
@@ -455,10 +633,7 @@ export default function RunRecordsPage() {
                 variant="ghost"
                 size="sm"
                 onClick={() => {
-                  setDetail(null)
-                  setHealth([])
-                  setDefinition(null)
-                  setDefinitionMissing(null)
+                  closeDetail()
                   void reload()
                 }}
               >
@@ -541,6 +716,84 @@ export default function RunRecordsPage() {
             <p className="runs__rollback-note">
               回退前引擎会自动给"当前状态"另存一份快照，所以这一步做错了还能再退回来。
             </p>
+          </div>
+        )}
+      </Modal>
+
+      {/*
+        T3-b 撤销的二次确认。两个动作都会写用户的文件，所以都要确认；
+        被引擎拒绝时（行漂移、清单外改过）原因留在框里，不关窗不闪 toast——
+        那类信息要读完才知道下一步做什么。
+      */}
+      <Modal
+        open={!!changeAction && !!detail}
+        onOpenChange={(o) => {
+          if (!o && !changeBusy) {
+            setChangeAction(null)
+            setChangeError(null)
+          }
+        }}
+        width={620}
+        okDanger
+        onOk={() => void doChangeAction()}
+        okText={changeAction?.kind === 'revert' ? '确认撤销这一处' : '确认恢复该文件'}
+        cancelText="取消"
+        confirmLoading={changeBusy}
+        title={
+          changeAction?.kind === 'revert'
+            ? `撤销第 ${changeAction.change.seq} 处改动？`
+            : '把该文件恢复到这次运行之前？'
+        }
+      >
+        {detail && changeAction && (
+          <div className="runs__change-confirm">
+            {changeAction.kind === 'revert' ? (
+              <>
+                <p>
+                  文件：<code>{changeAction.change.path}</code>
+                </p>
+                <p>
+                  第 {changeAction.change.seq} 处 · {changeAction.change.tool}
+                  {changeAction.change.op
+                    ? ` · ${CHANGE_OP_LABELS[changeAction.change.op] ?? changeAction.change.op}`
+                    : ''}
+                  {' · 共 '}
+                  {changeAction.change.hunks?.length ?? 0} 块
+                </p>
+                <p className="runs__change-confirm-warn">
+                  引擎会把这一次调用改的 {changeAction.change.hunks?.length ?? 0} 处内容写回改动前，
+                  <b>同一次运行里别处的改动不受影响</b>。
+                  {changeAction.change.created && '这一处新建了该文件，撤销后文件会被删掉而不是留成空文件。'}
+                </p>
+                <p className="runs__rollback-note">
+                  若这个文件在这次改动之后还被改过、或你在引擎之外动过它，引擎会拒绝并说明原因，
+                  不会猜着写。
+                </p>
+              </>
+            ) : (
+              <>
+                <p>
+                  文件：<code>{changeAction.path}</code>
+                </p>
+                <p>
+                  取运行前快照：<code>{detail.snapshotStamp}</code>
+                  {detail.snapshotFiles !== undefined ? `（${detail.snapshotFiles} 个文件）` : ''}
+                </p>
+                <p className="runs__change-confirm-warn">
+                  只覆盖<b>这一个文件</b>，工作区别的东西不动。
+                  快照里没有这个路径 ⇒ 说明它在本次运行开始前并不存在 ⇒ 会删除当前这一份。
+                </p>
+                <p className="runs__rollback-note">
+                  该文件在本次运行里的全部改动会一并标记为已撤销（防止再对同一文件按块撤销）。
+                </p>
+              </>
+            )}
+            {changeError && (
+              <div className="runs__change-error">
+                <b>引擎拒绝执行：</b>
+                {changeError}
+              </div>
+            )}
           </div>
         )}
       </Modal>

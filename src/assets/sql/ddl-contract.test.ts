@@ -334,7 +334,7 @@ describe('DDL 单一事实源（F019 / F020）', () => {
     const version = /SCHEMA_VERSION:\s*(\d+)/.exec(init)?.[1]
     const updater = readFileSync(join(HERE, 'updater.sql'), 'utf8')
     const sections = [...updater.matchAll(/-{5,}\s*v(\d+)/g)].map((m) => Number(m[1]))
-    expect(version, 'init.sql 没有 SCHEMA_VERSION 标记').toBe('48')
+    expect(version, 'init.sql 没有 SCHEMA_VERSION 标记').toBe('49')
     expect(Math.max(...sections), 'updater.sql 末段版本号与 SCHEMA_VERSION 不一致').toBe(
       Number(version),
     )
@@ -461,5 +461,97 @@ describe('DDL 单一事实源（F019 / F020）', () => {
       .prepare('SELECT snapshot_stamp FROM agent_run WHERE run_id = ?')
       .get('r-n') as { snapshot_stamp: string | null }
     expect(none.snapshot_stamp).toBeNull()
+  })
+})
+
+/**
+ * v49（AgentStudio 升级 T3-b 逐块改动台账）：一次工具调用一行，块明细存 JSON。
+ *
+ * 这张表写侧在 Rust（`src-tauri/src/agent/change.rs` 的 sqlx 直写）、读侧在前端 mapper
+ * （`src/core/mapper/agent-change-mapper.ts`），两边列名靠人记。拼错的症状是
+ * 「改动确实发生了，但文件改动区永远空」——tsc 与 cargo 都查不出来，所以这里真执行 SQL。
+ */
+describe('DDL v49（T3-b 逐块改动台账）', () => {
+  it('agent_run_change 建表即就位，写侧与读侧 SQL 同形可执行', () => {
+    const db = buildDb()
+    const cols = (
+      db.prepare('PRAGMA table_info(agent_run_change)').all() as Array<{ name: string }>
+    ).map((c) => c.name)
+    for (const col of [
+      'run_id',
+      'seq',
+      'tool',
+      'path',
+      'op',
+      'added',
+      'removed',
+      'hunks_json',
+      'reverted',
+      'created_at',
+    ]) {
+      expect(cols, `agent_run_change 缺列 ${col}（Rust INSERT 整条失败 → 改动区恒空）`).toContain(col)
+    }
+
+    // 写侧：与 change.rs::insert_change 的列序同形
+    db.exec(
+      `INSERT INTO agent_run_change
+       (run_id, seq, tool, path, op, added, removed, hunks_json, reverted, created_at)
+       VALUES ('r-c',1,'native__edit_file','E:/ws/a.txt','edit',1,1,
+               '{"created":false,"hunks":[{"old_start":1,"old":["b\\n"],"new_start":1,"new":["B\\n"]}]}',0,10)`,
+    )
+    // 读侧：与 agent-change-mapper 同形（按 run 取整轮，按 seq 回看顺序）
+    const rows = db
+      .prepare(
+        `SELECT run_id, seq, tool, path, op, added, removed, hunks_json, reverted
+         FROM agent_run_change WHERE run_id = ? ORDER BY seq`,
+      )
+      .all('r-c') as Array<{ path: string; hunks_json: string; reverted: number }>
+    expect(rows).toHaveLength(1)
+    expect(rows[0].path).toBe('E:/ws/a.txt')
+    expect(rows[0].reverted).toBe(0)
+    // 块是 JSON 文本，撤销按 new_start 定位——所以行内容必须连换行符一起存回来
+    expect(JSON.parse(rows[0].hunks_json).hunks[0]).toEqual({
+      old_start: 1,
+      old: ['b\n'],
+      new_start: 1,
+      new: ['B\n'],
+    })
+
+    // 主键防重：同一 run 的同一 seq 不得落两行（撞号 = 撤销时会撤错一个文件）
+    expect(() =>
+      db.exec(
+        `INSERT INTO agent_run_change (run_id, seq, tool, path, created_at)
+         VALUES ('r-c',1,'native__write_file','E:/ws/b.txt',11)`,
+      ),
+    ).toThrow(/UNIQUE|PRIMARY/)
+  })
+
+  it('三个可空字段各自留 NULL：未知不许压成 0 或空块', () => {
+    const db = buildDb()
+    // 最简一行 = 「这个文件被动过，但没记块」：move / 二进制 / 单侧超 4000 行都走这里
+    db.exec(
+      `INSERT INTO agent_run_change (run_id, seq, tool, path, op, created_at)
+       VALUES ('r-m',1,'native__move_path','E:/ws/old.txt','move',12)`,
+    )
+    const row = db
+      .prepare('SELECT added, removed, hunks_json, reverted FROM agent_run_change WHERE run_id = ?')
+      .get('r-m') as {
+      added: number | null
+      removed: number | null
+      hunks_json: string | null
+      reverted: number
+    }
+    expect(row.added, 'NULL 行数默认成 0 就会显示"改了但一行没动"').toBeNull()
+    expect(row.removed).toBeNull()
+    expect(row.hunks_json, '没有块还给撤销按钮，点下去就是拿空补丁写用户的文件').toBeNull()
+    expect(row.reverted, 'reverted 默认必须是 0（未撤销）；默认 1 会让新改动显示成已撤销').toBe(0)
+  })
+
+  it('v49：updater.sql 建出的改动表与 init.sql 完全一致', () => {
+    const fromInit = buildDb()
+    const fromUpdater = buildUpdaterDb()
+    expect(colsByName(fromUpdater, 'agent_run_change'), 'agent_run_change 两路不同形').toEqual(
+      colsByName(fromInit, 'agent_run_change'),
+    )
   })
 })

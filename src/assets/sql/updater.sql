@@ -828,3 +828,22 @@ CREATE TABLE IF NOT EXISTS agent_run_health
 ALTER TABLE agent_run ADD COLUMN snapshot_stamp TEXT;
 ALTER TABLE agent_run ADD COLUMN snapshot_files INTEGER;
 ALTER TABLE agent_run ADD COLUMN snapshot_bytes INTEGER;
+
+-- ---------- v49：AgentStudio 升级 T3-b——逐块改动台账 ----------
+-- 表定义与 init.sql v49 段同形（ddl-contract.test.ts 按列名集合比对，不看位置）。
+-- 不回填任何数据：v49 之前的运行没有留过「改动前内容」，凭事后补出来的 diff
+-- 只能告诉用户"大概改了这些"，而撤销会照着它真的写文件——猜出来的补丁不能落盘。
+CREATE TABLE IF NOT EXISTS agent_run_change
+(
+    run_id      TEXT    NOT NULL,
+    seq         INTEGER NOT NULL,
+    tool        TEXT    NOT NULL,
+    path        TEXT    NOT NULL,
+    op          TEXT,
+    added       INTEGER,
+    removed     INTEGER,
+    hunks_json  TEXT,
+    reverted    INTEGER NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL,
+    PRIMARY KEY (run_id, seq)
+);

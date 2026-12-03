@@ -2,7 +2,7 @@
 -- Work Duo 本地数据库初始化脚本（DDL 单一事实源）
 -- 当前 schema 版本（台账 S11）：每次 DDL 变更时同步递增（与 updater.sql 末段版本号一致），
 -- SqlService.updateTables 读取此标记作为 user_version 封存目标。
--- SCHEMA_VERSION: 48
+-- SCHEMA_VERSION: 49
 -- 由 InitContext 在「每次启动」时幂等执行：
 --   - CREATE TABLE IF NOT EXISTS：表已存在则跳过，不会重建/丢数据；
 --   - INSERT OR IGNORE：种子已存在则跳过，不会重复插入。
@@ -1130,5 +1130,32 @@ CREATE TABLE IF NOT EXISTS agent_run_health
     summary       TEXT,                            -- 人读一句：结果 + 末段输出摘要
     created_at    INTEGER NOT NULL,
     -- 主键即 (run_id, seq)：按 run_id 前缀查询已经走这个索引，不再另建冗余索引。
+    PRIMARY KEY (run_id, seq)
+);
+
+-- ---------- v49：AgentStudio 升级 T3-b——逐块改动台账 ----------
+-- T3-a 给的是**运行级**还原点（整盘快照），粒度太粗：一次运行改坏 2 个文件、写对 8 个文件时，
+-- 用户只有「全留」和「全丢」两个选项，只能自己逐文件手工恢复。这张表把执行器本来就已经
+-- 读到内存里的「改动前 / 改动后」内容留成逐块明细（写侧 src-tauri/src/agent/change.rs），
+-- 于是能只撤一块、其它块不动。
+--
+-- 覆盖面天生不全，且这是设计如此、不是待补的洞（方案附录 C.1#2）：只有声明了
+-- file_mutating 的工具走这条路，zip 解压/打包、http 下载存盘、产物归档、沙箱脚本写文件、
+-- 插件写文件都没标注；tool_path 一次也只解析一个路径参数（move 因此只记到源端）。
+-- 那些改动由 v48 绑定的整盘快照兜，所以两张表都留着，各管一档粒度——
+-- 「恢复该文件到运行前」走快照，「撤销这一块」走本表。
+CREATE TABLE IF NOT EXISTS agent_run_change
+(
+    run_id      TEXT    NOT NULL,                -- 归属运行（agent_run.run_id）
+    seq         INTEGER NOT NULL,                -- 本轮内递增（工具调用顺序）：撤销前要靠它判断这块之后有没有又动过同一文件
+    tool        TEXT    NOT NULL,                -- 哪个工具改的；拒绝撤销时要能点名「第 5 处是 native__edit_file」
+    path        TEXT    NOT NULL,                -- 绝对路径，已剥 Windows 的 `\\?\` 前缀。它是分组与漂移守卫的 key，不是给人看的原文
+    op          TEXT,                            -- write | edit | replace | delete | move；决定这一块能不能按块撤销
+    added       INTEGER,                         -- NULL = 有一侧读不出文本，连行数都给不出（填 0 会被读成「改了但一行没动」）
+    removed     INTEGER,                         -- 同上
+    hunks_json  TEXT,                            -- {created, hunks:[{old_start,old[],new_start,new[]}]}，行内容含换行符；NULL = 只能整文件恢复
+    reverted    INTEGER NOT NULL DEFAULT 0,      -- 1 = 已撤销。不记的话第二次点会把内容往回写第二遍
+    created_at  INTEGER NOT NULL,
+    -- 主键即 (run_id, seq)：取整轮改动走 run_id 前缀，按文件分组是在这一轮的行里做，不另建冗余索引。
     PRIMARY KEY (run_id, seq)
 );

@@ -227,6 +227,10 @@ pub fn run() {
             // 于是"运行前自动快照"抄了一份却没人能用。
             ws_snapshot::ws_snapshot_list,
             ws_snapshot::ws_snapshot_restore,
+            // T3-b：逐块撤销与"把这个文件恢复到运行前"。整盘回退太粗（改坏 2 个写对 8 个
+            // 时只有全留/全丢两个选项），这两个命令就是给那一屏补的粒度。
+            agent::change::agent_change_revert,
+            agent::change::agent_change_restore_file,
             fs_helper::canonicalize_path,
             fs_helper::migrate_storage_dir,
             logging::get_run_logs,

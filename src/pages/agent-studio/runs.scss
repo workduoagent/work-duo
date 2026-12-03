@@ -341,4 +341,216 @@
     display: flex;
     gap: 10px;
   }
+
+  /* ---------- T3-b 逐块改动 ---------- */
+
+  /* 覆盖面声明：不是脚注，是这一区语义的一部分，所以紧跟标题、不能被折叠掉。 */
+  &__changes-scope {
+    margin: -10px 0 8px;
+    font-size: 11px;
+    line-height: 1.6;
+    color: var(--color-foreground-muted);
+
+    b {
+      color: var(--color-foreground-intense);
+      font-weight: 600;
+    }
+  }
+
+  &__files {
+    margin: 0 0 4px;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  &__file {
+    padding: 8px 10px;
+    border: 1px solid var(--color-border);
+    border-radius: 8px;
+    background: var(--color-background-subtle);
+  }
+
+  &__file-head {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+  }
+
+  /*
+    路径用换行而不是省略号：撤销是要按文件点的动作，看不见全名就没法确认点的是哪个文件。
+    也不用 direction: rtl 截断（反斜杠路径会被 bidi 重排成乱序，见 workspaceTail 注释）。
+  */
+  &__file-path {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 11px;
+    color: var(--color-code-fg);
+    background: var(--color-code-bg);
+    border-radius: var(--radius-sm);
+    padding: 2px 6px;
+    word-break: break-all;
+  }
+
+  &__file-nums {
+    flex-shrink: 0;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    color: var(--color-foreground-muted);
+  }
+
+  &__changes {
+    margin: 8px 0 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  &__change {
+    border-left: 2px solid var(--color-border-strong, var(--color-border));
+    padding-left: 8px;
+
+    /* 已撤销的行留在清单里（不是删掉）：清单要能回答"这轮撤销过什么"。 */
+    &.is-reverted {
+      opacity: 0.6;
+
+      .runs__change-who {
+        text-decoration: line-through;
+      }
+    }
+  }
+
+  &__change-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  &__change-who {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--color-foreground-intense);
+  }
+
+  &__change-nums {
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    color: var(--color-foreground-muted);
+  }
+
+  /* 不能按块撤销的原因直接写在行上，不给一个点了没反应的按钮。 */
+  &__change-note {
+    margin: 2px 0 0;
+    font-size: 11px;
+    line-height: 1.6;
+    color: var(--color-foreground-muted);
+  }
+
+  &__hunk {
+    margin: 4px 0 0;
+    font-size: 11px;
+
+    summary {
+      cursor: pointer;
+      color: var(--color-foreground-muted);
+      list-style: none;
+
+      &::-webkit-details-marker {
+        display: none;
+      }
+
+      &::before {
+        content: '▸ ';
+        color: var(--color-foreground-muted);
+      }
+    }
+
+    &[open] > summary::before {
+      content: '▾ ';
+    }
+  }
+
+  &__hunk-body {
+    margin-top: 4px;
+    border-radius: var(--radius-sm);
+    overflow: hidden;
+    font-family: var(--font-mono, ui-monospace, monospace);
+  }
+
+  &__hunk-line {
+    display: flex;
+    gap: 6px;
+    padding: 1px 6px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+
+    &.is-del {
+      color: var(--color-danger);
+      background: var(--color-danger-bg);
+    }
+
+    &.is-add {
+      color: var(--color-success);
+      background: var(--color-success-bg);
+    }
+  }
+
+  &__hunk-sign {
+    flex-shrink: 0;
+    user-select: none;
+    font-weight: 700;
+  }
+
+  &__hunk-text {
+    min-width: 0;
+  }
+
+  &__change-confirm {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    font-size: 13px;
+    line-height: 1.6;
+
+    code {
+      font-size: 12px;
+      color: var(--color-code-fg);
+      background: var(--color-code-bg);
+      border-radius: var(--radius-sm);
+      padding: 1px 5px;
+      word-break: break-all;
+    }
+  }
+
+  &__change-confirm-warn {
+    margin: 0;
+
+    b {
+      color: var(--color-danger);
+      font-weight: 600;
+    }
+  }
+
+  /* 引擎的拒绝理由要读完才知道下一步做什么，所以占满一块、不靠 toast 一闪而过。 */
+  &__change-error {
+    margin-top: 4px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--color-danger);
+    background: var(--color-danger-bg);
+    font-size: 12px;
+    line-height: 1.6;
+    color: var(--color-foreground-intense);
+
+    b {
+      display: block;
+      margin-bottom: 2px;
+      color: var(--color-danger);
+    }
+  }
 }

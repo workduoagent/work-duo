@@ -28,6 +28,8 @@
 //!  3. 沙箱执行（Python）复用 `mamba_manager` 的 micromamba sidecar，不新建运行时。
 
 pub mod artifact;
+/// 逐块改动台账（T3-b）：执行器每次文件改动落一行，支持按块撤销与整文件恢复。
+pub mod change;
 pub mod commands;
 pub mod definition;
 pub mod delivery;

@@ -64,3 +64,33 @@ export function endedReasonLabel(reason: string | undefined): string {
   if (!reason) return '—'
   return ENDED_REASON_LABELS[reason] ?? reason
 }
+
+/**
+ * 文件变更类工具的操作动词 → 中文（`agent_run_change.op`，与 Rust `ToolBehavior.op` 同源）。
+ * 未命中时原样显示——与 `ENDED_REASON_LABELS` 同一口径：宁可露一个裸码，
+ * 也不兜一个「改动」把"到底是移动还是删除"这件事吃掉（这两者的撤销方式根本不同）。
+ */
+export const CHANGE_OP_LABELS: Record<string, string> = {
+  write: '写入',
+  edit: '编辑',
+  replace: '批量替换',
+  delete: '删除',
+  move: '移动/重命名',
+}
+
+/**
+ * 一块改动的一句话说明（T3-b）。
+ *
+ * 行号分「改前 / 改后」两套是因为撤销按**改后**行号定位，而块与块之间会互相挪行——
+ * 只报一个数字，用户按它去当前文件里找会找不到（前面那块的行数差已经把它推走了）。
+ */
+export function hunkLabel(h: {
+  oldStart: number
+  old: string[]
+  newStart: number
+  new: string[]
+}): string {
+  if (h.old.length === 0) return `新增 ${h.new.length} 行（改后第 ${h.newStart + 1} 行起）`
+  if (h.new.length === 0) return `删除 ${h.old.length} 行（改前第 ${h.oldStart + 1} 行起）`
+  return `替换 ${h.old.length} 行为 ${h.new.length} 行（改前第 ${h.oldStart + 1} 行起）`
+}

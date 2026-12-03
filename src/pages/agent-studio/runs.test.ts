@@ -1,13 +1,15 @@
 import { describe, expect, it } from 'vitest'
-import { readFileSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
+  CHANGE_OP_LABELS,
   ENDED_REASON_LABELS,
   PIN_KIND_LABELS,
   STATUS_META,
   STATUS_ORDER,
   endedReasonLabel,
+  hunkLabel,
 } from './runs-meta'
 import { routeToTopKey } from '@/components/layout/TopBar'
 import { agentRunsPath } from '@/core/router/paths'
@@ -87,5 +89,50 @@ describe('运行记录状态口径', () => {
 describe('运行记录的路由归属', () => {
   it('顶栏高亮落在「智能体」而不是别项', () => {
     expect(routeToTopKey(agentRunsPath)).toBe('agent')
+  })
+})
+
+/**
+ * T3-b 文件改动区的两条口径。
+ *
+ * op 标签清单**从 Rust 源里抠**（扫所有声明 `file_mutating: true` 的 ToolBehavior），
+ * 不手抄五个名字：手抄的那份永远绿，等新加一个文件变更工具带着新 op 上来，
+ * 页面才显示出一个裸码——而那正是用户判断「这块能不能撤」要读的那两个字。
+ */
+describe('逐块改动台账的展示口径', () => {
+  it('每个文件变更类工具的 op 都有中文标签（清单取自 Rust 源，不靠手抄）', () => {
+    const here = dirname(fileURLToPath(import.meta.url))
+    const engineDir = join(here, '../../../src-tauri/src/agent/engine')
+    const ops = new Set<string>()
+    for (const rel of readdirSync(engineDir, { recursive: true, encoding: 'utf8' })) {
+      if (!rel.endsWith('.rs')) continue
+      const src = readFileSync(join(engineDir, rel), 'utf8')
+      for (const block of [...src.matchAll(/ToolBehavior\s*\{([\s\S]*?)\}/g)].map((m) => m[1])) {
+        if (!/file_mutating:\s*true/.test(block)) continue
+        const op = /op:\s*Some\("([^"]+)"\)/.exec(block)?.[1]
+        if (op) ops.add(op)
+      }
+    }
+    // 抠空了就是解析崩了（Rust 侧改了写法），必须变红而不是"零个 op 全部通过"
+    expect(ops.size, '没能从 Rust 源里解析出任何文件变更工具的 op').toBeGreaterThanOrEqual(4)
+    for (const op of ops) {
+      expect(CHANGE_OP_LABELS[op], `op ${op} 缺中文标签（文件改动区会显示裸码）`).toBeTruthy()
+    }
+  })
+
+  /**
+   * 撤销按「改后行号」定位，块与块之间又会互相挪行，所以标签必须把
+   * 「这个行号是改前还是改后」写出来——只给一个数字，用户拿去当前文件里对是找不到的。
+   */
+  it('三类块各说各的行号口径', () => {
+    expect(hunkLabel({ oldStart: 0, old: [], newStart: 0, new: ['a\n', 'b\n'] })).toBe(
+      '新增 2 行（改后第 1 行起）',
+    )
+    expect(hunkLabel({ oldStart: 2, old: ['x\n'], newStart: 2, new: [] })).toBe(
+      '删除 1 行（改前第 3 行起）',
+    )
+    expect(hunkLabel({ oldStart: 1, old: ['b\n'], newStart: 1, new: ['B\n', 'C\n'] })).toBe(
+      '替换 1 行为 2 行（改前第 2 行起）',
+    )
   })
 })
