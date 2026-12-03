@@ -1138,3 +1138,78 @@ schema 46 → **47**。
 
 T3 逐块 diff 接受/拒绝 + 运行前快照 + 一键回退（6 人日）。T2 之后才做 T3 是有道理的：
 回退的目标状态得先能判定"回到之前是不是更好"，那正是活体检查给的。
+
+---
+
+## 附录 C：T3「可交付与可回退」施工图（已按实况重估，供冷接手；行号基准 = 提交 `c6bafb4`）
+
+> **先读这一句**：T3 原估 6 人日的前提是"从零建快照与 diff"。回源码核实后，
+> **快照与回退的 Rust 已经写完并每次运行都在跑，改动前后的文件内容也已经在执行器里抓到了
+> 只是算完行数就丢掉**。所以 T3 的真实工作是**绑定 + 入口 + 保留证据**，不是新机制。
+
+### C.0 已存在的东西（别重造，也别说"没做"）
+
+| 已有 | 位置 | 现状 |
+|---|---|---|
+| 整工作区递归快照 | `src-tauri/src/ws_snapshot.rs:36-62`，`pipeline.rs:289` 每次带 workspace 的运行开头调一次 | **在用**。排除 `.wd_mem`/`node_modules`/`__pycache__` 等，上限 5 份/角色、2000 文件；落 `app_data_dir/ws-snapshots/<agentId>/<stamp>/` |
+| 回退 + 列快照 | `ws_snapshot.rs:131-163` / `:95` | 只有 MCP 能用（`mcp_server.rs:882/894`）。**`lib.rs` 的 `generate_handler!` 里一个命令都没注册，前端零调用** ⇒ "一键回退"是 UI/IPC 缺口，不是机制缺口 |
+| 每次工具调用前后的文件内容 | `tool_round.rs:793-800`（before）/ `:834-837`（after） | **抓了，算完行数就扔**（`diff_line_counts` `tool_round.rs:103-130` 做完整 LCS 却只返回 `(added, removed)`）。逐块 diff 的数据源已经在这个点上了 |
+| 每步耗时 | `ToolStep.duration_ms` 随事件流进 `agent_run_trace.events_json` | 已落库，只是没有读侧聚合 |
+| 每次 LLM 调用的 token | `agent-llm-usage` 事件带 `promptTokens/completionTokens`，也在 `events_json` 里 | 有，但**不能按 SQL 查**，且没有任何按步骤/调用的聚合视图 |
+
+### C.1 三个必须说出来的洞（不是待办，是已存在的问题）
+
+1. **快照↔运行没有绑定**：快照目录只按 `(agent_id, 时间戳)` 命名，`agent_run` 里没有 stamp，
+   所以"回退到那次运行之前"目前只能靠人猜时间戳。MCP 的 `agent_snapshot_rollback` 还要调用方
+   自己传 workspace 路径。**T3-a 的第一件事就是把这个绑定补上。**
+2. **改动覆盖面不全**：执行器只对 `beh.file_mutating` 的工具抓 before/after，而
+   `zip_extract`(`fs.rs:219`)、`zip_create`(`:414`)、`http_request` 的 save_path(`net.rs:305`)、
+   `native__archive_artifact`(`memory.rs:454`)、沙箱脚本注入(`exec.rs:63/279/511`)、插件写文件
+   （`plugin_runner.rs:734/756/762`）**都没标 `file_mutating`**；且 `tool_path`(`tool_round.rs:88-90`)
+   一次只解析一个路径参数（`move_path` 的目标端等被漏）。
+   ⇒ 整盘快照能兜住这些（它在 run 开头抄全树），但**逐块 diff 兜不住**。这条要如实写进 UI 文案，
+   不能让用户以为"改动清单是全的"。
+3. **`ArtifactCanvas.tsx` 是死代码**：0 个引用方（只有 `chat.scss:3841` 一句注释提到）。
+   方案 §2 决定性证据第 1 条把它算进"前端已有产物面板 526 行"——**那 526 行没挂在任何路由上**。
+   活着的画布是 `session/RunDagCanvas.tsx`。这条要回改 §2，别再用它论证"UI 已经在演一个后端不存在的对象"
+   里那个"产物面板"（其余三个面板的论据不受影响）。
+
+### C.2 施工面（按提交切，每步独立过门禁）
+
+**T3-a 快照绑定 + 一键回退（≈1.5 人日，先做，收益最直接）**
+1. schema v48：`agent_run` 加 `snapshot_stamp TEXT`、`snapshot_files INTEGER`、`snapshot_bytes INTEGER`
+   （只加列，不动既有语义）。存量行留 NULL = "那次运行没有可回退快照"，不回填（猜不出来就别装）。
+2. `ws_snapshot::snapshot_workspace` 返回 stamp 后，经 `run.rs` 写回该 run 行。
+   注意 `pipeline.rs:289` 拿得到 run_id（`events::current_run_id()`），别把参数一路往下传。
+3. `lib.rs` 注册两个命令：`ws_snapshot_list(agent_id)`、`ws_snapshot_restore(agent_id, stamp, workspace)`；
+   回退前它自己会再抄一份当前状态（`ws_snapshot.rs:142` 已有这个行为，别重复实现）。
+4. 前端：运行记录抽屉加「回退到这次运行之前」——**危险动作必须二次确认**，
+   确认框里要写清"会覆盖整个工作区当前内容（不含 `.wd_mem`）"，并显示这份快照有多少文件/字节。
+   回退后把结果（成功/失败/恢复文件数）写进日志与提示，**不留"点了没反应"**。
+5. 判据（真机）：改一个文件 → 回退 → 文件内容逐字回到运行前；快照不存在的运行显示"无快照"而不是灰按钮。
+
+**T3-b 逐块 diff 与撤销（≈3 人日）**
+1. `diff_line_counts` 扩成 `diff_hunks(before, after) -> Vec<Hunk>`（同一段 LCS DP，别写第二份算法），
+   `Hunk { file, old_start, old_lines, new_start, new_lines, body }`。
+2. 新表 `agent_run_change(run_id, seq, tool, path, op, added, removed, hunks_json, reverted INTEGER, created_at)`；
+   在 `tool_round.rs` 现有 before/after 那个点上落一行（**已经在那儿读文件了，不再新增一次 IO**）。
+3. 撤销的语义要说清楚（这是最容易把用户文件弄坏的地方）：
+   - 粒度是"某次工具调用产生的块"，不是 git 那种任意 hunk 挑选；
+   - **同一文件后续又被改过时，撤销前面的块必须拒绝并说明原因**（行号已经漂移，硬套会写坏文件），
+     提供"整文件恢复到第一次改动前"作为退路（数据来自 T3-a 的整盘快照）；
+   - 撤销动作本身也要记账（`reverted=1` + 日志），不然第二次点会重复写。
+4. UI：抽屉里「文件改动」区，按文件分组 → 每块折叠显示 ± 行 → 「撤销这一块」/「恢复整个文件」。
+   文案要如实标注覆盖面（C.1#2：zip/插件/沙箱写入不在逐块清单里，但整盘快照兜得住）。
+5. 判据（真机）：让它改 3 个文件共 4 块 → 撤销其中 1 块 → 该文件回到改动前而其它两块不动；
+   再撤销一块**已被后续改动覆盖的** → 必须被拒并给出原因。
+
+**T3-c 成本与耗时归因（≈1 人日，纯读侧）**
+1. 从 `agent_run_trace.events_json` 聚合：按步骤汇总 `duration_ms` 与 `agent-llm-usage` 的 token，
+   抽屉里显示"哪一步烧了多少"。数据已在，只是没人算——**不要为此新增写路径**。
+2. 判据：一条 3 步运行的各步 token 之和 ≈ `agent_run.prompt_tokens`（对不上就是聚合口径错了）。
+
+### C.3 明确不做
+
+不做 git 集成（全仓 `Command::new("git")` 为 0，接入 git 是另一个工程，且会把回退语义变成"提交历史"）；
+不做跨运行的增量快照链（5 份/角色的全量副本已经够用，做去重链要引内容寻址）；
+不做"撤销栈"式多次回退（一次运行一个还原点）；不给未标 `file_mutating` 的写入补 diff（先改标注，那是 B.1 的活）。
