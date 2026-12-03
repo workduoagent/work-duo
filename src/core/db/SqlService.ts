@@ -158,6 +158,13 @@ export const updateTables = async (db: Database): Promise<void> => {
         console.warn(`[SqlService] 字段已存在，安全跳过: ${sql.substring(0, 50)}…`)
       } else if (errMsg.includes('already exists') && !errMsg.includes('duplicate column')) {
         console.warn(`[SqlService] 表/索引已存在，安全跳过: ${sql.substring(0, 50)}…`)
+      } else if (errMsg.includes('no such column') && /drop\s+column/i.test(sql)) {
+        // 删列的幂等路径（v45 起需要）：封版键里含 updater.sql 的内容指纹，所以**以后任何人
+        // 再动这份文件都会让整份重放一次**，届时列已经没了。不认这条就会永久 failed>0，
+        // 版本号封不上，每次启动重放并刷错。
+        // 范围刻意收窄到「语句本身是 DROP COLUMN」：别处的 no such column 仍然算失败，
+        // 那才是真的写错了列名。
+        console.warn(`[SqlService] 列已删除，安全跳过: ${sql.substring(0, 50)}…`)
       } else {
         // 其他错误暴露但不中断后续语句（避免一条坏 SQL 卡死整个启动）；
         // failed > 0 时不封版本号，下次启动重放重试。

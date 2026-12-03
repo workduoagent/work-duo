@@ -2,7 +2,7 @@
 -- Work Duo 本地数据库初始化脚本（DDL 单一事实源）
 -- 当前 schema 版本（台账 S11）：每次 DDL 变更时同步递增（与 updater.sql 末段版本号一致），
 -- SqlService.updateTables 读取此标记作为 user_version 封存目标。
--- SCHEMA_VERSION: 44
+-- SCHEMA_VERSION: 45
 -- 由 InitContext 在「每次启动」时幂等执行：
 --   - CREATE TABLE IF NOT EXISTS：表已存在则跳过，不会重建/丢数据；
 --   - INSERT OR IGNORE：种子已存在则跳过，不会重复插入。
@@ -862,7 +862,8 @@ CREATE TABLE IF NOT EXISTS server_host
     sudo_mode           TEXT    NOT NULL DEFAULT 'none',       -- none | sudo_cmd | sudo_full
     sudo_user           TEXT    NOT NULL DEFAULT 'root',
     host_auto_mode      TEXT    NOT NULL DEFAULT 'strict',     -- strict | balanced | auto
-    allow_grant_memory  INTEGER NOT NULL DEFAULT 0,            -- false=永远只允许单次批准
+    -- allow_grant_memory 已于 v45 删除：它过去挂在服务器中心一个写着「L1 免弹」的开关上，
+    -- 而全链路没有任何分支读它（假的安全控制）。UI、绑定、审批元数据里的引用一并撤掉。
     l3_policy           TEXT    NOT NULL DEFAULT 'single_shot',-- reject | single_shot
     grant_bind_as_user  INTEGER NOT NULL DEFAULT 1,            -- grant 精确匹配 as_user
     tags                TEXT,                                  -- JSON 数组

@@ -756,3 +756,13 @@ CREATE INDEX IF NOT EXISTS idx_agent_run_asset_pin_ref ON agent_run_asset_pin (k
 -- 两条语句都幂等：新库从 init.sql 已有该列，此处走 duplicate column 安全跳过。
 ALTER TABLE agent_info ADD COLUMN run_mode TEXT NOT NULL DEFAULT 'controlled';
 UPDATE agent_info SET run_mode = 'workspace_auto' WHERE auto_tool_exec_mode = 1;
+
+-- ---------- v45：删除死列 server_host.allow_grant_memory ----------
+-- 该列对应的 UI 开关写着「本任务内记住（L1 免弹）」，但全链路没有任何分支读它：
+-- DB -> HostBinding -> HostApprovalMeta -> 前端 hostMeta 类型，一路只是搬运。
+-- 承诺了一个不存在的行为，比死代码更该清。代码侧引用已在 986aec1 撤掉。
+-- 前置核查：SQLite 3.50.4 支持 DROP COLUMN（3.35+）；该列上无索引、无触发器、无视图，
+-- server_host 仅有的索引是主键 autoindex 与 idx_server_host_updated(updated_at)。
+-- 幂等靠 SqlService 新增的「语句是 DROP COLUMN 且报 no such column 则安全跳过」分支：
+-- 封版键含 updater.sql 内容指纹，以后任何人再改这份文件都会让整份重放一次，届时列已不在。
+ALTER TABLE server_host DROP COLUMN allow_grant_memory;
