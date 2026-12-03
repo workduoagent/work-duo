@@ -131,5 +131,10 @@ grep 到；④ 枚举取值与 `run.rs` 常量表一致；⑤ 违例逐条给 fi
 - 取证期间改 `.rs` 会触发重编译并打断在跑的 run（后果：台账被启动清扫收敛成 `blocked/orphaned`）。
 - 探外部连通性要用被验工具本身（`git ls-remote`），别用 `curl https://github.com`——
   上一会话被 curl 选中坏 IPv6 路由误导，得出"直连不通"的错误结论并据此建议改 git 配置。
+- **推送不通时用他的本地 VPN 代理 `127.0.0.1:7897`**（常开工具，2026-12-03 他明确授权）：
+  `HTTPS_PROXY=http://127.0.0.1:7897 HTTP_PROXY=http://127.0.0.1:7897 git push`。
+  **只按命令带环境变量，不要写进 git config**（他的约束：配置改动只准仓库级、不许全局；
+  且我的硬约束不允许改 git 配置）。当天实况：直连时好时坏，同一条 `git ls-remote`
+  上午成功、下午报 `Failed to connect to port 443`，走代理立刻成功。
 - 等待型 Monitor 只在终态出一行；`until` 的条件列表若以 `sleep` 结尾，只看最后一条退出码，循环会立刻退出。
 - 迁移只在启动时跑；`user_version` 封上了才说明零语句报错。
