@@ -211,8 +211,6 @@ pub async fn run_pipeline(
     // P2-3 模式感知恢复：无人值守模式（schedule/api）下，子任务恢复等待超时后自动取消整条流水线，
     // 防止无人值守死锁；手动模式（manual）恒为 false，恢复等待保持永久阻塞（行为完全不变）。
     unattended: bool,
-    // 15007 边审批策略授权集（主 Agent 传入；小分队等无授权集场景传 None → 策略不适用，维持旧行为）。
-    grants: Option<&crate::agent::engine::policy::ApprovalGrants>,
     // S2（§4.11）InjectMailbox 安全点钩子：小分队成员执行时由编排器传入——每个工具轮边界
     // 调用一次，返回要注入的 user 消息文本（已含稳定指令包装）；单 Agent 路径传 None 行为不变。
     inject_hook: Option<&InjectHook>,
@@ -347,7 +345,6 @@ pub async fn run_pipeline(
                 tc.guidance.clone(),
                 &background,
                 &session_tool_outputs,
-                grants,
                 inject_hook,
             )
         });
@@ -974,8 +971,7 @@ async fn run_subtask(
     // 跨步骤累积运行类工具结构化结果（会话级，见 run_pipeline）。校验 `command_succeeded` / `stdout_contains` 时，
     // 与当前步骤自身结果合并传入校验器，使更早步骤已跑出的测试通过证据（退出码/输出）可被后续步骤复用。
     session_tool_outputs: &Arc<Mutex<Vec<RunOutcome>>>,
-    // 15007 边审批策略授权集（None=策略不适用，如小分队）。
-    grants: Option<&crate::agent::engine::policy::ApprovalGrants>,
+
     // S2（§4.11）InjectMailbox 安全点钩子（见 run_pipeline 注释）。
     inject_hook: Option<&InjectHook>,
 ) -> (SubTaskOutput, (u64, u64)) {
@@ -1746,7 +1742,6 @@ async fn run_subtask(
             ctx,
             approval,
             cfg,
-            grants,
             &mut messages,
             &outcome,
             task.step,

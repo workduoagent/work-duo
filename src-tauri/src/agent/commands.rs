@@ -848,8 +848,9 @@ pub async fn submit_approval_decision(
         Ok(t) => t,
         Err(_) => return Ok(false),
     };
-    // 15007：「本任务内记住」勾选 → 把策略授权 key 写入 grants（同信号后续操作放行）。
-    // 仅 approve/takeover 生效；skip 意味着拒绝，不该记住。
+    // 「本任务内记住」勾选如今**只对 host 域生效**（写 host_grant 独立表）。
+    // 本地域那套任务级授权集已在 M1-3③ 第 4 步撤销：本地卡的 grant_key 恒为 None，
+    // 走到这里也不会有非 host: 的 key。仅 approve/takeover 生效；skip 意味着拒绝，不该记住。
     if decision.remember && decision.decision != "skip" {
         if let Some(key) = &decision.grant_key {
             if key.starts_with("host:") {
@@ -865,8 +866,6 @@ pub async fn submit_approval_decision(
                         }
                     }
                 }
-            } else {
-                task.approval_grants.grant(key);
             }
         }
     }

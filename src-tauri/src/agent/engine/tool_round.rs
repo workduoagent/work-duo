@@ -42,7 +42,7 @@ pub(crate) struct ToolRoundStats {
     pub last_failed_command: Option<String>,
     /// 本轮是否有工具的目标命中受保护位置（`.env` / CI 配置 / lockfile / 系统目录）或越出
     /// 工作区根。这是恢复面板 A/B 分档的**事实来源**：取代过去扫失败文本关键词的做法。
-    /// 与"有没有真的拦住"无关——升档命中后被 grants 免打扰也算命中，动过的就是危险位置。
+    /// 与"这一步最后有没有真被执行"无关——升档命中过就算，动过的就是危险位置。
     pub risk_target: bool,
     /// 本轮文件变更类工具实际触碰过的路径（write/edit/delete/move 的 path 去重），
     /// 供 `run_subtask` 聚合为 `SubTaskOutput.changed_files`，驱动接管面板「已改文件」区（2b-2）。
@@ -183,7 +183,6 @@ pub(crate) async fn run_tool_calls_round(
     ctx: &ToolContext,
     approval: &ApprovalManager,
     cfg: &AgentRuntimeConfig,
-    grants: Option<&crate::agent::engine::policy::ApprovalGrants>,
     messages: &mut Vec<Value>,
     outcome: &StreamOutcome,
     // 当前子任务步骤序号：用于把工具调用精确归属到对应步骤卡片（前端按 step 展示工具调用列表）。
@@ -289,11 +288,10 @@ pub(crate) async fn run_tool_calls_round(
         }
         // 真机教训（2026-09-17 首轮验收）：write_file 属静态敏感工具，若只在「静态未拦」时才
         // 评估目标，受控档写 .env / .github/workflows 会静默通过。现在升档对**一切**有边映射的
-        // 工具评估，且不再要求存在授权集——小分队等 grants=None 的场景过去直接跳过整段，
-        // 正是那个盲区。
+        // 工具评估，且不再要求存在授权集——过去"没有授权集就整段跳过位置判定"，
+        // 小分队场景正是那个盲区。
         // 插件 custom__* 无边映射，天然不参与位置判定（恒审批语义保留）。
-        let mut policy_approval: Option<(String, String)> = None; // (命中原因, grant_key)
-        let mut policy_granted = false; // grants 命中：本信号已授权，执行期不再打扰
+        let mut policy_approval: Option<String> = None; // 命中原因（审批卡 reason）
         // host__* 已走 HostAuthz（上方分流），跳过本地位置判定与本地审批分支。
         if host_denied.is_none()
             && host_approval_req.is_none()
@@ -307,19 +305,14 @@ pub(crate) async fn run_tool_calls_round(
                 &args,
                 cfg.workspace.as_deref(),
             ) {
-                // 目标落在危险位置是**现场事实**，与后面有没有真的拦住（grants 免打扰）无关。
+                // 目标落在危险位置是**现场事实**，与这一步最后有没有真被执行无关——
+                // 恢复面板的分档要用它，所以先记再判。
                 risk_target = true;
-                if grants
-                    .map(|g| g.contains(&esc.grant_key))
-                    .unwrap_or(false)
-                {
-                    // 闸 1：计划批准过的信号执行期不再打扰（旧语义，M1-3③ 第 4 步撤销）
-                    policy_granted = true;
-                } else {
-                    tracing::info!("[agent] tool_round: 现场升档（弹审批）：{}", esc.reason);
-                    gate = crate::agent::hitl::gate::Gate::Ask(esc.reason.clone());
-                    policy_approval = Some((esc.reason, esc.grant_key));
-                }
+                // 过去这里还有一层"命中信号但已在本任务内记住授权 → 免打扰放行"，
+                // 那个键是信号粒度、不含参数，等于按名字放过整类操作，已撤销。
+                tracing::info!("[agent] tool_round: 现场升档（弹审批）：{}", esc.reason);
+                gate = crate::agent::hitl::gate::Gate::Ask(esc.reason.clone());
+                policy_approval = Some(esc.reason);
             }
         }
         let sensitive = matches!(gate, crate::agent::hitl::gate::Gate::Ask(_)) || host_sensitive;
@@ -490,8 +483,9 @@ pub(crate) async fn run_tool_calls_round(
             }
         }
 
-        if let Some((reason, grant_key)) = policy_approval {
-            // 策略命中（非 never 模式）：硬门禁审批——无视 auto_tool_exec_mode，危险操作必须过目。
+        if let Some(reason) = policy_approval {
+            // 现场升档命中：硬门禁审批。要不要问只由"模式 × 档位 × 目标位置"决定，
+            // 不再看任何全局布尔，也不再看本任务内记过的授权。
             let approval_id = format!("ap-{}-{}", cfg.agent_id, step_id);
             let req = ApprovalRequest {
                 approval_id: approval_id.clone(),
@@ -501,7 +495,9 @@ pub(crate) async fn run_tool_calls_round(
                 kind: detect_kind(&tool_name, &args),
                 hint: Some("该操作命中敏感路径特征。拒绝可填写原因引导纠偏。".into()),
                 reason: Some(reason),
-                grant_key: Some(grant_key.clone()),
+                // 本地域不再有"记住这条授权"这回事：grant_key 恒空，前端的记住勾选
+                // 随之为空。host 域用自己的授权表，走另一条分支。
+                grant_key: None,
                 domain: None,
                 host_meta: None,
                 run_id: cfg.round_id.clone(),
@@ -540,8 +536,6 @@ pub(crate) async fn run_tool_calls_round(
                 approval_id, approval_outcome,
             );
             match &approval_outcome {
-                // grants 写入统一由 submit_approval_decision 按「记住」勾选处理（skip 不记）；
-                // 此处不再无条件写，避免勾选被架空（取消勾选后同信号仍应再次询问）。
                 ApprovalOutcome::Approve => {}
                 ApprovalOutcome::Takeover(g) => {
                     takeover_guidance = Some(g.clone());
@@ -593,7 +587,7 @@ pub(crate) async fn run_tool_calls_round(
                     break;
                 }
             }
-        } else if sensitive && !policy_granted && host_denied.is_none() && host_approval_req.is_none() {
+        } else if sensitive && host_denied.is_none() && host_approval_req.is_none() {
             // M1-2：这里**不再看 auto_tool_exec_mode**——要不要问已经由"模式 × 档位"决定，
             // 再叠一个全局布尔就是"六个默认值都向着不打断"里的一个。
             // 旧布尔为 1 的角色已由 schema v43 回填成 workspace_auto，语义不丢。

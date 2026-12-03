@@ -119,12 +119,13 @@ pub fn decide(mode: RunMode, effect: ToolEffect, tool: &str) -> Gate {
     }
 }
 
-/// 升档结果。`grant_key` 只为过渡期保留：闸 1 的计划授权仍按信号粒度免打扰，
-/// 该机制在 M1-3③ 第 4 步撤销，届时本结构只剩 `reason`。
+/// 升档结果：只带判定理由。
+///
+/// 这里曾有第二个字段 `grant_key`，用来查本地授权集（"批准过一次同信号就不再问"）。
+/// 那套集已在 M1-3③ 第 4 步撤销——它的键是信号粒度、不含参数，等于按名字放行整类操作。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Escalation {
     pub reason: String,
-    pub grant_key: String,
 }
 
 /// 参数级升档：矩阵判成放行、但**现场**落在危险位置时，把 `Execute` 改判成要点头。
@@ -132,7 +133,8 @@ pub struct Escalation {
 /// 判据是"路径归一化之后落在哪"，不是"文本里有没有危险词"：
 ///  ① 目标越出 workspace 根；② 命中受保护路径集合（凭据 / CI 配置 / lockfile / 系统目录）。
 /// 取参与信号表都复用 `engine::policy`（`edge_targets` + `RISKY_SIGNALS`），
-/// 不另造第三套匹配；差别在于本函数**不看 grants、也不看「计划审批」三档开关**。
+/// 不另造第三套匹配。本函数**不看任何授权集**，也不看「步骤失败时」那一档开关：
+/// 命中就是命中，问不问只由模式与位置决定。
 ///
 /// `full_access` 恒不升档：那一档对用户的承诺是「全放行、只逐条留痕」，在这里偷偷
 /// 弹卡等于说谎。要挡这类现场就去掉那一档，而不是给它加例外。
@@ -154,7 +156,6 @@ pub fn escalate(
             "{tool} 的目标 {} 命中受保护信号 [{}:{}]。模式「{}」按能力放行这一档的动作，但这一次要你点头",
             hit.target, hit.category, hit.pattern, mode.label()
         ),
-        grant_key: hit.grant_key(),
     })
 }
 
@@ -242,7 +243,8 @@ mod tests {
         let e = esc(RunMode::Controlled, Some(EdgeOp::Wrote), json!({"path": ".env", "content": "A=1"}))
             .expect("受控档写 .env 必须升档");
         assert!(e.reason.contains(".env") && e.reason.contains("受控执行"), "{}", e.reason);
-        assert_eq!(e.grant_key, "credential:.env");
+        // 原因要点名命中的是哪条信号，否则卡片上只说"危险"，用户没法判断。
+        assert!(e.reason.contains("[credential:.env]"), "{}", e.reason);
     }
 
     #[test]

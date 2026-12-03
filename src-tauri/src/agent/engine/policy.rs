@@ -17,15 +17,10 @@
 //! 层级：静态 RequireApproval（插件/http_request 恒审批）优先于本策略；策略不重复评静态已拦项。
 
 use serde_json::Value;
-use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Mutex;
 
 /// 策略总开关（异常时一行改 false 即回退到既有门禁行为）。
 pub const POLICY_ENABLED: bool = true;
-
-/// 执行期「本任务内记住」等授权的持有上限（防无限增长；任务级生命周期）。
-const GRANTS_MAX: usize = 64;
 
 /// 危险信号表（跨项目普适，小写包含匹配）。
 ///
@@ -145,12 +140,6 @@ pub struct PolicyHit {
     pub target: String,
 }
 
-impl PolicyHit {
-    /// grants / 计划授权使用的 key：信号粒度（同信号不同操作共享授权）。
-    pub fn grant_key(&self) -> String {
-        format!("{}:{}", self.category, self.pattern)
-    }
-}
 
 /// 目标是否在工作空间之外。相对路径视为工作空间内（执行器 PathGuard 仍会强制拦截）。
 fn is_outside_workspace(target: &str, workspace: Option<&str>) -> bool {
@@ -261,37 +250,10 @@ pub fn evaluate_plan(plan: &crate::agent::types::PlanDAG) -> Vec<PlanSensitiveOp
     out
 }
 
-/// 「本任务内记住」授权集合（信号粒度：命中同 category+pattern 的后续操作放行）。
-/// 任务级生命周期：run_task 启动重置、结束随进程态自然废弃。
-#[derive(Default)]
-pub struct ApprovalGrants {
-    inner: Mutex<HashSet<String>>,
-}
-
-impl ApprovalGrants {
-    pub fn new() -> Self {
-        Self {
-            inner: Mutex::new(HashSet::new()),
-        }
-    }
-
-    /// 写入授权（计划批准批量写入 / 「记住」单条写入）。超上限丢弃最旧语义由容量兜底。
-    pub fn grant(&self, key: &str) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.len() >= GRANTS_MAX {
-            return;
-        }
-        g.insert(key.to_string());
-    }
-
-    pub fn contains(&self, key: &str) -> bool {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).contains(key)
-    }
-
-    pub fn reset(&self) {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    }
-}
+// 「本任务内记住」的授权集合（ApprovalGrants，信号粒度）已在 M1-3③ 第 4 步整体撤销：
+// 键形如 `credential:.env`，既不含具体路径也不含操作，批准一次等于按名字放过整类操作；
+// 而且它是任务级状态，跨步骤、跨轮次生效，界面上却没有任何地方列出"现在记住了哪些"。
+// 现在唯一的免打扰来源是运行模式本身（工作区自治 / 完全权限），那是用户显式选过的。
 
 #[cfg(test)]
 mod tests {
@@ -378,21 +340,6 @@ mod tests {
     }
 
     #[test]
-    fn grants_roundtrip() {
-        let g = ApprovalGrants::new();
-        let hit = PolicyHit {
-            category: "ci",
-            pattern: ".github/workflows",
-            target: String::new(),
-        };
-        assert!(!g.contains(&hit.grant_key()));
-        g.grant(&hit.grant_key());
-        assert!(g.contains(&hit.grant_key()));
-        g.reset();
-        assert!(!g.contains(&hit.grant_key()));
-    }
-
-    #[test]
     fn plan_step_text_scan_hits() {
         let hits = evaluate_plan_step(1, "更新 CI 配置", "修改 .github/workflows/deploy.yml");
         assert!(hits.iter().any(|h| h.category == "ci"));
@@ -401,9 +348,11 @@ mod tests {
     }
 
     #[test]
-    fn exec_code_content_scanned_same_grant_key_as_plan() {
-        // 真机场景 B 回归：沙箱脚本内容含 .github/workflows → 执行期命中 ci，
-        // grant_key 必须与计划文本扫描同源，计划批准写入的 grants 才能覆盖沙箱步骤。
+    fn exec_code_content_scanned_as_same_signal_as_plan() {
+        // 真机场景 B 回归：沙箱脚本内容含 .github/workflows → 执行期要按**行**扫到 ci 信号，
+        // 与计划文本扫描命中同一条信号（category+pattern），卡片才说得出"为什么拦我"。
+        // 过去这条还断言 grant_key 与计划授权同源；授权集已撤销，同源这件事本身没了，
+        // 但"执行期看得见脚本里的敏感路径"这个能力必须留着。
         let args = serde_json::json!({
             "code": "import os\ntarget_dir = \".github/workflows\"\nos.makedirs(target_dir, exist_ok=True)"
         });
@@ -411,7 +360,7 @@ mod tests {
         let hit = evaluate_edge(EdgeOp::Exec, &targets, Some("E:\\WorkDuoTest"))
             .expect("code 含 ci 路径应命中");
         assert_eq!(hit.category, "ci");
-        assert_eq!(hit.grant_key(), "ci:.github/workflows");
+        assert_eq!(hit.pattern, ".github/workflows");
         // 命中目标应为具体行（非整段脚本），便于卡片展示
         assert!(hit.target.contains(".github/workflows"));
         assert!(hit.target.len() < 200);

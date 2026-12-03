@@ -89,7 +89,6 @@ pub struct AgentTaskState {
     pub recovery: Arc<crate::agent::hitl::recovery::RecoveryHub>,
     pub choice: Arc<ChoiceHub>,
     pub plan_approval: Arc<crate::agent::hitl::plan_approval::PlanApprovalHub>,
-    pub approval_grants: Arc<crate::agent::engine::policy::ApprovalGrants>,
 }
 
 impl AgentTaskState {
@@ -103,7 +102,6 @@ impl AgentTaskState {
             recovery: crate::agent::hitl::recovery::RecoveryHub::new(),
             choice: Arc::new(ChoiceHub::new()),
             plan_approval: crate::agent::hitl::plan_approval::PlanApprovalHub::new(),
-            approval_grants: Arc::new(crate::agent::engine::policy::ApprovalGrants::new()),
         }
     }
 }
@@ -258,8 +256,6 @@ impl AgentRuntime {
         // wait() 第一轮 take 走 → 新任务刚进门禁就被误判「用户取消」终止（真机 2026-09-17
         // 出现两次）。与 cancel_flag / recovery 的启动重置同源同必要。
         task.plan_approval.reset();
-        // 边审批策略授权集（15007）：任务级生命周期，启动重置。
-        task.approval_grants.reset();
 
         // 0.1) 动态重算并回写 tools_tokens：按当前已解析的 MCP/Skill 工具数覆盖写入会话表，
         //    中途移除 Skill / 停用（解绑）MCP 后，下一轮会自动下调；重新绑定则上调。
@@ -440,11 +436,11 @@ impl AgentRuntime {
                 match decision {
                     crate::agent::hitl::plan_approval::PlanApprovalDecision::Approve => {
                         task.plan_approval.reset();
-                        // 批准 = 授权整计划敏感清单（执行期同信号操作放行）
-                        for op in &sensitive_ops {
-                            task.approval_grants
-                                .grant(&format!("{}:{}", op.category, op.pattern));
-                        }
+                        // 批准计划**不再预授权**清单里的操作。过去这里会把整份敏感清单
+                        // 写进任务级授权集，执行期同信号一律免打扰——那个键是信号粒度
+                        // （`credential:.env`），不含路径也不含操作，等于批准一次就放过
+                        // 整类操作。清单仍然随卡片展示，让用户看得见"接下来要动什么"，
+                        // 但每一次越界仍要单独点头。
                         // 只读规划档的计划被点头，意思就是"照这个计划动手"。不升档的话
                         // 下一步每个写都被 decide 拒掉，模型只会重试到熔断——拒绝原因里
                         // 承诺的恰恰是"先把计划交用户确认"。升档只对**本次运行**生效。
@@ -569,7 +565,6 @@ impl AgentRuntime {
             &task.cancel_flag,
             &task.recovery,
             false,
-            Some(&task.approval_grants),
             // S2（§4.11）：单 Agent 路径无小分队插话信箱，None=安全点钩子不生效。
             None,
         )
