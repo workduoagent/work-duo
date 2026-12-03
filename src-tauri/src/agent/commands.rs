@@ -334,6 +334,7 @@ pub async fn run_agent_task(
                     budget_soft.load(Ordering::SeqCst),
                     crate::agent::events::run_trace_error(&internal_rid),
                     &crate::agent::events::run_degraded(&internal_rid),
+                    crate::agent::events::run_health_failed(&internal_rid),
                 );
                 crate::agent::run::finalize_run(
                     &app_clone,
@@ -562,6 +563,7 @@ pub async fn run_task_ex(
                     budget_soft.load(Ordering::SeqCst),
                     crate::agent::events::run_trace_error(&rid_ledger),
                     &crate::agent::events::run_degraded(&rid_ledger),
+                    crate::agent::events::run_health_failed(&rid_ledger),
                 );
                 crate::agent::run::finalize_run(&app_clone, &rid_ledger, st, rs, err_text.as_deref()).await;
             }

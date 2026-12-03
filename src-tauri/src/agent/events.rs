@@ -80,6 +80,28 @@ struct RunTrace {
     /// 非空 ⇒ 运行终态记 `partial` 而不是 `succeeded`——台账把"没干成"记成"干成了"
     /// 是最不能犯的错（2026-12-02 M1-2 真机验证时撞见：只读规划档跳步仍记 succeeded）。
     degraded: Vec<String>,
+    /// T2 活体回路：工程声明的构建/测试/lint 检查**未通过**时的结论（None = 没声明或全部通过）。
+    /// 与 `degraded` 分开是有意的：`degraded` 说的是"有步骤没做成"（打折成功 = partial），
+    /// 这条说的是"项目已经不活了"（交付不可用 = failed）。合成一个列表就分不出这两种账。
+    health_failed: Option<String>,
+}
+
+/// 记一条活体检查结论（T2）。仅未通过时调用；传进来的文本直接进 `agent_run.error`。
+pub fn mark_run_health_failed(detail: String) {
+    let rid = current_run_id();
+    tracing::info!("[events] run {} 记活体检查失败：{detail}", if rid.is_empty() { "(未注入)" } else { &rid });
+    with_run_trace_mut(&rid, |b| {
+        // 一轮只跑一次检查，重复写以先到的为准（后到的是重试轮，明细已含在第一条里）
+        if b.health_failed.is_none() {
+            b.health_failed = Some(detail);
+        }
+    });
+}
+
+/// 读取本轮的活体检查失败结论（运行台账判 `failed/health_failed` 用）。
+pub fn run_health_failed(run_id: &str) -> Option<String> {
+    let map = run_traces().lock().unwrap_or_else(|e| e.into_inner());
+    map.get(run_id).and_then(|b| b.health_failed.clone())
 }
 
 /// 记一条"本轮没完全干成"的原因（按当前 run 的桶）。
@@ -1532,6 +1554,7 @@ mod f017_tests {
             session_id: None,
             error: None,
             degraded: Vec::new(),
+            health_failed: None,
         }
     }
 

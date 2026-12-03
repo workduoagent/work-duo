@@ -696,7 +696,7 @@ const BANNED_EXECUTORS: [&str; 13] = [
 ///
 /// 已知残留（黑名单本质所限，不追求穷尽）：环境变量展开子串、`start` 间接拉起、
 /// 解释器读越界文件等——RequireApproval（审批卡展示命令原文）仍是最终闸门。
-fn ensure_command_in_boundary(command: &str) -> Result<(), ToolError> {
+pub(crate) fn ensure_command_in_boundary(command: &str) -> Result<(), ToolError> {
     let lower = command.to_lowercase();
 
     let dotdot = regex::Regex::new(r#"(?:^|[\s\\/"'=])\.\.(?:$|[\s\\/"'])|cd\.\."#).unwrap();

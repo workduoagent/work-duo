@@ -51,6 +51,10 @@ pub mod reason {
     /// 上一进程遗留的半终态运行被启动清扫收敛（对应 status::BLOCKED）。
     /// 过去只在清扫 SQL 里写字面量，词汇表就不是唯一源：加档时会漏掉这条对外可见的原因码。
     pub const ORPHANED: &str = "orphaned";
+    /// T2 活体检查未通过（工程构建不了 / 测试不绿），对应 `status::FAILED`。
+    /// 与 `COMPLETED_WITH_SKIPS` 分开的理由：那条是"跑完了但有步骤打折"，
+    /// 这条是"跑完了，可项目已经不活了"——后者不能说"这次交付能用"。
+    pub const HEALTH_FAILED: &str = "health_failed";
 }
 
 /// 半终态清单 SQL 片段（终态 CAS 与启动清扫共用）。
@@ -308,15 +312,21 @@ pub async fn open_run(app: &AppHandle, o: &OpenRun<'_>, cfg: &AgentRuntimeConfig
 ///  ③ 软预算收尾（看门狗提前置 cancel，`run_task` 仍正常返回 Ok）；
 ///  ④ 流水线内部已 emit task-error——`run_task` 会把 LLM 报错吞成事件后返回 Ok，
 ///     只看返回值会把失败记成成功；
-///  ⑤ 有步骤被跳过或未获授权 → `partial`（M1-3）。跑完 ≠ 干成——台账把"没干成"
+///  ⑤ T2 活体检查未通过 → `failed / health_failed`。判据来自工程自己声明的
+///     构建/测试命令（`agent_project.health_checks`），结果明细落 `agent_run_health`。
+///     排在 `degraded` 之前是有意的：**"项目已经不活了"比"有个步骤被跳过"更不能被读成成功**。
+///     两边的信息都留在 error 文本里，不因为先判了健康就把降级记录丢掉。
+///  ⑥ 有步骤被跳过或未获授权 → `partial`（M1-3）。跑完 ≠ 干成——台账把"没干成"
 ///     记成"干成了"是最不能犯的错（M1-2 真机验证时撞见：只读规划档跳步仍记 succeeded）；
-///  ⑥ 成功。
+///  ⑦ 成功。
+#[allow(clippy::too_many_arguments)]
 pub fn decide_terminal(
     user_cancelled: bool,
     outer: &Result<(), (&'static str, String)>,
     budget_soft: bool,
     inner_error: Option<String>,
     degraded: &[String],
+    health_failed: Option<String>,
 ) -> (&'static str, &'static str, Option<String>) {
     if user_cancelled {
         return (status::CANCELLED, reason::USER_CANCEL, None);
@@ -333,6 +343,14 @@ pub fn decide_terminal(
     }
     if let Some(msg) = inner_error {
         return (status::FAILED, reason::LLM_ERROR, Some(msg));
+    }
+    if let Some(detail) = health_failed {
+        let mut text = detail;
+        if !degraded.is_empty() {
+            // 两笔账都要留：用户既要知道"项目不活了"，也要知道"哪一步本来就没做成"
+            text.push_str(&format!("；另有未完成的步骤：{}", degraded.join("；")));
+        }
+        return (status::FAILED, reason::HEALTH_FAILED, Some(text));
     }
     if !degraded.is_empty() {
         return (
@@ -785,36 +803,72 @@ mod tests {
         let outer_panic: Result<(), (&'static str, String)> =
             Err((reason::PANIC, "运行内部异常退出（panic）".into()));
         assert_eq!(
-            decide_terminal(true, &outer_panic, false, Some("x".into()), &[]).0,
+            decide_terminal(true, &outer_panic, false, Some("x".into()), &[], None).0,
             status::CANCELLED
         );
         // ② 外层非正常退出优先于软预算与内部错误。
-        let d = decide_terminal(false, &outer_panic, true, Some("y".into()), &[]);
+        let d = decide_terminal(false, &outer_panic, true, Some("y".into()), &[], None);
         assert_eq!((d.0.as_ref(), d.1.as_ref()), (status::FAILED, reason::PANIC));
         // ④ run_task 返回 Ok 但流水线内部已 emit task-error ⇒ 不能记成功。
-        let d = decide_terminal(false, &Ok(()), false, Some("LLM 429".into()), &[]);
+        let d = decide_terminal(false, &Ok(()), false, Some("LLM 429".into()), &[], None);
         assert_eq!((d.0.as_ref(), d.1.as_ref()), (status::FAILED, reason::LLM_ERROR));
         assert_eq!(d.2.as_deref(), Some("LLM 429"));
         // ③ 软预算收尾。
         assert_eq!(
-            decide_terminal(false, &Ok(()), true, None, &[]).1,
+            decide_terminal(false, &Ok(()), true, None, &[], None).1,
             reason::RUN_BUDGET_EXHAUSTED
         );
-        // ⑤ 有步骤被跳过 ⇒ partial，并把原因带在 error 列（M1-3 新增，跑完 ≠ 干成）。
+        // ⑥ 有步骤被跳过 ⇒ partial，并把原因带在 error 列（M1-3 新增，跑完 ≠ 干成）。
         let d = decide_terminal(
             false,
             &Ok(()),
             false,
             None,
             &["native__write_file 未获授权，本步骤已跳过".to_string(), "步骤 2「部署」失败后被跳过".to_string()],
+            None,
         );
         assert_eq!((d.0.as_ref(), d.1.as_ref()), (status::PARTIAL, reason::COMPLETED_WITH_SKIPS));
         let note = d.2.clone().unwrap();
         assert!(note.contains("native__write_file") && note.contains("部署"), "{note}");
-        // ⑥ 全绿。
-        let d = decide_terminal(false, &Ok(()), false, None, &[]);
+        // ⑦ 全绿。
+        let d = decide_terminal(false, &Ok(()), false, None, &[], None);
         assert_eq!((d.0.as_ref(), d.1.as_ref()), (status::SUCCEEDED, reason::DONE));
     }
+
+    /// **T2 判据（要给得出不同答案）**：同一次"步骤全跑完"的运行，
+    /// 活体检查通过 ⇒ `succeeded/done`；不通过 ⇒ `failed/health_failed`，且明细进 error。
+    /// 若有人把健康检查的结论降级成"只写日志不改终态"，这两行断言会同时挂掉。
+    #[test]
+    fn health_check_outcome_changes_the_verdict() {
+        let healthy = decide_terminal(false, &Ok(()), false, None, &[], None);
+        let broken = decide_terminal(
+            false,
+            &Ok(()),
+            false,
+            None,
+            &[],
+            Some("活体检查 1/2 条未通过：「test」单测未通过 src/a.py:42".to_string()),
+        );
+        assert_eq!((healthy.0, healthy.1), (status::SUCCEEDED, reason::DONE));
+        assert_eq!((broken.0, broken.1), (status::FAILED, reason::HEALTH_FAILED));
+        assert_ne!(broken.0, healthy.0, "项目不活与全绿必须给出不同终态");
+        let err = broken.2.as_deref().unwrap_or_default();
+        assert!(err.contains("src/a.py:42"), "明细要能直接读出是哪个文件哪一行：{err}");
+
+        // 两笔账都要留：同时有"步骤被跳过"时，终态取更严重的那条，降级信息并进 error
+        let both = decide_terminal(
+            false,
+            &Ok(()),
+            false,
+            None,
+            &["步骤 3「部署」失败后被跳过".to_string()],
+            Some("活体检查 1/1 条未通过".to_string()),
+        );
+        assert_eq!((both.0, both.1), (status::FAILED, reason::HEALTH_FAILED));
+        let err = both.2.as_deref().unwrap_or_default();
+        assert!(err.contains("活体检查") && err.contains("步骤 3"), "两笔都得留下：{err}");
+    }
+
 
     /// M1-A「终态由工具提交」的回归判据（交接件要求：必须能给出**不同答案**）。
     ///
@@ -828,8 +882,8 @@ mod tests {
             "步骤 1「生成报表」{}",
             crate::agent::engine::pipeline::UNSUBMITTED_NOTE
         );
-        let submitted = decide_terminal(false, &Ok(()), false, None, &[]);
-        let unsubmitted = decide_terminal(false, &Ok(()), false, None, &[note]);
+        let submitted = decide_terminal(false, &Ok(()), false, None, &[], None);
+        let unsubmitted = decide_terminal(false, &Ok(()), false, None, &[note], None);
         assert_eq!((submitted.0, submitted.1), (status::SUCCEEDED, reason::DONE));
         assert_eq!(
             (unsubmitted.0, unsubmitted.1),

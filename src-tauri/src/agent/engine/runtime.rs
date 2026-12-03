@@ -618,6 +618,29 @@ impl AgentRuntime {
             Self::forced_memory_settle(app, &cfg, &plan.goal_summary, &settle_input).await;
         }
 
+        // T2 活体回路：run 收尾执行工程自己声明的构建/测试/lint 检查。
+        // 位置选在流式终态之前——结论要进 `decide_terminal` 的健康档（由 commands.rs 收尾时读），
+        // 晚一步就只能写日志，台账照样把"项目已经坏了"记成 succeeded。
+        // 没声明检查的工程返回 None ⇒ 一条命令都不跑、不改终态、不写库：T2 对未配置零行为变化。
+        match crate::agent::engine::round_compactor::get_pool(app).await {
+            Ok(pool) => {
+                if let Some(report) = crate::agent::health::run_for_run(
+                    &pool,
+                    &events::current_run_id(),
+                    cfg.project_id.as_deref(),
+                    cfg.workspace.as_deref(),
+                )
+                .await
+                {
+                    if !report.all_passed() {
+                        events::mark_run_health_failed(report.detail.clone());
+                        events::emit_status(app, &format!("⚠️ {}", report.detail));
+                    }
+                }
+            }
+            Err(e) => tracing::warn!("[agent] health: 取池失败，本轮跳过活体检查：{e}"),
+        }
+
         // 阶段四：合并全局执行视图，切片流式推送终态文本（#20260918011 工作空间模式打字机：
         // 原实现一次性整段下发，观感「一起输出」；改为与自由会话同款逐片流式，推完再收尾 done）。
         Self::stream_final_text(app, &result.final_text, &task.cancel_flag).await;

@@ -31,6 +31,8 @@ pub mod artifact;
 pub mod commands;
 pub mod definition;
 pub mod delivery;
+/// 活体回路（T2）：工程声明"怎么算活着"，run 收尾由引擎执行并落 `agent_run_health`。
+pub mod health;
 pub mod engine;
 pub mod events;
 pub mod hitl;

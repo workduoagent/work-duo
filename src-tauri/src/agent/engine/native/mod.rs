@@ -43,7 +43,9 @@ use std::net::{IpAddr, SocketAddr};
 
 /// 构造标准 function-calling 定义骨架。
 
-mod exec;
+// `pub(crate)`：T2 活体回路要复用同一条命令执行通道与同一条边界规则
+// （`run_host_command` / `ensure_command_in_boundary`），不能再写第二份。
+pub(crate) mod exec;
 mod fs;
 mod image;
 mod kb;
