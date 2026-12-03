@@ -2,7 +2,7 @@
 -- Work Duo 本地数据库初始化脚本（DDL 单一事实源）
 -- 当前 schema 版本（台账 S11）：每次 DDL 变更时同步递增（与 updater.sql 末段版本号一致），
 -- SqlService.updateTables 读取此标记作为 user_version 封存目标。
--- SCHEMA_VERSION: 49
+-- SCHEMA_VERSION: 50
 -- 由 InitContext 在「每次启动」时幂等执行：
 --   - CREATE TABLE IF NOT EXISTS：表已存在则跳过，不会重建/丢数据；
 --   - INSERT OR IGNORE：种子已存在则跳过，不会重复插入。
@@ -1159,3 +1159,30 @@ CREATE TABLE IF NOT EXISTS agent_run_change
     -- 主键即 (run_id, seq)：取整轮改动走 run_id 前缀，按文件分组是在这一轮的行里做，不另建冗余索引。
     PRIMARY KEY (run_id, seq)
 );
+
+-- ---------- v50：AgentStudio 升级 T5-b——运行中追加引导的审计 ----------
+-- 「运行中还能再说一句」这件事，此前只有小分队有（`agent_squad_inject`）。单 Agent 侧的
+-- 机制（`pipeline.rs` 工具轮边界的 InjectHook 安全点）早就写好了，只是运行链路硬传 None。
+-- T5-b 把它接上，并照同一条纪律留审计：一句插话从入队到落地必须有确定答案——
+--   queued    已入队，还没到安全点；
+--   delivered 已在某个工具轮边界注入给模型（delivered_at 记时刻）；
+--   dropped   运行先到终点，这句没赶上任何安全点（**不投就是没投**，不许留在 queued 冒充待投）。
+-- 写侧 src-tauri/src/agent/engine/guidance.rs，命令入口 commands::submit_run_guidance，
+-- MCP 侧 agent_submit_guidance 共用同一条实现（两个入口、一份判据）。
+-- 为什么不加外键：本库从未开启 `PRAGMA foreign_keys`，写了也只是装饰；而这张表是审计，
+-- 台账行因建档失败缺席时（run.rs 的口径是只 warn 不打断运行）插话记录仍必须写得进去。
+-- 长度与频率的上限不在 DDL 里（≤2000 字 / 同运行 ≥2s 由 guidance.rs 判），
+-- 那里是唯一判据点，DDL 再拦一道就是两套答案。
+CREATE TABLE IF NOT EXISTS agent_run_inject
+(
+    id           TEXT    PRIMARY KEY,        -- rnij_{epochMs}_{seq}：与 agent_run 的 run_id 同一生成形状
+    run_id       TEXT    NOT NULL,           -- 归属运行（agent_run.run_id 真身，不是 round_id）
+    agent_id     TEXT    NOT NULL,           -- 冗余一份：按角色回看"当时用户补了哪些话"不必 join
+    session_id   TEXT,                       -- 无会话通道（纯 MCP 驱动）为 NULL
+    source       TEXT    NOT NULL,           -- ui | mcp（只有这两个值真的有写方）
+    content      TEXT    NOT NULL,
+    status       TEXT    NOT NULL,           -- queued | delivered | dropped
+    created_at   INTEGER NOT NULL,
+    delivered_at INTEGER                     -- NULL = 尚未投递；dropped 的行保持 NULL（没投递过）
+);
+CREATE INDEX IF NOT EXISTS idx_run_inject_run ON agent_run_inject(run_id, created_at);

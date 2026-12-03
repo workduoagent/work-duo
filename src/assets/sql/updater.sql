@@ -847,3 +847,21 @@ CREATE TABLE IF NOT EXISTS agent_run_change
     created_at  INTEGER NOT NULL,
     PRIMARY KEY (run_id, seq)
 );
+
+-- ---------- v50：AgentStudio 升级 T5-b——运行中追加引导的审计 ----------
+-- 表定义与 init.sql v50 段同形（ddl-contract.test.ts 按列名集合比对，不看位置）。
+-- 不回填任何数据：v50 之前的运行没有插话信箱（单 Agent 路径当时硬传 None），
+-- 凭空补一行"已送达"就是把没发生过的事写进审计。
+CREATE TABLE IF NOT EXISTS agent_run_inject
+(
+    id           TEXT    PRIMARY KEY,
+    run_id       TEXT    NOT NULL,
+    agent_id     TEXT    NOT NULL,
+    session_id   TEXT,
+    source       TEXT    NOT NULL,
+    content      TEXT    NOT NULL,
+    status       TEXT    NOT NULL,
+    created_at   INTEGER NOT NULL,
+    delivered_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_run_inject_run ON agent_run_inject(run_id, created_at);

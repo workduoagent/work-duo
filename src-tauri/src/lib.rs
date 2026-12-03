@@ -203,6 +203,7 @@ pub fn run() {
             agent::commands::retry_subtask,
             agent::commands::skip_subtask,
             agent::commands::resolve_subtask,
+            agent::commands::submit_run_guidance,
             agent::commands::begin_stage_attachment,
             agent::commands::append_stage_chunk,
             agent::commands::commit_stage_attachment,

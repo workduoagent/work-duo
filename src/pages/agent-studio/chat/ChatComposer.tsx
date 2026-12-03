@@ -9,6 +9,7 @@ import { Button } from '@/components/ui'
 import { formatSize, textPreview } from './file-helpers'
 import { WorkspaceChip, SkillChip, McpPill, PluginPill } from './mention-ui'
 import { fileExtIcon, LiveTokenCounter, TokenRing } from './message-ui'
+import { GUIDANCE_COMPOSER_HINT } from './guidance-meta'
 import type { PendingAttachment, SuggestItem, SuggestState } from './types'
 
 /** @提及 chip（chat.tsx 状态机管理，key/label/token）。 */
@@ -215,7 +216,13 @@ export function ChatComposer(props: ChatComposerProps) {
           ref={textareaRef}
           className="agent-chat__textarea"
           value={input}
-          placeholder={mentionTags.length ? '' : '输入消息，Enter 发送，Shift+Enter 换行；输入 @ 提及技能/MCP，/ 唤起快捷指令'}
+          placeholder={
+            mentionTags.length
+              ? ''
+              : isRunning
+                ? GUIDANCE_COMPOSER_HINT
+                : '输入消息，Enter 发送，Shift+Enter 换行；输入 @ 提及技能/MCP，/ 唤起快捷指令'
+          }
           autoComplete="off"
           rows={2}
           disabled={agentBusy}
@@ -457,9 +464,22 @@ export function ChatComposer(props: ChatComposerProps) {
               }}
             />
             {isRunning ? (
-              <Button variant="solid" size="sm" title="停止" onClick={cancel}>
-                <Square size={16} />
-              </Button>
+              // 运行中给两个按钮：停止这条运行，或往这条运行里追加一句引导（T5-b）。
+              // 追加按钮的 title 就是判据本身——"排队到下一个工具轮边界，不打断当前这一步"。
+              <>
+                <Button variant="ghost" size="sm" title="停止" onClick={cancel}>
+                  <Square size={16} />
+                </Button>
+                <Button
+                  variant="solid"
+                  size="sm"
+                  title="追加引导：这句话排队到下一个工具轮边界生效，不打断当前这一步"
+                  disabled={!input.trim() || agentBusy}
+                  onClick={send}
+                >
+                  <Send size={16} />
+                </Button>
+              </>
             ) : (
               <Button
                 variant="solid"

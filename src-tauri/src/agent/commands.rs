@@ -1239,6 +1239,115 @@ pub async fn submit_plan_decision(
     Ok(true)
 }
 
+/// 运行中追加引导入参（`submit_run_guidance` 使用）。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmitRunGuidanceInput {
+    /// 用户要补的那一句话（≤2000 字，同小分队插话口径）。
+    pub content: String,
+}
+
+/// 引导入队回执。`effective_at` 恒为 `next_tool_round`：
+/// 界面与外部驱动都要看得见"这句是排队，不是打断"。
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmitRunGuidanceResult {
+    pub guidance_id: String,
+    pub run_id: String,
+    /// `guidance::inject_status::QUEUED`（库里这一行的初始状态）。
+    pub status: &'static str,
+    pub effective_at: &'static str,
+    /// 信箱里当前排了几条（含本条）——连发时让人看得见队列长度。
+    pub pending: usize,
+}
+
+/// 引导入队的唯一实现（Tauri 命令与 MCP 工具共用一条，不分叉）。
+///
+/// 🔴 **刻意不复用 `resolve_subtask`**（P10）：那条链开头是
+/// `if !task.recovery.is_blocked() { return Ok(false) }`——运行中没有受阻步骤时它直接早退，
+/// "现在插一句"永远送不进去。引导的判据是"这条运行还活着"，不是"有没有卡待答"，
+/// 所以走独立命令，只看 `AgentTaskState` 是否存在且信箱已绑定 run。
+pub async fn enqueue_run_guidance(
+    app: &AppHandle,
+    runtime: &AgentRuntime,
+    agent_id: Option<&str>,
+    content: &str,
+    source: &'static str,
+) -> Result<SubmitRunGuidanceResult, String> {
+    use crate::agent::engine::guidance as guidance;
+
+    // 无在跑任务 → 结构化报错（状态束已随上次任务的 RunningGuard 回收）。
+    let task = runtime.resolve_task_state(agent_id)?;
+    let note = match task.guidance.claim(content, source, now_ms()) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::info!("[agent] guidance: 拒收插话 code={} run 归属在状态束里", e.code());
+            return Err(e.message());
+        }
+    };
+    let (run_id, bound_agent, session_id) = task
+        .guidance
+        .binding()
+        // claim 已经过这道判据，走到这里为 None 只可能是并发收尾，不是用户发错了。
+        .ok_or_else(|| guidance::GuidanceError::NotRunning.message())?;
+
+    // 审计先落库，再让信箱看见（顺序反了就会出现"模型吃过这句话、库里却没有它"）。
+    // 落库失败只 warn：观测面不能拦正事（与 `run.rs` 建档同一口径）。
+    if let Err(e) =
+        guidance::record_queued(app, &note, &run_id, &bound_agent, session_id.as_deref()).await
+    {
+        tracing::warn!("[agent] guidance: {e}（插话照投，但这条没有审计）");
+    }
+    task.guidance.commit(note.clone());
+    let pending = task.guidance.pending_count();
+
+    events::emit_run_guidance(
+        app,
+        &events::RunGuidancePayload {
+            guidance_id: note.id.clone(),
+            run_id: run_id.clone(),
+            agent_id: bound_agent.clone(),
+            session_id: session_id.clone(),
+            status: guidance::inject_status::QUEUED.to_string(),
+            source: Some(note.source.to_string()),
+            effective_at: Some(guidance::EFFECTIVE_AT.to_string()),
+        },
+    );
+    tracing::info!(
+        "[agent] guidance: 插话入队 run={run_id} source={} 第 {pending} 条待投",
+        note.source,
+    );
+    Ok(SubmitRunGuidanceResult {
+        guidance_id: note.id,
+        run_id,
+        status: guidance::inject_status::QUEUED,
+        effective_at: guidance::EFFECTIVE_AT,
+        pending,
+    })
+}
+
+/// 运行中追加引导（T5-b 第 2 步）：往一条**正在跑**的单 Agent 运行里插一句话，
+/// 这句话排队到下一个工具轮边界生效（不打断当前这一步，拍板依据见方案 E.4 #2）。
+/// 入队即落 `agent_run_inject`（status=queued），投递时翻 delivered、
+/// 运行先到终点则翻 dropped——"这句到底说没说到"永远是可查的。
+#[tauri::command]
+#[tracing::instrument(skip_all)]
+pub async fn submit_run_guidance(
+    app: AppHandle,
+    runtime: State<'_, AgentRuntime>,
+    agent_id: Option<String>,
+    input: SubmitRunGuidanceInput,
+) -> Result<SubmitRunGuidanceResult, String> {
+    enqueue_run_guidance(
+        &app,
+        runtime.inner(),
+        agent_id.as_deref(),
+        &input.content,
+        crate::agent::engine::guidance::inject_source::UI,
+    )
+    .await
+}
+
 /// 开始附件分片暂存会话（前端分块上传超大文件，避免在 `run_agent_task` IPC 中内联 base64）。
 #[tauri::command]
 pub async fn begin_stage_attachment(name: String, mime: String) -> Result<String, String> {

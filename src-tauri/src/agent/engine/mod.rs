@@ -4,6 +4,8 @@
 pub mod config_loader;
 pub mod context;
 pub mod graph;
+/// 运行中追加引导（T5-b）：单 Agent 的插话信箱 + 审计落表 `agent_run_inject`。
+pub mod guidance;
 pub mod llm;
 pub mod intent;
 pub mod native;

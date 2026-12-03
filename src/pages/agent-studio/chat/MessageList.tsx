@@ -10,6 +10,7 @@ import { MarkdownRenderer } from '@/components/markdown/MarkdownRenderer'
 import { stripWinVerbatimInText } from '@/utils/pathDisplay'
 import { estimateTokens, formatConversationDuration, formatDuration, formatSize, formatTime, textPreview } from './file-helpers'
 import { fileExtIcon } from './message-ui'
+import { guidanceStatusLabel } from './guidance-meta'
 import type { ChatMessage } from './types'
 import type { AgentInfo } from '@/types/core'
 import type { ToolStep, RecoveryRequest } from '../session/types'
@@ -184,6 +185,16 @@ export function MessageList(props: MessageListProps) {
                       </span>
                     ),
                   )}
+                </div>
+              )}
+              {/* 运行中追加引导（T5-b）：这条 user 气泡是插进本次运行的一句话，不是一轮新提问。
+                  标签跟着 `agent-run-guidance` 事件翻（已排队 → 已生效 / 未生效）；
+                  它排在"进行中的回答"之前，读起来才是"这句话被折进了这一轮"而不是"另起一题"。 */}
+              {m.guidance && (
+                <div
+                  className={`agent-chat__guidance-flag agent-chat__guidance-flag--${m.guidance.status}`}
+                >
+                  {guidanceStatusLabel(m.guidance.status)}
                 </div>
               )}
               {m.role === 'agent' && m.segments && m.segments.length > 0 ? (

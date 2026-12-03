@@ -7,6 +7,7 @@
 import type * as React from 'react'
 import type { ChatAttachmentInput, PlanStep, ToolStep } from '../session/types'
 import type { KbHit } from '../session/KbSearchCitations'
+import type { GuidanceStatus } from './guidance-meta'
 
 /** 输入框底部工具条里展示的「单个 MCP 服务」及其绑定工具（用于临时移除 / 工具开关）。 */
 export interface BoundMcpTool {
@@ -89,6 +90,13 @@ export interface ChatMessage {
   images?: ChatAttachmentInput[]
   /** 用户消息附带的全部附件（image/text/file），用于气泡回显。 */
   attachments?: ChatAttachmentInput[]
+  /**
+   * 运行中追加引导（T5-b）：这条 user 气泡是"往正在跑的运行里插的一句话"，不是新一轮提问。
+   * `status` 与 Rust `guidance::inject_status` / `agent_run_inject.status` 同一张词表
+   * （queued | delivered | dropped），标签见 `chat/guidance-meta.ts`——三处任一名实不符，
+   * `guidance.test.ts` 当场红。
+   */
+  guidance?: { id: string; status: GuidanceStatus }
   /** 该轮任务异常信息（由 `agent-task-error` 写入），用于渲染「错误诊断面板」。 */
   error?: { message: string; at: number }
   /** K3-2 任务级引用来源：本轮全部 kb_search 命中去重后的精简列表，渲染在气泡底部

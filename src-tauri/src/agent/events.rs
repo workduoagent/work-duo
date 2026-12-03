@@ -529,6 +529,14 @@ pub const EVT_RUN_STARTED: &str = "agent-run-started";
 /// 恢复卡超时也会翻回 running）。运行记录页原本只活刷新"起播/终态"三个事件，
 /// 于是"在等人点头"只能靠手动刷新才看得见；补这一条才是完整的可见。
 pub const EVT_RUN_STATUS: &str = "agent-run-status";
+/// 运行中追加引导（T5-b）：一条插话的状态翻一次推一次（queued → delivered | dropped）。
+///
+/// 为什么一条事件带状态、而不是照小分队拆成三条名：小分队的三条是历史成因（先有
+/// queued/delivered，后补 dropped）。单 Agent 这边状态词汇已经收在
+/// `guidance::inject_status` 一处，拆三个事件名等于再发一份词表。
+/// 前端按 `guidanceId` 找那条气泡改标签，事件同时进 per-run 轨迹桶，
+/// 外部驱动经 `agent_get_run_trace` 也能核对"这句到底投没投进去"。
+pub const EVT_RUN_GUIDANCE: &str = "agent-run-guidance";
 /// 子任务产物登记：每当一个子任务成功闭环并登记文件产物即推送，
 /// 供前端「产物画廊」按步骤浏览 / 打开 / 定位 / 复制路径。
 pub const EVT_ARTIFACT_CREATED: &str = "agent-artifact-created";
@@ -826,6 +834,33 @@ pub struct RunStatusPayload<'a> {
 /// 广播"这条运行的状态机翻了"（挂起 / 复原）。
 pub fn emit_run_status(app: &AppHandle, payload: &RunStatusPayload<'_>) {
     emit(app, EVT_RUN_STATUS, payload);
+}
+
+/// 运行中追加引导载荷（T5-b）。`status` 值域与 `agent_run_inject.status` 同一张表
+/// （`guidance::inject_status`：queued | delivered | dropped）——库和事件两处两名同义
+/// 是本项目已经栽过一次的词汇分裂（fb9a91c），这里只留一个出处。
+/// `session_id` 显式带上：queued 是命令层发的，那时 task_local 的 run 作用域不在。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunGuidancePayload {
+    pub guidance_id: String,
+    pub run_id: String,
+    pub agent_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub status: String,
+    /// 来源（`guidance::inject_source`：ui | mcp）；仅 queued 那一条带。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// 生效边界（恒为 `next_tool_round`）；仅 queued 那一条带——
+    /// 界面要把它显示成"下一个工具轮边界生效"，不能让人以为立刻打断。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_at: Option<String>,
+}
+
+/// 广播一条插话的状态变更（入队 / 投递 / 未送达）。
+pub fn emit_run_guidance(app: &AppHandle, payload: &RunGuidancePayload) {
+    emit(app, EVT_RUN_GUIDANCE, payload);
 }
 
 /// 整轮任务结束。同时把真实 token 用量写入 per-run 轨迹桶（成本观测；

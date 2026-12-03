@@ -162,6 +162,16 @@ fn drain_submit(
 /// （小分队编排器构造；DB/事件回写在钩子闭包内异步完成，本模块只负责注入不感知信箱）。
 pub type InjectHook = std::sync::Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
+/// T5-b：后续步骤的**持续引导**。返回要拼进步骤 user 消息的整块文本（无引导时 None）。
+///
+/// 与 `InjectHook` 成对，管的是两件事：
+///  - `InjectHook`：这句话当场说给**正在跑的这一步**（工具轮边界注入）；
+///  - 本钩子：这句话从**下一步骤起仍然算数**。
+/// 必须分开是因为每个步骤是独立的微 ReAct 上下文（`run_subtask` 崭新的 messages），
+/// 只做前者会让"运行中补的一句"随那一步一起结束（真机 2026-12-04 实测：插话落在步骤 1，
+/// 步骤 2 照原计划写完了 TWO）。小分队侧不需要它——那边的插话本来就按成员/任务定向。
+pub type CarriedGuidance = std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
 /// 流水线执行结果。
 pub struct PipelineResult {
     pub final_text: String,
@@ -282,6 +292,9 @@ pub async fn run_pipeline(
     // S2（§4.11）InjectMailbox 安全点钩子：小分队成员执行时由编排器传入——每个工具轮边界
     // 调用一次，返回要注入的 user 消息文本（已含稳定指令包装）；单 Agent 路径传 None 行为不变。
     inject_hook: Option<&InjectHook>,
+    // T5-b：运行中插话的持续引导（见 `CarriedGuidance`）。单 Agent 路径由 runtime.rs 传入，
+    // 小分队传 None（那边按成员定向，没有"接下来每一步"这个概念）。
+    carried_guidance: Option<&CarriedGuidance>,
 ) -> PipelineResult {
     // D' 产物回滚（2026-09-24）：run 前对工作空间业务文件做快照（尽力而为，失败仅告警）。
     // 回滚入口：MCP `agent:snapshot_list` / `agent:snapshot_rollback`；
@@ -430,6 +443,7 @@ pub async fn run_pipeline(
                 &background,
                 &session_tool_outputs,
                 inject_hook,
+                carried_guidance,
             )
         });
         let results = join_all(futures).await;
@@ -1125,6 +1139,8 @@ async fn run_subtask(
 
     // S2（§4.11）InjectMailbox 安全点钩子（见 run_pipeline 注释）。
     inject_hook: Option<&InjectHook>,
+    // T5-b：本步开工时要带上的持续引导（见 `CarriedGuidance`）。
+    carried_guidance: Option<&CarriedGuidance>,
 ) -> (SubTaskOutput, (u64, u64)) {
     // 认知上下文绝对隔离：崭新的 messages，0 历史包袱。
     let t0 = Instant::now(); // 子任务级耗时基准（闭环日志用）
@@ -1305,6 +1321,13 @@ async fn run_subtask(
         user_content
     } else {
         format!("{}\n\n{}", user_content, graph_digest)
+    };
+    // T5-b：把"用户运行中补的话"带进这一步（每一步是独立上下文，不带就随上一步一起结束）。
+    // 拼在 user 消息而不是 system：system 是跨步骤逐字节不变的那段前缀（T4-a 的缓存判据），
+    // user 消息本来就每步都变，放这里一分钱缓存都不破。
+    let user_content = match carried_guidance.and_then(|f| f()) {
+        Some(block) if !block.trim().is_empty() => format!("{user_content}\n\n{block}"),
+        _ => user_content,
     };
     let mut messages: Vec<Value> = vec![
         json!({ "role": "system", "content": &system_prompt }),

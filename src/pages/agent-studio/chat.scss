@@ -780,6 +780,24 @@
     white-space: pre-wrap;
   }
 
+  /* 运行中追加引导（T5-b）：贴在插话气泡上方的状态行。
+     三档必须读得出差别——"还排着队"、"已经说到"、"没赶上安全点"是三件不同的事，
+     合成一句「已发送」就是替用户编一个没发生过的结论（同运行记录页两种中断两个标签的口径）。
+     文案在 chat/guidance-meta.ts（唯一出处），这里只管颜色。 */
+  &__guidance-flag {
+    font-size: 0.72rem;
+    line-height: 1.4;
+    color: var(--color-muted);
+
+    &--delivered {
+      color: var(--color-primary);
+    }
+
+    &--dropped {
+      opacity: 0.7;
+    }
+  }
+
   &__thinking {
     opacity: 0.6;
     font-style: italic;

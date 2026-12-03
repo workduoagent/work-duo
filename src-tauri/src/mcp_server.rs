@@ -593,6 +593,22 @@ async fn handle_jsonrpc(app: &AppHandle, req: &Value, session_id: Option<&str>) 
     }
 }
 
+/// `agent_get_run_progress` 取「最近一次工具调用名」的键名判据。
+///
+/// 这里原本写的是 `step.tool_name`，而 `types::ToolStep` 带
+/// `#[serde(rename_all = "camelCase")]` → 实际键名是 `toolName`，于是 `lastTool` **恒为空串**。
+/// 工具描述明写"lastTool=最近一次工具调用名"，外部驱动照描述判"卡在哪条工具上"就永远读不到
+/// （2026-12-04 写 T5-b 探针时踩到：被迫改从 `agent_get_run_trace` 的 events 自己找）。
+/// 保留 `tool_name` 作兜底只服务历史归档轨迹，不作现行键名。
+/// 单测拿**真实序列化出来的 `ToolStep`** 断言，字段改名会当场红。
+fn last_tool_of(payload: Option<&Value>) -> Option<String> {
+    let step = payload?.get("step")?;
+    step.get("toolName")
+        .or_else(|| step.get("tool_name"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+}
+
 /// 执行具体工具调用。
 async fn call_tool(app: &AppHandle, name: &str, args: &Value) -> Value {
     match name {
@@ -676,6 +692,25 @@ async fn call_tool(app: &AppHandle, name: &str, args: &Value) -> Value {
             let agent_id = args.get("agentId").and_then(|v| v.as_str()).map(|s| s.to_string());
             match commands::cancel_agent_task(rt, agent_id).await {
                 Ok(_) => json!({ "ok": true }),
+                Err(e) => json!({ "error": e }),
+            }
+        }
+        "agent_submit_guidance" => {
+            // T5-b：运行中追加引导。与前端输入框共用 commands::enqueue_run_guidance 一条实现，
+            // 只有 source 不同（审计表里要分得清这句话是谁发的）。
+            let rt = app.state::<AgentRuntime>();
+            let agent_id = args.get("agentId").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            match commands::enqueue_run_guidance(
+                app,
+                rt.inner(),
+                agent_id.as_deref(),
+                content,
+                crate::agent::engine::guidance::inject_source::MCP,
+            )
+            .await
+            {
+                Ok(r) => json!(r),
                 Err(e) => json!({ "error": e }),
             }
         }
@@ -841,12 +876,8 @@ async fn call_tool(app: &AppHandle, name: &str, args: &Value) -> Value {
                             }
                         }
                         "tool_started" => {
-                            if let Some(name) = p
-                                .and_then(|p| p.get("step"))
-                                .and_then(|s| s.get("tool_name"))
-                                .and_then(|v| v.as_str())
-                            {
-                                last_tool = name.to_string();
+                            if let Some(name) = last_tool_of(p) {
+                                last_tool = name;
                             }
                         }
                         _ => {}
@@ -1618,6 +1649,20 @@ assistantAnswer/thinkingContent——否则 agent_conversation_round 的正文�
             json!({ "type": "object", "properties": {
                 "agentId": { "type": "string", "description": "目标 Agent id（多任务并行时必填；省略则取唯一在跑任务）" }
             } }),
+        ),
+        tool(
+            "agent_submit_guidance",
+            "【运行中追加引导】往一条**正在跑**的单 Agent 运行里插一句话（T5-b）。用于跑到一半发现方向不对、要补一个约束、要提醒别看漏了某个文件——不必停下来重跑，也不必等它弹卡。\n\
+语义（这是硬边界，不是实现细节）：\
+- **排队到安全点**：这句话在下一个工具轮边界注入，**绝不打断当前正在执行的那一次工具调用**（拍板依据见方案附录 E.4 #2：打断在跑的工具会留下半截状态）。返回体里的 effective_at='next_tool_round' 就是这个意思。\n\
+- **不需要有卡待决**：与 agent_submit_recovery_decision 的 takeover 是两回事——那条必须步骤正受阻，这条随时可发。\n\
+- 单条 ≤2000 字、同一条运行两次间隔 ≥2 秒；超长按错误返回，不静默截断。无在跑任务、运行刚结束、内容为空也都报错（不是 Ok(false)）。\n\
+- **每一句都有下落**：入队即落 agent_run_inject（status=queued），注入时翻 delivered；若运行在安全点之前就到终点，这句翻 dropped 且**不会投给下一次运行**。可查该表，或看 agent_get_run_trace 里的 agent-run-guidance 事件。\n\
+- 生效对象是这条运行接下来的步骤，不回改已执行完的步骤产出。",
+            json!({ "type": "object", "properties": {
+                "agentId": { "type": "string", "description": "目标 Agent id（多任务并行时必填；省略则取唯一在跑任务）" },
+                "content": { "type": "string", "description": "要补的那一句话（≤2000 字，会被原样作为用户补充指示注入）" }
+            }, "required": ["content"] }),
         ),
         tool(
             "agent_get_run_logs",
@@ -2668,5 +2713,58 @@ mod trust_tests {
         assert_eq!(h1, sha256_hex("abc"));
         assert_ne!(h1, sha256_hex("abd"));
         assert_eq!(h1.chars().take(8).count(), 8);
+    }
+}
+
+#[cfg(test)]
+mod progress_shape_tests {
+    use super::*;
+
+    /// 观测面键名契约：`agent_get_run_progress.lastTool` 必须真读得到工具名。
+    ///
+    /// 断言取的是**真实序列化出来的事件载荷**（`AgentEventPayload` + `ToolStep`），
+    /// 不是手写的 JSON——手写的这份永远绿：字段加 `#[serde(rename_all="camelCase")]`
+    /// 那天（M0 之前就有）描述里的承诺就断了，而单元层没人发现。
+    #[test]
+    fn last_tool_reads_the_serialized_tool_step() {
+        let payload = crate::agent::events::AgentEventPayload {
+            event_type: "tool_started".into(),
+            step: Some(crate::agent::types::ToolStep {
+                call_id: "c1".into(),
+                tool_name: "native__execute_command".into(),
+                status: "running".into(),
+                sensitive: false,
+                args: None,
+                result: None,
+                duration_ms: None,
+                created_at: 1,
+                step: Some(1),
+                op: None,
+                path: None,
+                lines_added: None,
+                lines_removed: None,
+            }),
+            chunk: None,
+            message: None,
+            seq: None,
+            plan: None,
+            intent: None,
+            host_output: None,
+        };
+        let v = serde_json::to_value(&payload).unwrap();
+        // 先确认序列化形状就是 camelCase（这一步红说明有人改了 ToolStep 的 serde 属性）
+        assert!(
+            v.get("step").and_then(|s| s.get("toolName")).is_some(),
+            "ToolStep 序列化后没有 toolName 键，判据得跟着改：{v}"
+        );
+        assert_eq!(
+            last_tool_of(Some(&v)).as_deref(),
+            Some("native__execute_command"),
+            "描述承诺 lastTool=最近一次工具调用名，读不到就是对外契约的假绿"
+        );
+        // 反例要能给出不同答案：没有 step 段的事件不得凭空报出一个工具名
+        let no_step = serde_json::json!({ "type": "tool_finished" });
+        assert_eq!(last_tool_of(Some(&no_step)), None);
+        assert_eq!(last_tool_of(None), None);
     }
 }

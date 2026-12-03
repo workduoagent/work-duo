@@ -334,7 +334,7 @@ describe('DDL 单一事实源（F019 / F020）', () => {
     const version = /SCHEMA_VERSION:\s*(\d+)/.exec(init)?.[1]
     const updater = readFileSync(join(HERE, 'updater.sql'), 'utf8')
     const sections = [...updater.matchAll(/-{5,}\s*v(\d+)/g)].map((m) => Number(m[1]))
-    expect(version, 'init.sql 没有 SCHEMA_VERSION 标记').toBe('49')
+    expect(version, 'init.sql 没有 SCHEMA_VERSION 标记').toBe('50')
     expect(Math.max(...sections), 'updater.sql 末段版本号与 SCHEMA_VERSION 不一致').toBe(
       Number(version),
     )
@@ -617,5 +617,109 @@ describe('mapper SQL 的列名必须存在于真实 DDL', () => {
       const sql = b.replace(/\$\{(\w+)\}/g, (_s, k) => KNOWN_SUBS[k] ?? '0')
       expect(() => db.prepare(sql), sql.replace(/\s+/g, ' ').slice(0, 70)).not.toThrow()
     }
+  })
+})
+
+/**
+ * v50（AgentStudio 升级 T5-b 运行中追加引导）：一句插话从入队到落地必须有确定下落。
+ *
+ * 与 v49 同一手法——写侧在 Rust（`src-tauri/src/agent/engine/guidance.rs` 的 sqlx 直写），
+ * 列名是字符串，tsc 与 cargo 都查不出来。拼错的症状是「话确实投给模型了，审计里却查不到」，
+ * 于是"这句到底说没说到"重新变成只能猜的事——那正是 T5 整批要治的毛病。
+ */
+describe('DDL v50（T5-b 运行中追加引导的审计）', () => {
+  const COLS = [
+    'id',
+    'run_id',
+    'agent_id',
+    'session_id',
+    'source',
+    'content',
+    'status',
+    'created_at',
+    'delivered_at',
+  ]
+
+  it('agent_run_inject 建表即就位，写侧与读侧 SQL 同形可执行', () => {
+    const db = buildDb()
+    const cols = (
+      db.prepare('PRAGMA table_info(agent_run_inject)').all() as Array<{ name: string }>
+    ).map((c) => c.name)
+    for (const col of COLS) {
+      expect(cols, `agent_run_inject 缺列 ${col}（Rust INSERT 整条失败 → 插话没有审计）`).toContain(col)
+    }
+    expect(cols.sort()).toEqual([...COLS].sort())
+
+    // 写侧：与 guidance.rs::record_inject_in 的列序同形
+    db.exec(
+      `INSERT INTO agent_run_inject
+       (id, run_id, agent_id, session_id, source, content, status, created_at)
+       VALUES ('rnij-1','run-1','agt-1','sess-1','ui','改用 pytest 跑','queued',10)`,
+    )
+    // 读侧：与 guidance.rs::list_injects_of_run 同形
+    const rows = db
+      .prepare(
+        'SELECT id, source, status, created_at FROM agent_run_inject WHERE run_id=? ORDER BY created_at, id',
+      )
+      .all('run-1') as Array<{ id: string; status: string }>
+    expect(rows).toHaveLength(1)
+    expect(rows[0].status).toBe('queued')
+  })
+
+  it('delivered_at 只在真投递时才有值：没投递过就不许盖上时刻', () => {
+    const db = buildDb()
+    db.exec(
+      `INSERT INTO agent_run_inject (id, run_id, agent_id, source, content, status, created_at)
+       VALUES ('rnij-2','run-2','agt-1','mcp','先看测试再看实现','queued',11)`,
+    )
+    const before = db
+      .prepare('SELECT delivered_at FROM agent_run_inject WHERE id=?')
+      .get('rnij-2') as { delivered_at: number | null }
+    expect(before.delivered_at, '未投递却有投递时刻 = 审计在撒谎').toBeNull()
+
+    // 无会话通道（纯 MCP 驱动）的插话必须能落 NULL，而不是塞一个假会话 id
+    const noSession = db
+      .prepare('SELECT session_id FROM agent_run_inject WHERE id=?')
+      .get('rnij-2') as { session_id: string | null }
+    expect(noSession.session_id).toBeNull()
+  })
+
+  it('status 与 source 无默认值：省略必须报错，不许兜成一个像"已送达"的值', () => {
+    const db = buildDb()
+    expect(() =>
+      db.exec(
+        `INSERT INTO agent_run_inject (id, run_id, agent_id, content, created_at)
+         VALUES ('rnij-3','run-3','agt-1','少写两个必填字段',12)`,
+      ),
+    ).toThrow(/NOT NULL/)
+  })
+
+  it('主键防重：同一个 id 不得落两行（撞号会让一次排空把两条不同插话记成同一条）', () => {
+    const db = buildDb()
+    db.exec(
+      `INSERT INTO agent_run_inject (id, run_id, agent_id, source, content, status, created_at)
+       VALUES ('rnij-dup','run-4','agt-1','ui','第一句','queued',13)`,
+    )
+    expect(() =>
+      db.exec(
+        `INSERT INTO agent_run_inject (id, run_id, agent_id, source, content, status, created_at)
+         VALUES ('rnij-dup','run-5','agt-1','ui','第二句','queued',14)`,
+      ),
+    ).toThrow(/UNIQUE|PRIMARY/)
+  })
+
+  it('v50：updater.sql 建出的插话表与 init.sql 完全一致', () => {
+    const fromInit = buildDb()
+    const fromUpdater = buildUpdaterDb()
+    expect(colsByName(fromUpdater, 'agent_run_inject'), 'agent_run_inject 两路不同形').toEqual(
+      colsByName(fromInit, 'agent_run_inject'),
+    )
+  })
+
+  it('表名在 Rust 写侧与 DDL 只有一处定义（拼写漂移当场红）', () => {
+    const rust = readFileSync(join(HERE, '../../../src-tauri/src/agent/engine/guidance.rs'), 'utf8')
+    expect(rust).toContain('INSERT INTO agent_run_inject')
+    expect(rust).toContain('UPDATE agent_run_inject SET')
+    expect(rust).toContain('FROM agent_run_inject')
   })
 })

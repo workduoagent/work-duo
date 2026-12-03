@@ -89,6 +89,9 @@ pub struct AgentTaskState {
     pub recovery: Arc<crate::agent::hitl::recovery::RecoveryHub>,
     pub choice: Arc<ChoiceHub>,
     pub plan_approval: Arc<crate::agent::hitl::plan_approval::PlanApprovalHub>,
+    /// 运行中追加引导的信箱（T5-b）。生命周期跟状态束一样，但**归属靠 `begin`/`end`**：
+    /// 未绑定运行的信箱拒收插话，避免上一轮没投出去的话串进下一轮。
+    pub guidance: Arc<crate::agent::engine::guidance::GuidanceMailbox>,
 }
 
 impl AgentTaskState {
@@ -102,6 +105,7 @@ impl AgentTaskState {
             recovery: crate::agent::hitl::recovery::RecoveryHub::new(),
             choice: Arc::new(ChoiceHub::new()),
             plan_approval: crate::agent::hitl::plan_approval::PlanApprovalHub::new(),
+            guidance: crate::agent::engine::guidance::GuidanceMailbox::new(),
         }
     }
 }
@@ -160,6 +164,54 @@ impl Drop for RunningGuard {
         if let Ok(mut tasks) = self.tasks.lock() {
             tasks.remove(&self.agent_id);
         }
+    }
+}
+
+/// 插话信箱收尾守卫（T5-b）：`run_task` 退出时把仍未投递的引导标成 dropped 并广播。
+///
+/// 挂在 `run_task` 作用域而不是 `RunningGuard` 上，是因为本函数有七条提前 return
+/// （T5-a 数过）外加 panic 与预算 abort 两条非正常出口——守卫 Drop 覆盖全部，
+/// 逐条出口手工调用只能覆盖写代码时想到的那几条。
+struct GuidanceFlushGuard {
+    app: AppHandle,
+    mailbox: Arc<crate::agent::engine::guidance::GuidanceMailbox>,
+}
+
+impl Drop for GuidanceFlushGuard {
+    fn drop(&mut self) {
+        let binding = self.mailbox.binding();
+        let notes = self.mailbox.end();
+        if notes.is_empty() {
+            return;
+        }
+        let Some((run_id, agent_id, session_id)) = binding else {
+            tracing::warn!("[agent] run_task 收尾：{} 条插话取不到归属，未回写状态", notes.len());
+            return;
+        };
+        tracing::info!(
+            "[agent] run_task 收尾：{} 条运行中插话没赶上安全点，记未送达（run={run_id}）",
+            notes.len(),
+        );
+        let app = self.app.clone();
+        let ids: Vec<String> = notes.iter().map(|n| n.id.clone()).collect();
+        // 从 Drop 里派后台任务：sync 上下文 spawn 后台回写是本文件既有做法
+        // （见 `events::emit_task_done`），不阻塞退出。
+        // run 作用域显式重注（不靠 Drop 发生时的环境作用域——panic/abort 那条路上它可能已经退出），
+        // 否则 `dropped` 事件会落进 "" 桶，外部驱动就查不到这句为什么没投出去。
+        tauri::async_runtime::spawn(events::with_run_id_scope(
+            run_id.clone(),
+            async move {
+                crate::agent::engine::guidance::settle_injects(
+                    &app,
+                    &ids,
+                    crate::agent::engine::guidance::inject_status::DROPPED,
+                    &run_id,
+                    &agent_id,
+                    session_id.as_deref(),
+                )
+                .await;
+            },
+        ));
     }
 }
 
@@ -267,6 +319,51 @@ impl AgentRuntime {
         // wait() 第一轮 take 走 → 新任务刚进门禁就被误判「用户取消」终止（真机 2026-09-17
         // 出现两次）。与 cancel_flag / recovery 的启动重置同源同必要。
         task.plan_approval.reset();
+
+        // 0.2) 运行中追加引导（T5-b）：先把信箱绑到这一次 run 上，再挂收尾守卫。
+        //
+        // 归属 id 只能从这里取：`events::current_run_id()` 是 commands.rs 在 spawn 顶层注入的
+        // task_local，两条运行链路（`run_agent_task` / `run_task_ex`）注的是同一个 rid，
+        // 也正是 `agent_run` 台账用的那个**真** run_id。刻意不用 `cfg.round_id`——那才是 P3
+        // 说的"一名两义"现场（`ToolContext.run_id` 被赋成 round_id），插话审计要跟台账同源。
+        // 取不到就不绑定：未绑定的信箱拒收插话（见 `guidance::claim`）。
+        let guidance_rid = events::current_run_id();
+        if guidance_rid.is_empty() {
+            tracing::warn!("[agent] run_task: run 作用域未注入，本轮不接受运行中插话");
+        } else {
+            let leftover = task
+                .guidance
+                .begin(&guidance_rid, &cfg.agent_id, cfg.session_id.as_deref());
+            if !leftover.is_empty() {
+                // 复用旧状态束的竞态窗口（见 `guidance::begin`）：上一轮的插话标成未送达，
+                // 不许静默消失——留在库里当 queued 就是谎称"还会投出去"。
+                let app_bg = app.clone();
+                let rid_bg = guidance_rid.clone();
+                let agent_bg = cfg.agent_id.clone();
+                let ids: Vec<String> = leftover.iter().map(|n| n.id.clone()).collect();
+                tauri::async_runtime::spawn(events::with_run_id_scope(
+                    rid_bg.clone(),
+                    async move {
+                        crate::agent::engine::guidance::settle_injects(
+                            &app_bg,
+                            &ids,
+                            crate::agent::engine::guidance::inject_status::DROPPED,
+                            &rid_bg,
+                            &agent_bg,
+                            None,
+                        )
+                        .await;
+                    },
+                ));
+            }
+        }
+        // 任一出口退出 run_task（正常收尾 / 七条提前 return / panic / 预算到点被 abort）
+        // 都把没投出去的插话标成 dropped。写成守卫而不是在每条出口各调一次：
+        // T5-a 已经数过这里有七条提前收口，再让每个新增分支背一遍"记得清信箱"必然漏。
+        let _guidance_flush = GuidanceFlushGuard {
+            app: app.clone(),
+            mailbox: task.guidance.clone(),
+        };
 
         // 0.1) 动态重算并回写 tools_tokens：按当前已解析的 MCP/Skill 工具数覆盖写入会话表，
         //    中途移除 Skill / 停用（解绑）MCP 后，下一轮会自动下调；重新绑定则上调。
@@ -634,6 +731,64 @@ impl AgentRuntime {
         if !initial_context.is_empty() {
             graph.set_session_initial_context(&session_id, &initial_context);
         }
+        // T5-b 第 1 步：把小分队的插话接线搬到单 Agent。消费点**不是新造的**——
+        // `pipeline.rs` 工具轮边界那段（注释原话「绝不撕裂工具调用」）一直在等一个钩子，
+        // 此前这里硬传 `None`。闭包只做三件事：排空信箱 → 渲染文案 → 把"已投递"异步回写，
+        // 不阻塞执行轮（同小分队 `squad_orchestrator.rs` 的 live inject 钩子形状）。
+        //
+        // 同时接上 `carried_guidance`（T5-b 真机补的那一半）：每个步骤是独立的微 ReAct 上下文，
+        // 只在前者里出现一次的引导会随该步骤一起结束，后面的步骤根本不认它。
+        let guidance_hook: Option<crate::agent::engine::pipeline::InjectHook> =
+            if guidance_rid.is_empty() {
+                None
+            } else {
+                let app_c = app.clone();
+                let mb = task.guidance.clone();
+                let rid_c = guidance_rid.clone();
+                let agent_c = cfg.agent_id.clone();
+                let session_c = cfg.session_id.clone();
+                Some(Arc::new(move || {
+                    let notes = mb.drain();
+                    if notes.is_empty() {
+                        return Vec::new();
+                    }
+                    let msgs: Vec<String> = notes
+                        .iter()
+                        .map(|n| crate::agent::engine::guidance::format_guidance_user_msg(&n.content))
+                        .collect();
+                    let app2 = app_c.clone();
+                    let rid2 = rid_c.clone();
+                    let agent2 = agent_c.clone();
+                    let session2 = session_c.clone();
+                    let ids: Vec<String> = notes.iter().map(|n| n.id.clone()).collect();
+                    // 🔴 后台回写必须重注 run 作用域：`tokio::spawn` 不继承 task_local
+                    // （events.rs 的 F014 回归锚写的就是这件事），不包的话
+                    // `agent-run-guidance` 事件会落进 "" 桶——`agent_get_run_trace` 查不到，
+                    // 真机 2026-12-04 第一次跑判据就栽在这里（库里有行、trace 里没事件）。
+                    tauri::async_runtime::spawn(events::with_run_id_scope(
+                        rid2.clone(),
+                        async move {
+                            crate::agent::engine::guidance::settle_injects(
+                                &app2,
+                                &ids,
+                                crate::agent::engine::guidance::inject_status::DELIVERED,
+                                &rid2,
+                                &agent2,
+                                session2.as_deref(),
+                            )
+                            .await;
+                        },
+                    ));
+                    msgs
+                }))
+            };
+        let carried_guidance: Option<crate::agent::engine::pipeline::CarriedGuidance> =
+            if guidance_rid.is_empty() {
+                None
+            } else {
+                let mb = task.guidance.clone();
+                Some(Arc::new(move || mb.carried_block()))
+            };
         let result = crate::agent::engine::pipeline::run_pipeline(
             app,
             &cfg,
@@ -645,8 +800,10 @@ impl AgentRuntime {
             &task.cancel_flag,
             &task.recovery,
             false,
-            // S2（§4.11）：单 Agent 路径无小分队插话信箱，None=安全点钩子不生效。
-            None,
+            // S2（§4.11）→ T5-b：单 Agent 路径现在有自己的插话信箱（None 只剩一种情况：
+            // run 作用域没注入，那时连审计归属都没有，接上钩子也记不了送达）。
+            guidance_hook.as_ref(),
+            carried_guidance.as_ref(),
         )
         .await;
         // 收尾：保存会话子图快照（完整子图，供后续检索/复盘）。
@@ -1390,6 +1547,47 @@ mod tests {
             shipped.matches("persist_aborted_round(").count(),
             8,
             "提前收尾回填的出处数量变了：新增分支要同步补调用并更新此数"
+        );
+    }
+
+    /// T5-b 回归锚（真机 2026-12-04 第一版判据就栽在这里）：
+    /// **插话状态的后台回写必须重注 run 作用域**，否则 `agent-run-guidance` 事件落进 `""` 桶，
+    /// 库里有行、`agent_get_run_trace` 里却查不到——外部驱动读不到"这句到底投没投"。
+    /// `tokio::spawn` 不继承 task_local 是 events.rs 里 F014 已经记过一次的老坑（见那条注释），
+    /// 这次是我自己又踩了一遍，所以按行钉住而不是靠 review 记住。
+    #[test]
+    fn guidance_settles_reenter_the_run_scope() {
+        let shipped = include_str!("runtime.rs").split("#[cfg(test)]").next().unwrap_or("");
+        let lines: Vec<&str> = shipped.lines().collect();
+        let mut checked = 0usize;
+        for (i, l) in lines.iter().enumerate() {
+            if !l.contains("guidance::settle_injects(") {
+                continue;
+            }
+            checked += 1;
+            let from = i.saturating_sub(8);
+            assert!(
+                lines[from..i].iter().any(|p| p.contains("with_run_id_scope(")),
+                "L{} 的插话回写没有重注 run 作用域，事件会落进空 run 桶",
+                i + 1,
+            );
+        }
+        // 三处：起播残留清账 / 安全点投递 / 收尾未投递（守卫）
+        assert_eq!(checked, 3, "插话回写的出处数量变了（应正好三处），扫描锚可能已失效");
+    }
+
+    /// T5-b：持续引导必须真的接进步骤上下文（只接 InjectHook 的那一版，插话随步骤一起结束）。
+    #[test]
+    fn carried_guidance_is_wired_into_the_pipeline() {
+        let shipped = include_str!("runtime.rs").split("#[cfg(test)]").next().unwrap_or("");
+        assert!(
+            shipped.contains("let carried_guidance: Option<crate::agent::engine::pipeline::CarriedGuidance>"),
+            "单 Agent 路径没有构造持续引导钩子"
+        );
+        assert!(
+            shipped.contains("carried_guidance.as_ref(),\n        )\n        .await;")
+                || shipped.contains("carried_guidance.as_ref(),"),
+            "run_pipeline 没有收到持续引导参数"
         );
     }
 }

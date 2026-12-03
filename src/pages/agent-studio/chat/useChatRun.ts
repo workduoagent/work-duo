@@ -9,8 +9,10 @@
  */
 import { useCallback, useEffect, useRef, type Dispatch, type SetStateAction } from 'react'
 import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { fe } from '@/core/logBridge'
 import { isTauri } from '@/core/config'
+import { useNotify } from '@/components/ui/notify'
 import {
   appendRound,
   createSession,
@@ -27,6 +29,7 @@ import type { BranchFromStepInput, BranchStep, PlanDAG } from '../session/types'
 import type { AgentInfo, AgentConversationSession } from '@/types/core'
 import { useAttachments } from './useAttachments'
 import { AVG_TOOL_TOKENS, estimateTokens } from './file-helpers'
+import type { GuidanceStatus } from './guidance-meta'
 import type { BoundMcpServer, ChatMessage } from './types'
 
 type AgentSessionState = ReturnType<typeof useAgentSession>
@@ -113,6 +116,8 @@ export function useChatRun(opts: {
   const { isRunning, streamingText, thoughts, toolSteps, segments, kbSources, planSteps, planBranch, run, reset, lastTaskUsage } =
     opts.session
 
+  // 插话被拒（过长 / 太频繁 / 运行已结束）要当场说得出口，不能只打在控制台。
+  const { message } = useNotify()
   const replyStartRef = useRef<number | null>(null)
   const prevIsRunningRef = useRef(false)
   const roundIdRef = useRef<string | null>(null)
@@ -266,11 +271,89 @@ export function useChatRun(opts: {
     [allSkills, allMcps, allPlugins],
   )
 
+  /**
+   * 运行中追加引导（T5-b 第 3 步）：把这句话说给**正在跑的那次运行**，不起新一轮任务。
+   *
+   * 三条不能含糊的地方：
+   *  - 气泡插在"进行中的回答"之前而不是之后：`displayMessages` 的流式回填与终态固化都按
+   *    「最后一条是 agent 气泡」定位，往后追加会让正在打字的回答瞬间失去 live 态（连终态落库都跳过）。
+   *  - 附件与 @提及 挡住并说明，不静默丢弃：插话只把文字交给引擎，带上去会让人以为附件已生效。
+   *  - 排队语义写在标签上（`guidance-meta.ts`），不让人以为立刻打断当前这一步。
+   */
+  const sendGuidance = useCallback(
+    async (text: string) => {
+      if (!agent) return
+      if (pendingAttachments.length) {
+        message.error('运行中插话只带文字：请先移除附件，或等本轮结束后再发').then()
+        return
+      }
+      if (mentionTags.length) {
+        message.error('运行中插话不解析 @提及：请先移除标签，或等本轮结束后再发').then()
+        return
+      }
+      try {
+        const res = await invoke<{
+          guidanceId: string
+          runId: string
+          status: string
+          effectiveAt: string
+          pending: number
+        }>('submit_run_guidance', { agentId: agent.id, input: { content: text } })
+        setInput('')
+        setInputHeight(48)
+        setMessages((prev) => {
+          const note: ChatMessage = {
+            id: `g-${res.guidanceId}`,
+            role: 'user',
+            content: text,
+            createdAt: Date.now(),
+            guidance: { id: res.guidanceId, status: 'queued' },
+          }
+          const last = prev[prev.length - 1]
+          const liveAgentTail = !!last && last.role === 'agent' && last.id !== 'welcome'
+          const at = liveAgentTail ? prev.length - 1 : prev.length
+          return [...prev.slice(0, at), note, ...prev.slice(at)]
+        })
+      } catch (e) {
+        message.error(`插话没送出去：${e instanceof Error ? e.message : String(e)}`).then()
+      }
+    },
+    [agent, message, mentionTags.length, pendingAttachments.length, setInput, setInputHeight, setMessages],
+  )
+
+  // 插话状态回写（T5-b）：queued → delivered | dropped 各推一次，按 guidanceId 找那条气泡翻标签。
+  // 不订这条的话，界面会永远停在"已排队"——运行其实结束了，那句没赶上安全点。
+  useEffect(() => {
+    if (!isTauri) return
+    const unsub = listen<{ guidanceId: string; sessionId?: string; status: GuidanceStatus }>(
+      'agent-run-guidance',
+      (ev) => {
+        const sid = ev.payload.sessionId
+        if (sid && activeSessionId && sid !== activeSessionId) return
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.guidance?.id === ev.payload.guidanceId
+              ? { ...m, guidance: { ...m.guidance, status: ev.payload.status } }
+              : m,
+          ),
+        )
+      },
+    )
+    return () => void unsub.then((fn) => fn())
+  }, [activeSessionId, setMessages])
+
   const send = useCallback(() => {
     // 序列化：@标签 作为前缀，再拼接自由文本；token 用 skill.identifier（稳定、无空格），label 仅用于展示
     const mentionPrefix = mentionTags.map((t) => `@${t.token}`).join(' ')
     const text = [mentionPrefix, input.trim()].filter(Boolean).join(' ').trim()
-    if (!text || isRunning || !agent) return
+    if (!text || !agent) return
+    // T5-b 第 3 步 / P9：运行中不再"直接吞掉这次发送"（旧实现是
+    // `if (!text || isRunning || !agent) return`，用户敲了字、点了发送、界面毫无反应）。
+    // 现在这句话改走插话信箱，排队到下一个工具轮边界生效，不起新一轮任务。
+    if (isRunning) {
+      void sendGuidance(text)
+      return
+    }
 
     const userMsg: ChatMessage = {
       id: `u-${Date.now()}`,
@@ -337,15 +420,19 @@ export function useChatRun(opts: {
         enabledPluginIds,
       })
     })
-  }, [input, isRunning, agent, run, workspaceDir, pendingAttachments, ensureRound, removedSkillIds, removedMcpIds, disabledMcpToolIds, removedPluginIds, mentionTags])
+  }, [input, isRunning, agent, run, sendGuidance, workspaceDir, pendingAttachments, ensureRound, removedSkillIds, removedMcpIds, disabledMcpToolIds, removedPluginIds, mentionTags])
 
   /** 重新生成：以上一轮 user 消息为 prompt 再跑一次，替换当前 agent 回复。 */
   const handleRegenerate = useCallback(
     (msgId: string) => {
       const idx = messages.findIndex((m) => m.id === msgId)
       if (idx <= 0 || !agent) return
-      const userMsg = messages[idx - 1]
-      if (userMsg.role !== 'user') return
+      // 「本轮的提问」要跳过运行中插进去的话（T5-b）：那条也是 user 角色，但它不是一轮提问，
+      // 照着它重跑会把"补的一句约束"当成整道题重发一遍。
+      let from = idx - 1
+      while (from > 0 && messages[from]?.guidance) from -= 1
+      const userMsg = messages[from]
+      if (!userMsg || userMsg.role !== 'user') return
       reset()
       setMessages((prev) => {
         const base = prev.slice(0, idx)
@@ -493,6 +580,8 @@ export function useChatRun(opts: {
 
   return {
     send,
+    // 运行中追加引导（T5-b）：send 在 isRunning 分支里调它，独立导出供「重发这一句」等入口复用。
+    sendGuidance,
     handleRegenerate,
     handleApplyBranch,
     handleBranchFromStep,

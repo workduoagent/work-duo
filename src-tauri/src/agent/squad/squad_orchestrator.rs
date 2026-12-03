@@ -3624,6 +3624,9 @@ async fn run_member_subtask(
                 &recovery,
                 unattended,
                 inject_hook.as_ref(),
+                // T5-b 的持续引导只属于单 Agent：小分队的插话按成员/任务定向，
+                // 没有"接下来每一步都带着"这个概念（按 E.3「不动小分队那套」传 None）。
+                None,
             ),
         ),
     )

@@ -239,6 +239,15 @@ pub(crate) async fn run_tool_calls_round(
     let mut risk_target = false;
     let mut iter_changed_files: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut iter_read_files: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // 接管补充指示（审批 Takeover 时捕获）。T5-b 第 5 步改的是**落点与次数**，不是文案来源：
+    //  ① 落点：原来每条工具调用执行完就当场插一条 user 消息，位置落在
+    //     `assistant(tool_calls)` 与它剩下的 tool 结果**之间**——而本文件上方注释自己就写着
+    //     "assistant.tool_calls 后必须跟对应 tool 消息"。现统一挪到整轮 tool 结果齐了之后、
+    //     下一次 LLM 调用之前，与 T5-b 插话信箱的安全点是同一个位置。
+    //  ② 次数：同一轮里用户对多张卡填了同一段指示，原来会重复追加 N 条；现在按内容去重。
+    // 施工图（附录 E.2 第 5 步）把成因写成"变量在多次工具调用间复用"，那条不成立：
+    // `takeover_guidance` 原本就声明在循环体内。实况记在值守手册与方案落地实况里。
+    let mut takeover_notes: Vec<String> = Vec::new();
 
     for tc in &outcome.tool_calls {
         let (call_id, tool_name, args) = match parse_tool_call(tc) {
@@ -379,8 +388,6 @@ pub(crate) async fn run_tool_calls_round(
             lines_removed: None,
         });
 
-        // 接管补充指示（审批 Takeover 时捕获，执行后注入下一轮 user 消息）
-        let mut takeover_guidance: Option<String> = None;
         // 只读规划档的拒绝：不弹卡、不执行，把原因作为工具结果回灌——模型需要知道
         // "这一轮只许看和想"，否则会反复重试同一动作直到熔断。
         if let crate::agent::hitl::gate::Gate::Refuse(reason) = &gate {
@@ -444,7 +451,7 @@ pub(crate) async fn run_tool_calls_round(
             let host_outcome = await_approval(app, approval, &req, suspended, "Host").await;
             match &host_outcome {
                 ApprovalOutcome::Approve => {}
-                ApprovalOutcome::Takeover(g) => takeover_guidance = Some(g.clone()),
+                ApprovalOutcome::Takeover(g) => takeover_notes.push(g.clone()),
                 ApprovalOutcome::Skip => {
                     // 用户明确说算了：本工具不执行，整步继续（下一步未必需要它）。
                     record_unexecuted_tool(
@@ -550,7 +557,7 @@ pub(crate) async fn run_tool_calls_round(
             match &approval_outcome {
                 ApprovalOutcome::Approve => {}
                 ApprovalOutcome::Takeover(g) => {
-                    takeover_guidance = Some(g.clone());
+                    takeover_notes.push(g.clone());
                 }
                 ApprovalOutcome::Skip => {
                     // 用户明确说算了：本工具不执行，整步继续（下一步未必需要它）。
@@ -657,7 +664,7 @@ pub(crate) async fn run_tool_calls_round(
             match &approval_outcome {
                 ApprovalOutcome::Approve => {}
                 ApprovalOutcome::Takeover(g) => {
-                    takeover_guidance = Some(g.clone());
+                    takeover_notes.push(g.clone());
                 }
                 ApprovalOutcome::Skip => {
                     // 用户明确说算了：本工具不执行，整步继续（下一步未必需要它）。
@@ -836,13 +843,13 @@ pub(crate) async fn run_tool_calls_round(
             "tool_call_id": call_id,
             "content": result_text
         }));
-        // 接管并继续：把用户补充指示注入下一轮 user 消息，引导子任务重跑方向。
-        if let Some(g) = &takeover_guidance {
-            messages.push(json!({
-                "role": "user",
-                "content": format!("（用户接管并补充指示：{}）", g)
-            }));
-        }
+    }
+
+    // T5-b 第 5 步：整轮的 tool 结果都齐了，才把用户在这轮里补的话插进去。
+    // 位置与去重都收在这里，循环体内不再有任何 user 消息落点（机检
+    // `user_guidance_is_appended_only_after_the_tool_call_loop` 钉的就是这条边界）。
+    for msg in takeover_user_msgs(&takeover_notes) {
+        messages.push(json!({ "role": "user", "content": msg }));
     }
 
     ToolRoundStats {
@@ -882,6 +889,88 @@ fn detect_kind(tool_name: &str, args: &Value) -> String {
         // 把 path/command 等字段透传给前端做友好展示
         let _ = args;
         "other".into()
+    }
+}
+
+/// 把本轮捕获的接管指示渲染成待注入的 user 消息：去空白、按内容去重、保序（T5-b 第 5 步）。
+///
+/// 抽成纯函数是为了让"同一条指示一轮只说一次"这件事能被单测钉住——挂在这条链上的
+/// 行为测试需要 AppHandle 与一张真审批卡，源码扫描又只能证明"没别的地方插话"，
+/// 证明不了去重真的发生。
+fn takeover_user_msgs(notes: &[String]) -> Vec<String> {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    notes
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .filter(|s| seen.insert((*s).to_string()))
+        .map(crate::agent::engine::guidance::format_guidance_user_msg)
+        .collect()
+}
+
+#[cfg(test)]
+mod t5b_tests {
+    use super::*;
+
+    /// 判别性判据（同一条指示在一轮里说了两次 vs 说了两句不同的话，答案必须不同）：
+    /// 重复的必须塌成一条，不重复的必须一条不少。
+    #[test]
+    fn identical_takeover_notes_collapse_but_distinct_ones_do_not() {
+        let dup = takeover_user_msgs(&[
+            "先别动配置文件".to_string(),
+            "先别动配置文件".to_string(),
+        ]);
+        assert_eq!(dup.len(), 1, "同一轮里同一段指示只许注入一次");
+        let two = takeover_user_msgs(&[
+            "先别动配置文件".to_string(),
+            "改用 pytest 跑".to_string(),
+        ]);
+        assert_eq!(two.len(), 2, "两句不同的指示不许被去重吃掉");
+        assert!(
+            two[0].contains("先别动配置文件") && two[1].contains("改用 pytest 跑"),
+            "顺序必须按用户说的先后，不能倒过来"
+        );
+    }
+
+    #[test]
+    fn blank_takeover_notes_are_not_injected_as_empty_turns() {
+        // 审批卡上选了「接管并继续」但没填内容：空串进上下文只会让模型看到一句废话。
+        assert!(takeover_user_msgs(&[]).is_empty());
+        assert!(takeover_user_msgs(&["   ".to_string(), "\n".to_string()]).is_empty());
+    }
+
+    /// 机检（§8 第 3 条，防 P10 那类"换个地方再犯"）：
+    /// **用户的话只能落在整轮 tool 结果之后**，不许再插回工具调用序列中间。
+    /// 判据取源码形状——这条链上没有任何单元测试能构造出"一张真审批卡 + 并行 tool_calls"，
+    /// 而回归恰恰发生在有人把 push 挪回循环体里的那一刻。
+    #[test]
+    fn user_guidance_is_appended_only_after_the_tool_call_loop() {
+        let shipped = include_str!("tool_round.rs").split("#[cfg(test)]").next().unwrap_or("");
+        let loop_at = shipped
+            .find("for tc in &outcome.tool_calls {")
+            .expect("找不到工具调用循环，扫描锚已失效");
+        let after_loop_at = shipped
+            .find("// T5-b 第 5 步：整轮的 tool 结果都齐了")
+            .expect("找不到循环后的注入块，扫描锚已失效");
+        assert!(after_loop_at > loop_at, "注入块必须排在循环之后");
+        let loop_body = &shipped[loop_at..after_loop_at];
+        assert_eq!(
+            loop_body.matches("\"role\": \"user\"").count(),
+            0,
+            "工具调用循环体内又出现了 user 消息落点：那会把话插进 assistant(tool_calls) 与它的 tool 结果之间"
+        );
+        // 循环之后只有一处 user 落点（多一处就是有人另开了一条注入通道）
+        let tail = &shipped[after_loop_at..];
+        assert_eq!(
+            tail.matches("\"role\": \"user\"").count(),
+            1,
+            "循环后的 user 注入出处应正好一处"
+        );
+        // 文案出处唯一：guidance::format_guidance_user_msg（信箱与接管共用一份，不分叉）
+        assert!(
+            shipped.contains("crate::agent::engine::guidance::format_guidance_user_msg"),
+            "接管指示应复用信箱那份文案，别再拼一条"
+        );
     }
 }
 
