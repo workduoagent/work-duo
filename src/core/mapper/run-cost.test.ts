@@ -169,6 +169,8 @@ describe('运行成本归因（T3-c）', () => {
     const a = aggregateRunCost(withCache, { promptTokens: 1000, completionTokens: 10 })
     expect(a.cachedPromptTotal).toBe(400)
     expect(a.cachedReportedCalls, '报了 0 也算"报过"，否则覆盖率会虚高').toBe(2)
+    // "报过"与"真命中"是两个数：界面上说成"覆盖 2/2 次"会被读成两次都命中了
+    expect(a.cachedHitCalls).toBe(1)
     expect(a.steps[0].cachedPromptTokens).toBe(400)
 
     // 同一个 usage 事件但完全没有 cachedTokens 字段 ⇒ 整轮判"网关未报"

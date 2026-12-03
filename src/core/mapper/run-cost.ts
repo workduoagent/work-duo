@@ -112,8 +112,14 @@ export interface RunCost {
    * 注意这与"报了但都是 0"不同，后者说明缓存机制存在但没命中。
    */
   cachedPromptTotal?: number
-  /** 报过缓存命中的调用次数（0 且 cachedPromptTotal 有值是不可能的；两者一起才说得清覆盖面）。 */
+  /**
+   * 网关**报了这个字段**的调用次数（含报 0 的）。
+   * 与 `cachedHitCalls` 必须分开：44 次都报、其中只有 30 次真命中，
+   * 说成"覆盖 44/44 次"会被读成"44 次都命中了"——这是我自己写错过的一版文案。
+   */
   cachedReportedCalls: number
+  /** 真命中的调用次数（`cachedTokens > 0`）。 */
+  cachedHitCalls: number
   /**
    * 记账减去所有 `agent-llm-usage` 事件 = **不发这个事件的调用**合计
    * （规划、意图分类）。由减法得出，所以它本身不构成校验；
@@ -211,6 +217,7 @@ export function aggregateRunCost(
   // 与 `cachedPrompt === 0 && cachedCalls > 0`（透传了但从未命中）是两个不同结论。
   let cachedPrompt = 0
   let cachedCalls = 0
+  let cachedHitCalls = 0
 
   for (const e of ordered) {
     const p = e.payload ?? {}
@@ -259,6 +266,7 @@ export function aggregateRunCost(
         b.cachedReportedCalls += 1
         cachedPrompt += p.cachedTokens
         cachedCalls += 1
+        if (p.cachedTokens > 0) cachedHitCalls += 1
       }
     }
     if (e.event === 'agent-task-done' || e.event === 'agent-task-error') close(ts)
@@ -325,6 +333,7 @@ export function aggregateRunCost(
     },
     cachedPromptTotal: cachedCalls > 0 ? cachedPrompt : undefined,
     cachedReportedCalls: cachedCalls,
+    cachedHitCalls,
     unrecordedPromptTokens,
     unrecordedCompletionTokens,
     totalPromptTokens: totals.promptTokens,

@@ -721,9 +721,10 @@ export default function RunRecordsPage() {
                 <p className="runs__cost-cache">
                   {cost.cachedPromptTotal === undefined
                     ? `网关未在响应里报缓存命中（${cost.recordedCalls} 次逐次用量事件都没有 prompt_tokens_details 字段）——本轮无法证明前缀有没有被复用。`
-                    : `网关报出缓存命中 ${cost.cachedPromptTotal.toLocaleString()} token，覆盖 ${cost.cachedReportedCalls}/${cost.recordedCalls} 次逐次用量调用` +
-                      (cost.totalPromptTokens > 0
-                        ? `，占整轮输入的 ${((cost.cachedPromptTotal / cost.totalPromptTokens) * 100).toFixed(0)}%`
+                    : `网关报出缓存命中 ${cost.cachedPromptTotal.toLocaleString()} token，占整轮输入的 ${((cost.cachedPromptTotal / cost.totalPromptTokens) * 100).toFixed(0)}%` +
+                      `——${cost.recordedCalls} 次调用都报了这个字段，其中 ${cost.cachedHitCalls} 次真命中` +
+                      (cost.cachedHitCalls < cost.cachedReportedCalls
+                        ? `（${cost.cachedReportedCalls - cost.cachedHitCalls} 次报了 0：那次没吃到缓存）`
                         : '')}
                 </p>
                 {cost.unrecordedPromptTokens > 0 && (
