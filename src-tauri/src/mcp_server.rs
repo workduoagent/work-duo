@@ -1565,7 +1565,7 @@ assistantAnswer/thinkingContent——否则 agent_conversation_round 的正文�
         ),
         tool(
             "agent_get_status",
-            "查询 run_id 的当前状态（含审批/恢复挂起详情）。返回 AgentStatusDetail：status(running|done|error) / agentId / waitingApproval / recoveryWaiting / pending。pending 三形态：{kind:'tool',request}（调 agent_submit_approval）、{kind:'plan',goal,stepCount}（调 agent_submit_plan_decision）、{kind:'recovery',request:{step,title,reason,summary,tier,…}}（调 agent_submit_recovery_decision）。",
+            "查询 run_id 的当前状态（含审批/恢复挂起详情）。返回 AgentStatusDetail：status(running | succeeded | partial | blocked | failed | cancelled；台账未落上时退回 done|error|cancelled) / endedReason(done | completed_with_skips | orphaned | …) / agentId / waitingApproval / recoveryWaiting / pending。pending 三形态：{kind:'tool',request}（调 agent_submit_approval）、{kind:'plan',goal,stepCount}（调 agent_submit_plan_decision）、{kind:'recovery',request:{step,title,reason,summary,tier,…}}（调 agent_submit_recovery_decision）。**判成功要看 status=='succeeded' 且 endedReason=='done'**；`partial` 表示有步骤被跳过或没拿到授权，不是成功。等状态变化请用 agent_wait_for_state，别轮询本工具。必填是 run_id（不是 agentId）。",
             json!({ "type": "object", "properties": { "run_id": { "type": "string" } }, "required": ["run_id"] }),
         ),
         tool(
@@ -1589,7 +1589,7 @@ assistantAnswer/thinkingContent——否则 agent_conversation_round 的正文�
                 "approvalId": { "type": "string", "description": "审批 id（来自 agent_get_status 返回的 pending.request.approvalId）" },
                 "decision": { "type": "string", "enum": ["approve", "skip", "takeover"], "description": "approve=授权执行 / skip=跳过本次调用 / takeover=授权+注入补充指示" },
                 "guidance": { "type": "string", "description": "takeover 时的补充指示（可空，空等价于 approve）" },
-                "remember": { "type": "boolean", "description": "本任务内记住该授权（同信号后续操作不再询问），默认 false" },
+                "remember": { "type": "boolean", "description": "**仅 host 域有效**：记住该服务器授权（本任务内同操作不再询问），默认 false。本地工具审批已无记住机制（M1-3③ 第4步撤销：过去的键是信号粒度、不含参数，批准一次等于放过整类操作），本地卡的 grantKey 恒为 null，传 remember 不产生任何效果。" },
                 "grantKey": { "type": "string", "description": "策略授权 key（与 pending.request.grantKey 配对；remember=true 时必带）" }
             }, "required": ["approvalId", "decision"] }),
         ),
