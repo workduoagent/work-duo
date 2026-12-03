@@ -66,38 +66,6 @@ pub enum ApprovalOutcome {
 static SQUAD_APPROVALS: std::sync::Mutex<Option<std::collections::HashMap<String, (String, String, String, oneshot::Sender<ApprovalOutcome>)>>> =
     std::sync::Mutex::new(None);
 
-/// 成员同工具授权短时记忆（复查修复 09-30）：用户对 (小分队, 成员, 工具) 显式批准一次后，
-/// TTL 内同类调用自动放行——架构师类成员连写 N 个文件不再连弹 N 次审批。
-/// 高危（L3）一律不走记忆；仅人工批准写入（240s 兜底自动批不写入，不自动续期）。
-static SQUAD_MEMBER_REMEMBER: std::sync::Mutex<Option<std::collections::HashMap<String, std::time::Instant>>> =
-    std::sync::Mutex::new(None);
-const SQUAD_MEMBER_REMEMBER_TTL: std::time::Duration = std::time::Duration::from_secs(600);
-
-fn member_remember_key(squad_id: &str, agent_id: &str, tool: &str) -> String {
-    format!("{squad_id}|{agent_id}|{tool}")
-}
-
-fn member_remember_hit(squad_id: &str, agent_id: &str, tool: &str) -> bool {
-    let key = member_remember_key(squad_id, agent_id, tool);
-    let mut g = SQUAD_MEMBER_REMEMBER.lock().unwrap_or_else(|e| e.into_inner());
-    let map = g.get_or_insert_with(std::collections::HashMap::new);
-    match map.get(&key) {
-        Some(t) if t.elapsed() < SQUAD_MEMBER_REMEMBER_TTL => true,
-        Some(_) => {
-            map.remove(&key);
-            false
-        }
-        None => false,
-    }
-}
-
-fn member_remember_insert(squad_id: &str, agent_id: &str, tool: &str) {
-    let key = member_remember_key(squad_id, agent_id, tool);
-    let mut g = SQUAD_MEMBER_REMEMBER.lock().unwrap_or_else(|e| e.into_inner());
-    let map = g.get_or_insert_with(std::collections::HashMap::new);
-    map.retain(|_, t| t.elapsed() < SQUAD_MEMBER_REMEMBER_TTL); // 顺带清理过期项
-    map.insert(key, std::time::Instant::now());
-}
 
 /// 成员 run 结束/取消时清理该成员的全局审批 sender 与短时授权记忆。
 /// 防止取消后的 approvalId 残留在 SQUAD_APPROVALS，后续 UI 继续看到旧卡或误路由。
@@ -116,12 +84,6 @@ pub fn clear_member_approvals(squad_id: &str, agent_id: &str) -> usize {
                 removed += 1;
             }
         }
-    }
-    drop(g);
-    let prefix = format!("{squad_id}|{agent_id}|");
-    let mut rg = SQUAD_MEMBER_REMEMBER.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = rg.as_mut() {
-        map.retain(|key, _| !key.starts_with(&prefix));
     }
     if removed > 0 {
         tracing::info!("[agent] 成员任务结束清理审批：squad={} agent={} removed={}", squad_id, agent_id, removed);
@@ -166,22 +128,18 @@ pub fn pending_member_approvals(squad_id: &str) -> Vec<(String, String)> {
 /// 因此批准会直接唤醒成员 pipeline，而不是只删除一个 dummy sender。
 pub fn resolve_member_approval(approval_id: &str, decision: &str) -> bool {
     let outcome = if decision.eq_ignore_ascii_case("skip") { ApprovalOutcome::Skip } else { ApprovalOutcome::Approve };
-    let approved = matches!(outcome, ApprovalOutcome::Approve);
     SQUAD_APPROVALS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_mut()
         .and_then(|m| m.remove(approval_id))
-        .map(|(sid, aid, tool, tx)| {
-            if approved {
-                member_remember_insert(&sid, &aid, &tool);
-            }
-            tx.send(outcome).is_ok()
-        })
+        // 键里过去还带 (squad, agent, tool) 用于写"同工具短时记忆"，M1-3③ 第 4 步撤掉：
+        // 那个键**不含参数**，批准一次 `ls` 之后 TTL 内该成员任意命令都自动过。
+        .map(|(_sid, _aid, _tool, tx)| tx.send(outcome).is_ok())
         .unwrap_or(false)
 }
 
-/// 无人值守低危审批的 2×120s 兜底：只唤醒真实 sender，不写「人工记住」缓存。
+/// 无人值守低危审批的 2×120s 兜底：只唤醒真实 sender。
 fn auto_resolve_member_approval(approval_id: &str) -> bool {
     let entry = SQUAD_APPROVALS
         .lock()
@@ -283,12 +241,6 @@ impl ApprovalManager {
                 "[agent] approval: 成员审批梯度 watched={} unattended={} l3={} tool={} approval_id={}",
                 watched, unattended, l3, request.tool_name, request.approval_id,
             );
-            if !l3 && member_remember_hit(sid, &aid, &request.tool_name) {
-                tracing::info!("[agent] approval: 同工具短时记忆命中，自动放行 tool={} agent={aid}", request.tool_name);
-                let (tx, rx) = oneshot::channel();
-                let _ = tx.send(ApprovalOutcome::Approve);
-                return SuspendOutcome { rx, needs_emit: false };
-            }
             // 保持既有 unattended 语义：低危工具立即放行，不进入审批表；L3 仍必须挂起。
             if unattended && !l3 {
                 let (tx, rx) = oneshot::channel();
@@ -448,7 +400,7 @@ mod member_approval_tests {
     }
 
     #[tokio::test]
-    async fn member_approval_resolve_wakes_real_sender_and_remembers_tool() {
+    async fn member_approval_is_not_remembered_across_calls() {
         let manager = ApprovalManager::for_member("sq-test".into(), "agent-test".into());
         assert!(manager.is_member());
         assert_eq!(manager.approval_timeout_secs(), MEMBER_APPROVAL_TIMEOUT_SECS);
@@ -457,11 +409,15 @@ mod member_approval_tests {
         assert!(pending_member_approvals("sq-test").iter().any(|(id, tool)| id == "ap-test-1" && tool == "native__write_file"));
         assert!(resolve_member_approval("ap-test-1", "approve"));
         assert!(matches!(suspended.rx.await.unwrap(), ApprovalOutcome::Approve));
-        // 同成员同工具在 TTL 内再次请求应自动放行（策略短路）：不新增 pending 卡，也不再广播事件。
+        // M1-3③ 第 4 步撤掉"同工具短时记忆"后的反向断言：批准过一次 write_file，
+        // 第二次同工具调用仍必须挂起、仍必须广播新卡、默认仍不通过。
+        // 过去这里断言的是"不再广播"，而那个记忆键是 `squad|agent|tool`——**不含参数**，
+        // 于是批准一次 `ls` 之后 TTL 内该成员的任意命令都自动放行。
         let suspended2 = manager.suspend(req("ap-test-2", "native__write_file")).await;
-        assert!(!suspended2.needs_emit, "同工具记忆命中属策略短路，再广播会渲染无法决议的死卡");
-        assert!(pending_member_approvals("sq-test").iter().all(|(id, _)| id != "ap-test-2"));
-        assert!(matches!(suspended2.rx.await.unwrap(), ApprovalOutcome::Approve));
+        assert!(suspended2.needs_emit, "撤掉记忆后，同工具第二次仍应广播新卡");
+        assert!(pending_member_approvals("sq-test").iter().any(|(id, _)| id == "ap-test-2"));
+        assert!(resolve_member_approval("ap-test-2", "skip"));
+        assert!(matches!(suspended2.rx.await.unwrap(), ApprovalOutcome::Skip));
         clear_member_approvals("sq-test", "agent-test");
     }
 
