@@ -457,9 +457,11 @@ pub struct SubTaskOutput {
     #[allow(dead_code)]
     pub artifacts: Vec<ArtifactRef>,
     /// 最近一次失败工具的命令文本（沙箱 code / execute_command 的 command / 路径类字段），
-    /// 供 `run_pipeline` 恢复块传给 `classify_tier` 做风险词匹配（决定档 A/B）。
-    /// 仅在子任务以失败收场时才有意义；取消 / LLM 失败等无工具错误的路径为 `None`。
+    /// 供恢复面板回显现场。仅在子任务以失败收场时才有意义；取消 / LLM 失败等无工具错误的路径为 `None`。
     pub failed_command: Option<String>,
+    /// 本子任务期间是否有工具的目标命中受保护位置或越出工作区。
+    /// 这是 `classify_tier` 判 A/B 的事实来源（取代过去扫失败文本关键词）。
+    pub risk_target: bool,
     /// 本子任务执行期间实际改动过的文件路径（write/edit/delete/move 的 path 参数去重聚合），
     /// 供 `run_pipeline` 恢复块填 `RecoveryRequest.changed_files`，驱动接管面板「已改文件」区。
     pub changed_files: Option<Vec<String>>,
@@ -494,6 +496,7 @@ impl SubTaskOutput {
             skipped: false,
             artifacts: vec![],
             failed_command: None,
+            risk_target: false,
             changed_files: if changed_files.is_empty() { None } else { Some(changed_files.to_vec()) },
             read_files: if read_files.is_empty() { None } else { Some(read_files.to_vec()) },
             verified: false,

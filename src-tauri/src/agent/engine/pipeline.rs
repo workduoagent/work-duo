@@ -565,7 +565,7 @@ pub async fn run_pipeline(
                     title: title.clone(),
                     reason: out.summary.clone(),
                     summary: String::new(),
-                    tier: crate::agent::hitl::recovery::classify_tier(attempts, &out.summary, &out.failed_command).to_string(),
+                    tier: crate::agent::hitl::recovery::classify_tier(attempts, out.risk_target).to_string(),
                     failed_command: out.failed_command.clone(),
                     changed_files: out.changed_files.clone(),
                     tool_stack: Some(tool_stack),
@@ -1170,7 +1170,8 @@ async fn run_subtask(
     let mut round = 0usize; // 总 LLM 轮次（仅日志用）
     let mut tool_iterations = 0usize; // 工具轮次（计入预算；终态汇报轮不计入）
     let mut last_tool_error: Option<String> = None; // 最近一次工具失败的错误（回显到恢复面板原因）
-    let mut last_failed_command: Option<String> = None; // 最近一次失败工具的命令文本（供 classify_tier 风险词匹配）
+    let mut last_failed_command: Option<String> = None; // 最近一次失败工具的命令文本（供恢复面板回显）
+    let mut risk_target = false; // 本轮是否有工具动过受保护位置/越出工作区（恢复分档 A/B 的事实来源）
     let mut changed_files: Vec<String> = Vec::new(); // 本子任务实际改动过的文件（2b-2 接管面板展示）
     let mut read_files: Vec<String> = Vec::new(); // 本子任务实际读取过的文件（阶段二图驱动 Read 边）
     let mut tool_outputs: Vec<RunOutcome> = Vec::new(); // 本子任务运行类工具结果聚合（含退出码，供 verifier 通用判定）
@@ -1497,6 +1498,7 @@ async fn run_subtask(
                 SubTaskOutput {
                     artifacts,
                     failed_command: last_failed_command.clone(),
+                    risk_target,
                     verified: step_verified,
                     evidence: step_evidence,
                     ..SubTaskOutput::base(&task, final_summary, success, &changed_files, &read_files)
@@ -1754,9 +1756,14 @@ async fn run_subtask(
         if let Some(e) = stats.last_error.clone() {
             last_tool_error = Some(e);
         }
-        // 采集本轮最后失败的命令文本，供恢复块 classify_tier 风险词匹配（决定档 A/B）。
+        // 采集本轮最后失败的命令文本，供恢复面板回显现场。
         if let Some(c) = stats.last_failed_command.clone() {
             last_failed_command = Some(c);
+        }
+        // 采集"这一轮动过危险位置"的既成事实：命中过就一直算命中，不因后续成功轮清空
+        // （与 changed_files 同一口径）。恢复分档用它而不是失败文本里的关键词。
+        if stats.risk_target {
+            risk_target = true;
         }
         // 采集本轮文件变更类工具触碰过的路径（2b-2 接管面板「已改文件」区；改动是既成事实，不因后续成功轮清空）。
         for p in &stats.changed_files {

@@ -38,8 +38,12 @@ pub(crate) struct ToolRoundStats {
     /// 本轮最后一个失败工具的错误文本（供恢复面板回显真实受阻原因）。
     pub last_error: Option<String>,
     /// 本轮最后一个失败工具的命令文本（沙箱 code / execute_command 的 command / 路径类字段），
-    /// 供 `classify_tier` 风险词匹配（命中 package-lock.json / /etc/ 等升档 B）。
+    /// 供恢复面板回显现场。
     pub last_failed_command: Option<String>,
+    /// 本轮是否有工具的目标命中受保护位置（`.env` / CI 配置 / lockfile / 系统目录）或越出
+    /// 工作区根。这是恢复面板 A/B 分档的**事实来源**：取代过去扫失败文本关键词的做法。
+    /// 与"有没有真的拦住"无关——升档命中后被 grants 免打扰也算命中，动过的就是危险位置。
+    pub risk_target: bool,
     /// 本轮文件变更类工具实际触碰过的路径（write/edit/delete/move 的 path 去重），
     /// 供 `run_subtask` 聚合为 `SubTaskOutput.changed_files`，驱动接管面板「已改文件」区（2b-2）。
     pub changed_files: std::collections::HashSet<String>,
@@ -195,6 +199,7 @@ pub(crate) async fn run_tool_calls_round(
     let mut iter_had_success = false;
     let mut last_err: Option<String> = None;
     let mut last_failed_command: Option<String> = None;
+    let mut risk_target = false;
     let mut iter_changed_files: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut iter_read_files: std::collections::HashSet<String> = std::collections::HashSet::new();
 
@@ -302,6 +307,8 @@ pub(crate) async fn run_tool_calls_round(
                 &args,
                 cfg.workspace.as_deref(),
             ) {
+                // 目标落在危险位置是**现场事实**，与后面有没有真的拦住（grants 免打扰）无关。
+                risk_target = true;
                 if grants
                     .map(|g| g.contains(&esc.grant_key))
                     .unwrap_or(false)
@@ -316,6 +323,12 @@ pub(crate) async fn run_tool_calls_round(
             }
         }
         let sensitive = matches!(gate, crate::agent::hitl::gate::Gate::Ask(_)) || host_sensitive;
+        // 分档信号补上另一半：模式判成"要点头"的动作本身就是越界或证明不了边界
+        // （OutsideWrite / External / Unknown），不必等 escalate——escalate 只在
+        // 矩阵放行时才评估，只看 Ask 又漏掉命中受保护路径的那一半。
+        if matches!(gate, crate::agent::hitl::gate::Gate::Ask(_)) {
+            risk_target = true;
+        }
         // 一行式工具行元数据：操作类型 + 目标路径（执行前即可确定；行数在执行后 diff 得出）。
         let op = beh.op;
         let path_arg = tool_path(&args);
@@ -801,6 +814,7 @@ pub(crate) async fn run_tool_calls_round(
         had_error: iter_had_error,
         last_error: last_err,
         last_failed_command,
+        risk_target,
         changed_files: iter_changed_files,
         read_files: iter_read_files,
     }

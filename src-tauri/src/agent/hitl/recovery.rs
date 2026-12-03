@@ -79,48 +79,18 @@ pub struct RecoveryRequest {
 /// 升档为 B 的条件（任一命中即 B）：
 ///  - `attempts >= 2`：同一子任务已至少经历过一次恢复（即用户已重试 ≥1 次仍失败），
 ///    触发「自动升档」——默认引导用户换思路而非继续无脑重试；
-///  - 失败文本命中高风险关键词：写系统路径 / 改 CI·配置文件 / 改依赖锁文件等，
-///    这类操作即便首次失败也值得让用户确认是否要换方案。
-pub fn classify_tier(attempts: usize, reason: &str, failed_command: &Option<String>) -> &'static str {
-    if attempts >= 2 {
-        return "B";
+///  - `risk_target`：这一步**确实**动过受保护位置或越出工作区，由工具轮按现场判定上报。
+///
+/// 第二条过去是扫失败文本里的关键词（`/etc/`、`package-lock.json`、`.env`…），
+/// 判的是自己人写的句子而不是动作。真机 2026-12-03 抓到一次 B 纯属撞对：那次失败文本里
+/// 有 `.env`，只因为超时文案恰好带了文件名。文本可以措辞、可以截断、可以是模型自报的摘要，
+/// 唯独不能当安全相关的判据。
+pub fn classify_tier(attempts: usize, risk_target: bool) -> &'static str {
+    if attempts >= 2 || risk_target {
+        "B"
+    } else {
+        "A"
     }
-    let cmd = failed_command.as_deref().unwrap_or("");
-    let hay = format!("{}\n{}", reason, cmd).to_lowercase();
-    const RISKY: &[&str] = &[
-        // 系统路径
-        "c:\\windows",
-        "c:\\program files",
-        "c:\\programdata",
-        "/etc/",
-        "/system/",
-        "/usr/",
-        "/proc/",
-        "/sys/",
-        "appdata",
-        "localappdata",
-        // CI / 配置
-        ".github/workflows",
-        ".gitlab-ci",
-        "jenkinsfile",
-        "azure-pipelines",
-        "tsconfig",
-        "vite.config",
-        "webpack.config",
-        "package-lock.json",
-        "yarn.lock",
-        "pnpm-lock.yaml",
-        ".env",
-        "cargo.toml",
-        "pyproject.toml",
-        ".npmrc",
-        "/.git/",
-        ".git/",
-    ];
-    if RISKY.iter().any(|k| hay.contains(k)) {
-        return "B";
-    }
-    "A"
 }
 
 /// 步骤级恢复挂起中枢（托管于 `AgentRuntime` 共享状态，后端任务与命令跨任务访问）。
@@ -237,5 +207,25 @@ impl RecoveryHub {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::classify_tier;
+
+    #[test]
+    fn second_attempt_escalates_to_b_without_any_risk_signal() {
+        assert_eq!(classify_tier(1, false), "A");
+        assert_eq!(classify_tier(2, false), "B");
+        assert_eq!(classify_tier(7, false), "B", "重试次数只该往上加，不该回落到 A");
+    }
+
+    #[test]
+    fn first_attempt_escalates_only_on_the_reported_target_fact() {
+        // 这条钉住本次改动的核心：升档 B 的唯一新增来源是工具轮上报的现场事实。
+        // 过去它扫失败文本，于是"文案里恰好提到 .env"与"这一步真的动了 .env"分不开
+        // （真机 2026-12-03 那次 B 就是撞对的）。
+        assert_eq!(classify_tier(1, true), "B");
     }
 }
