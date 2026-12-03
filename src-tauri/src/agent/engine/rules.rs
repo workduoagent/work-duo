@@ -4,7 +4,8 @@
 //!  - **全局层**：用户级规矩，跨所有工程都遵守。落点 `~/.workduo/rules.md`
 //!    （方案 §M2 输入 待确认 #1 的默认值）。
 //!  - **仓库层**：`<root>/.wd_mem/knowledge/MEMORY.md`——**已存在**，由 `config_loader.rs:664` 注入，
-//!    本模块**不重复注入**（重复一遍就是双份 token，还会出现同一件事的两种说法）。
+//!    本模块**不重复注入**（重复一遍就是双份 token，还会出现同一件事的两种说法）；
+//!    但它的**台账记录由本模块产出**（`repo_hit`）——这一层最容易被模型自己写坏，不钉就等于污染查不到源头。
 //!  - **子目录层**：本轮新增。monorepo 里 `backend/` 与 `web/` 规范不同时用，
 //!    文件名沿用 `MEMORY.md`（方案 §M2 输入 待确认 #2：与仓库层同一心智，不另造格式）。
 //!
@@ -28,6 +29,8 @@ use crate::agent::run::digest_of;
 /// 层名（进运行台账 `kind='rule'` 的 ref_name，也进注入块的小标题）。
 pub const LAYER_GLOBAL: &str = "全局";
 pub const LAYER_SUBDIR: &str = "子目录";
+/// 仓库层名。**注入不走这里**（见 `repo_hit` 的说明），这个常量只用于台账标注。
+pub const LAYER_REPO: &str = "仓库";
 
 /// 子目录层用的文件名：与仓库层同名，用户只需记一个约定。
 pub const RULE_FILE: &str = "MEMORY.md";
@@ -147,6 +150,23 @@ pub fn load(home: Option<&Path>, workspace: Option<&str>) -> Loaded {
     );
 
     Loaded { block, hits, skipped }
+}
+
+/// 仓库层的**台账记录**（不注入，只出摘要）。
+///
+/// 正文仍由 `config_loader.rs:664` 那条既有通道拼进系统提示——本函数一个字都不参与拼装，
+/// 它只回答两件事：这一轮读的到底是哪个文件（规范位还是旧部署回退位），以及那份正文是哪一版。
+///
+/// 为什么补它（M2 收尾项，执行链审计 §8.5 实测挂出）：仓库层是**最容易被模型自己写坏的一层**——
+/// 投毒一条假规矩后，下一轮全新会话直接照办；用户当面声明作废，模型口头认错但文件一字未改。
+/// M2 首批只钉了全局层与子目录层，恰好把这层漏在台账外，等于"污染发生了但追不到源头"。
+pub fn repo_hit(project_root: &str) -> Option<RuleHit> {
+    let (path, text) = crate::agent::knowledge::wd_mem::read_project_memory_with_path(project_root)?;
+    Some(RuleHit {
+        layer: LAYER_REPO,
+        path: relative_to(&path, &PathBuf::from(project_root)),
+        digest: digest_of(&text),
+    })
 }
 
 /// 深度优先扫描，同层按字典序展开；只收 `MEMORY.md`，条数封顶。
@@ -313,6 +333,42 @@ mod tests {
         let got = load(None, Some(&root.display().to_string()));
         assert!(got.is_empty(), "全空白的文件不该产生注入块");
         assert_eq!(got.skipped, 0, "空文件不是「被上限挤掉」，不该计入 skipped");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// M2 收尾项：仓库层不进注入块，但**必须进台账**。
+    /// 判据取自真机实验的形状——假规矩写进 MEMORY.md 后，下一轮新会话照办，
+    /// 若这层没有钉，"那次运行吃过哪版项目记忆"就物理上查不出来。
+    #[test]
+    fn repo_layer_is_pinned_with_its_own_path_and_digest() {
+        let root = temp_tree("repo1");
+        // 还没建 .wd_mem ⇒ 没有仓库层（不是错误，是"这一轮确实没读到"）
+        assert!(repo_hit(&root.display().to_string()).is_none());
+
+        let mem = root.join(".wd_mem/knowledge/MEMORY.md");
+        let text = "本项目约定：新增 Python 脚本一律放 legacy/。";
+        write(&mem, text);
+        let hit = repo_hit(&root.display().to_string()).expect("规范位应命中");
+        assert_eq!(hit.layer, LAYER_REPO);
+        assert_eq!(hit.path, ".wd_mem/knowledge/MEMORY.md", "钉的路径要能指出读的是规范位");
+        assert_eq!(hit.digest, digest_of(text), "摘要必须算注入的那份正文本体");
+
+        // 内容被改写（=投毒/修正）→ 摘要必须变，否则台账分不出两版
+        write(&mem, "本项目约定：新增 Python 脚本放 src/。");
+        assert_ne!(repo_hit(&root.display().to_string()).unwrap().digest, hit.digest);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn repo_hit_follows_the_same_legacy_fallback_as_injection() {
+        // 旧部署只有 .wd_mem/MEMORY.md（没有 knowledge/ 子目录）→ 回退命中，且路径如实记回退位。
+        // 判定必须与 wd_mem::read_project_memory 同源，否则台账记的与提示拼的会是两个文件。
+        let root = temp_tree("repo2");
+        let legacy = root.join(".wd_mem/MEMORY.md");
+        write(&legacy, "旧部署位置的项目记忆");
+        let hit = repo_hit(&root.display().to_string()).expect("回退位应命中");
+        assert_eq!(hit.path, ".wd_mem/MEMORY.md");
+        assert_eq!(hit.digest, digest_of("旧部署位置的项目记忆"));
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -725,7 +725,7 @@ pub async fn load_config(
     // "三层"在系统提示里被拆成互不相邻的两段，优先级声明就读不出先后了。
     // 只在起播时装一次并固化进 cfg.system_prompt——运行中途改文件不该悄悄改写本轮的系统提示。
     let rules = crate::agent::engine::rules::load(app.path().home_dir().ok().as_deref(), workspace.as_deref());
-    let rule_sources: Vec<crate::agent::types::MountedRule> = rules
+    let mut rule_sources: Vec<crate::agent::types::MountedRule> = rules
         .hits
         .iter()
         .map(|h| crate::agent::types::MountedRule {
@@ -734,10 +734,24 @@ pub async fn load_config(
             digest: h.digest.clone(),
         })
         .collect();
+    // 仓库层补钉（M2 收尾项）：正文由上面 `### 项目长期记忆` 那条既有通道注入，这里只进台账。
+    // 漏它的后果是实测出来的——假规矩写进 MEMORY.md 后下一轮新会话直接照办，而台账里查不到读过。
+    if let Some(root) = workspace.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(hit) = crate::agent::engine::rules::repo_hit(root) {
+            rule_sources.push(crate::agent::types::MountedRule {
+                layer: hit.layer.to_string(),
+                path: hit.path,
+                digest: hit.digest,
+            });
+        }
+    }
     if !rules.is_empty() {
         system_prompt.push_str(&rules.block);
+        // 两个数分开报：注入块里的份数 ≠ 台账钉的份数（仓库层只钉不注入，见 repo_hit）。
+        // 早期这一行把两者混成一个，日志说"注入了 2 份"而实际只注入了 1 份。
         tracing::info!(
-            "[agent] load_config: 分层指令已注入 份数={} 跳过={} 字符={}",
+            "[agent] load_config: 分层指令已注入 注入份数={} 台账钉份数={} 跳过={} 字符={}",
+            rules.hits.len(),
             rule_sources.len(),
             rules.skipped,
             rules.block.chars().count(),

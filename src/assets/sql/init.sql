@@ -1034,7 +1034,9 @@ CREATE INDEX IF NOT EXISTS idx_agent_run_status ON agent_run (status, started_at
 -- "哪次运行用的哪一版定义"，归因链断在这里（方案 §2 #12）。
 -- digest：M0 先记角色正文的 SHA-256 前 16 位（可判"变没变"）；
 -- M2 角色版本化落地后同一列改记版本号，语义不冲突（都是"钉住当时那一版"）。
--- kind：role | skill | mcp_server | mcp_tool | plugin | knowledge | server。
+-- kind：role | skill | mcp_server | mcp_tool | plugin | knowledge | server | rule。
+--   rule（M2）：起播时读到的规矩文件，ref_id=路径、ref_name=层名（全局/仓库/子目录）、digest=正文摘要。
+--   仓库层也钉（M2 收尾项）：那份正文由 config_loader 既有通道注入，钉它是为了「污染能追到源」。
 CREATE TABLE IF NOT EXISTS agent_run_asset_pin
 (
     run_id   TEXT    NOT NULL,

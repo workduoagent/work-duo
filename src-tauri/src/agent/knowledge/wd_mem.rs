@@ -303,23 +303,28 @@ fn read_first_comment(path: &Path) -> Option<String> {
 /// 读取项目级长期记忆（文件不存在返回 None）。
 /// 优先读规范命名 `knowledge/MEMORY.md`；兼容旧部署回退读根下 `MEMORY.md` 与 `project_memory.md`。
 pub(crate) fn read_project_memory(project_root: &str) -> Option<String> {
+    read_project_memory_with_path(project_root).map(|(_, content)| content)
+}
+
+/// 同 `read_project_memory`，但**一并返回实际命中的路径**。
+///
+/// 为什么要带路径：运行台账要把「那次运行吃的是哪一版项目记忆」钉成 `kind='rule'` 资产钉
+/// （见 `engine/rules.rs`），没有路径就只知道摘要、不知道读的是规范位还是旧部署回退位。
+/// 三条候选路径的优先级与 `read_project_memory` 完全同源，不分叉出第二套判定。
+pub(crate) fn read_project_memory_with_path(project_root: &str) -> Option<(PathBuf, String)> {
     let base = wd_mem_base(project_root);
-    let mem = base.join(KNOWLEDGE_DIR).join(GLOBAL_MEMORY_FILE);
-    if let Ok(c) = std::fs::read_to_string(&mem) {
-        if !c.trim().is_empty() {
-            return Some(c);
+    for candidate in [
+        base.join(KNOWLEDGE_DIR).join(GLOBAL_MEMORY_FILE),
+        base.join(GLOBAL_MEMORY_FILE),
+        base.join(GLOBAL_MEMORY_OLD_FILE),
+    ] {
+        if let Ok(content) = std::fs::read_to_string(&candidate) {
+            if !content.trim().is_empty() {
+                return Some((candidate, content));
+            }
         }
     }
-    let mem_legacy = base.join(GLOBAL_MEMORY_FILE);
-    if let Ok(c) = std::fs::read_to_string(&mem_legacy) {
-        if !c.trim().is_empty() {
-            return Some(c);
-        }
-    }
-    // 兼容旧部署：早期版本使用 project_memory.md
-    std::fs::read_to_string(base.join(GLOBAL_MEMORY_OLD_FILE))
-        .ok()
-        .filter(|s| !s.trim().is_empty())
+    None
 }
 
 /// 写入项目级长期记忆（自动确保目录结构，落 knowledge/MEMORY.md）。
