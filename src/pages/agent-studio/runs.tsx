@@ -14,7 +14,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { listen } from '@tauri-apps/api/event'
-import { CircleStop, RefreshCw, Rows3, Sparkles, Wrench, FileText, Radio, ScrollText, Activity } from 'lucide-react'
+import { invoke } from '@tauri-apps/api/core'
+import { useNotify } from '@/components/ui/notify'
+import { CircleStop, RefreshCw, Rows3, Sparkles, Wrench, FileText, Radio, ScrollText, Activity, RotateCcw } from 'lucide-react'
 import { Button, Tag, Drawer, Descriptions, ListState, Modal, Segmented, Select } from '@/components/ui'
 import { MarkdownRenderer } from '@/components/markdown/MarkdownRenderer'
 import {
@@ -52,6 +54,7 @@ function workspaceTail(path: string | undefined): string {
 
 export default function RunRecordsPage() {
   const navigate = useNavigate()
+  const { message } = useNotify()
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [runs, setRuns] = useState<RunItem[]>([])
@@ -63,6 +66,8 @@ export default function RunRecordsPage() {
   const [pins, setPins] = useState<RunAssetPin[]>([])
   /** T2 活体检查结果（agent_run_health）。空数组 = 这个工程没声明检查，或全部未跑。 */
   const [health, setHealth] = useState<RunHealthCheck[]>([])
+  /** T3 回退确认（danger 二次确认——它会覆盖整个工作区的业务文件，必须让后果先看见）。 */
+  const [rollback, setRollback] = useState<{ busy: boolean } | null>(null)
   /**
    * M2 角色定义还原：点角色钉上的 `v3` 才去库里取那一版正文（不在列表里预取，
    * 一条定义文档 1~3KB，200 条运行全取就是白烧一次查询）。
@@ -138,6 +143,32 @@ export default function RunRecordsPage() {
     getRunAssetPins(run.runId).then(setPins).catch(() => setPins([]))
     listRunHealth(run.runId).then(setHealth).catch(() => setHealth([]))
   }, [])
+
+  /**
+   * T3 一键回退：把该次运行开头那份快照还原回工作区。
+   * 引擎在回退前会先给"当前状态"另存一份快照（`ws_snapshot::rollback_workspace` 自带），
+   * 所以这一步本身也可再回退——但仍然是破坏性动作，走 danger 二次确认。
+   */
+  const doRollback = useCallback(async () => {
+    if (!detail?.snapshotStamp || !detail.workspace) return
+    setRollback({ busy: true })
+    try {
+      const text = await invoke<string>('ws_snapshot_restore', {
+        agentId: detail.agentId,
+        workspace: detail.workspace,
+        stamp: detail.snapshotStamp,
+      })
+      message.success(text)
+      setRollback(null)
+      setDetail(null)
+      setHealth([])
+      void reload()
+    } catch (e) {
+      // 失败要把原因留在脸上：回退是最容易留下半截状态的动作，一闪而过等于没告知
+      setRollback({ busy: false })
+      message.error(`回退失败：${e instanceof Error ? e.message : String(e)}`)
+    }
+  }, [detail, message, reload])
 
   const agentLabel = useCallback(
     (r: RunItem) => r.agentName ?? agentNames[r.agentId] ?? '角色已删除',
@@ -278,6 +309,23 @@ export default function RunRecordsPage() {
                 {detail.projectName
                   ?? (detail.projectId ? `工程记录已删除（${detail.projectId}）` : '未绑定工程')}
               </Descriptions.Item>
+              {/*
+                T3 运行前快照。没快照也要如实写一行并说明原因——
+                藏起来会让人以为"这次改动没法回退是我的问题"，而真实原因是那次运行没绑工作区。
+              */}
+              <Descriptions.Item label="运行前快照">
+                {detail.snapshotStamp
+                  ? `${detail.snapshotStamp}${
+                      detail.snapshotFiles !== undefined
+                        ? ` · ${detail.snapshotFiles} 个文件${
+                            detail.snapshotBytes !== undefined
+                              ? ` / ${(detail.snapshotBytes / 1024).toFixed(0)} KB`
+                              : ''
+                          }`
+                        : ''
+                    }`
+                  : '无（未绑定工作区、快照失败，或这次运行早于 v48）'}
+              </Descriptions.Item>
               <Descriptions.Item label="token">
                 输入 {detail.promptTokens.toLocaleString()} / 输出{' '}
                 {detail.completionTokens.toLocaleString()}
@@ -391,6 +439,18 @@ export default function RunRecordsPage() {
                 <Rows3 size={14} />
                 打开该角色
               </Button>
+              {/* T3 一键回退：只有这份运行真有快照时才给按钮（灰按钮不如一句"无快照"） */}
+              {detail.snapshotStamp && detail.workspace && (
+                <Button
+                  variant="soft"
+                  size="sm"
+                  danger
+                  onClick={() => setRollback({ busy: false })}
+                >
+                  <RotateCcw size={14} />
+                  回退到这次运行之前
+                </Button>
+              )}
               <Button
                 variant="ghost"
                 size="sm"
@@ -443,6 +503,44 @@ export default function RunRecordsPage() {
         {definition && (
           <div className="runs__definition-body">
             <MarkdownRenderer content={definition.text} />
+          </div>
+        )}
+      </Modal>
+
+      {/*
+        T3 回退的二次确认。写清三件事，少一件都算没告知：
+        ① 覆盖的是哪个目录；② 会覆盖掉多少东西（现在工作区里那次运行之后的改动会没）；
+        ③ 引擎会先给当前状态另存一份快照，所以回退本身还能再回退。
+      */}
+      <Modal
+        open={!!rollback && !!detail}
+        onOpenChange={(o) => {
+          if (!o && !rollback?.busy) setRollback(null)
+        }}
+        width={620}
+        okDanger
+        onOk={() => void doRollback()}
+        okText="确认回退"
+        cancelText="取消"
+        confirmLoading={rollback?.busy ?? false}
+        title="回退工作区到这次运行之前？"
+      >
+        {detail && (
+          <div className="runs__rollback">
+            <p>
+              目标目录：<code>{detail.workspace}</code>
+            </p>
+            <p>
+              用快照：<code>{detail.snapshotStamp}</code>
+              {detail.snapshotFiles !== undefined ? `（${detail.snapshotFiles} 个文件）` : ''}
+            </p>
+            <p className="runs__rollback-warn">
+              这会<b>覆盖该目录下的业务文件</b>，包括这次运行之后你或别的运行改过的内容
+              （引擎内部区 <code>.wd_mem</code> 不动）。
+            </p>
+            <p className="runs__rollback-note">
+              回退前引擎会自动给"当前状态"另存一份快照，所以这一步做错了还能再退回来。
+            </p>
           </div>
         )}
       </Modal>

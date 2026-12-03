@@ -127,9 +127,37 @@ fn count_files(dir: &Path) -> usize {
     n
 }
 
+/// 快照目录的规模（文件数 + 字节数）。
+///
+/// T3 把它写进 `agent_run`，是为了让"回退到这次运行之前"的确认框能说清
+/// **会覆盖多少东西**——只给一个时间戳，用户无从判断点下去会损失什么。
+pub fn snapshot_stats(dir: &Path) -> (u64, u64) {
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    walk_stats(dir, &mut files, &mut bytes);
+    (files, bytes)
+}
+
+fn walk_stats(dir: &Path, files: &mut u64, bytes: &mut u64) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.filter_map(|e| e.ok()) {
+        let p = e.path();
+        if p.is_dir() {
+            walk_stats(&p, files, bytes);
+        } else {
+            *files += 1;
+            *bytes += p.metadata().map(|m| m.len()).unwrap_or(0);
+        }
+    }
+}
+
+/// 从 `snapshot_workspace` 返回的目录路径取出时间戳（即目录名）。
+pub fn stamp_of(dir: &Path) -> String {
+    dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+}
+
 /// 回滚工作空间到指定快照。恢复前自动对当前状态再做一次快照（防误回滚丢当前工作）。
-pub fn rollback_workspace(
-    app: &AppHandle,
+pub fn rollback_workspace(    app: &AppHandle,
     agent_id: &str,
     ws: &Path,
     stamp: &str,
@@ -160,4 +188,42 @@ pub fn rollback_workspace(
         counter,
         safety.display()
     ))
+}
+
+/* ------------------------------------------------------------------ *
+ * T3：前端入口（此前只有 MCP 能调，lib.rs 一个命令都没注册）
+ * ------------------------------------------------------------------ */
+
+/// 列出某角色可用的工作空间快照（回退确认框用）。
+///
+/// 走 `spawn_blocking`：列目录+数文件是同步 IO，几千个文件时不该占着异步 worker。
+#[tauri::command]
+pub async fn ws_snapshot_list(app: AppHandle, agent_id: String) -> Result<Vec<SnapshotInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || list_snapshots(&app, &agent_id))
+        .await
+        .map_err(|e| format!("读取快照列表失败：{e}"))?
+}
+
+/// 回退工作空间到指定快照。
+///
+/// **必须显式传 workspace**：快照按 `(agent_id, stamp)` 存，而同一角色可能被绑到不同目录。
+/// 拿库里的猜测路径去覆盖真实目录，就是把用户没打开的那个仓库刷掉——这个参数不能省。
+/// 回退前引擎会先给当前状态另存一份快照（`rollback_workspace` 自带），所以回退本身也可再回退。
+#[tauri::command]
+pub async fn ws_snapshot_restore(
+    app: AppHandle,
+    agent_id: String,
+    workspace: String,
+    stamp: String,
+) -> Result<String, String> {
+    if workspace.trim().is_empty() || stamp.trim().is_empty() {
+        return Err("缺少 workspace 或 stamp，拒绝回退".to_string());
+    }
+    let ws = std::path::PathBuf::from(workspace);
+    if !ws.is_dir() {
+        return Err(format!("工作区目录不存在，已中止回退：{}", ws.display()));
+    }
+    tauri::async_runtime::spawn_blocking(move || rollback_workspace(&app, &agent_id, &ws, &stamp))
+        .await
+        .map_err(|e| format!("回退任务失败：{e}"))?
 }

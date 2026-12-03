@@ -2,7 +2,7 @@
 -- Work Duo 本地数据库初始化脚本（DDL 单一事实源）
 -- 当前 schema 版本（台账 S11）：每次 DDL 变更时同步递增（与 updater.sql 末段版本号一致），
 -- SqlService.updateTables 读取此标记作为 user_version 封存目标。
--- SCHEMA_VERSION: 47
+-- SCHEMA_VERSION: 48
 -- 由 InitContext 在「每次启动」时幂等执行：
 --   - CREATE TABLE IF NOT EXISTS：表已存在则跳过，不会重建/丢数据；
 --   - INSERT OR IGNORE：种子已存在则跳过，不会重复插入。
@@ -1028,6 +1028,13 @@ CREATE TABLE IF NOT EXISTS agent_run
     -- 归属进程 PID（同 v41 agent_squad_session 口径）：启动清扫只收敛「无主」running
     -- （owner_pid 为空或异 PID），本进程在跑的行绝不误伤。
     owner_pid         INTEGER,
+    -- v48（T3 可回退）：这次运行开头那份工作空间快照的坐标。
+    -- 快照本体早已存在（ws_snapshot.rs，每次带 workspace 的运行都会抄一份），
+    -- 但目录只按 (agent_id, 时间戳) 命名 —— 没有这三列就说不清"哪份对应哪次运行"。
+    -- 存量行保持 NULL = 那次运行没有可回退快照（不回填：猜出来的时间戳会把人带偏）。
+    snapshot_stamp    TEXT,
+    snapshot_files    INTEGER,
+    snapshot_bytes    INTEGER,
     created_at        INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_agent_run_agent ON agent_run (agent_id, started_at DESC);

@@ -820,3 +820,11 @@ CREATE TABLE IF NOT EXISTS agent_run_health
     created_at    INTEGER NOT NULL,
     PRIMARY KEY (run_id, seq)
 );
+
+-- ---------- v48：AgentStudio 升级 T3——快照与运行的绑定 ----------
+-- 只加列，不动任何既有语义。三条 ALTER 都幂等（新库从 init.sql 已有，走 duplicate column 跳过）。
+-- 不回填历史运行：老运行的快照即便目录还在，也无法证明"哪份对应哪次"，
+-- 填错时间戳的回退比"没有回退"危险得多。
+ALTER TABLE agent_run ADD COLUMN snapshot_stamp TEXT;
+ALTER TABLE agent_run ADD COLUMN snapshot_files INTEGER;
+ALTER TABLE agent_run ADD COLUMN snapshot_bytes INTEGER;

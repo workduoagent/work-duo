@@ -41,6 +41,13 @@ export interface RunItem {
   completionTokens: number
   /** 事件流是否已归档进 agent_run_trace。 */
   tracePersisted: boolean
+  /**
+   * v48（T3）：这次运行开头那份工作空间快照。`snapshotStamp` 为空 = 没有可回退的快照
+   * （未绑定工作区、快照失败、或升级前的老账）——UI 要显示"无快照"而不是一个灰按钮。
+   */
+  snapshotStamp?: string
+  snapshotFiles?: number
+  snapshotBytes?: number
   /** 墙钟耗时（未结束的运行按当前时刻计，用于「跑了多久还卡着」判断）。 */
   wallMs: number
 }
@@ -73,6 +80,9 @@ function runFromRow(r: RunRowWithProject): RunItem {
     promptTokens: r.prompt_tokens,
     completionTokens: r.completion_tokens,
     tracePersisted: r.trace_persisted === 1,
+    snapshotStamp: r.snapshot_stamp ?? undefined,
+    snapshotFiles: r.snapshot_files ?? undefined,
+    snapshotBytes: r.snapshot_bytes ?? undefined,
     wallMs: Math.max(0, end - r.started_at),
   }
 }

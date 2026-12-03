@@ -304,6 +304,41 @@ pub async fn open_run(app: &AppHandle, o: &OpenRun<'_>, cfg: &AgentRuntimeConfig
     }
 }
 
+/// 记下这次运行开头那份工作空间快照的坐标（T3）。
+///
+/// 快照本体早就在抄了（`ws_snapshot::snapshot_workspace`，`pipeline.rs:289`），
+/// 但目录只按 `(agent_id, 时间戳)` 命名——没有这行绑定，就说不清"哪份对应哪次运行"，
+/// "一键回退"只能让用户在一排时间戳里猜。
+///
+/// 失败只 warn 不打断运行：快照已经落盘，写不进台账不影响它能被回退，
+/// 影响的是入口找不找得到——所以这里也不能静默吞掉。
+pub async fn record_snapshot(app: &AppHandle, run_id: &str, stamp: &str, files: u64, bytes: u64) {
+    if run_id.is_empty() || stamp.is_empty() {
+        return; // 自由会话没有 run_id（未建档），不猜归属
+    }
+    let pool = match crate::agent::engine::round_compactor::get_pool(app).await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!("[agent] run: 快照坐标写入跳过（取池失败）run_id={run_id}：{e}");
+            return;
+        }
+    };
+    let r = sqlx::query("UPDATE agent_run SET snapshot_stamp = ?, snapshot_files = ?, snapshot_bytes = ? WHERE run_id = ?")
+        .bind(stamp)
+        .bind(files as i64)
+        .bind(bytes as i64)
+        .bind(run_id)
+        .execute(&pool)
+        .await;
+    match r {
+        Ok(n) if n.rows_affected() == 0 => {
+            tracing::warn!("[agent] run: 快照坐标没写进去（run_id={run_id} 不在台账上）")
+        }
+        Err(e) => tracing::warn!("[agent] run: 快照坐标写入失败 run_id={run_id}：{e}"),
+        _ => tracing::info!("[agent] run: 快照已绑定 run_id={run_id} stamp={stamp} 文件={files} 字节={bytes}"),
+    }
+}
+
 /// 运行终态判据（`run_agent_task` / `run_task_ex` 两个入口共用，避免同一判据在两处漂移）。
 ///
 /// 优先级自上而下：

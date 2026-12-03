@@ -680,6 +680,13 @@ export interface AgentRunRow {
   completion_tokens: number
   /** 事件流是否已归档进 agent_run_trace；0 且非 running ⇒ 崩了没留轨迹。 */
   trace_persisted: number
+  /**
+   * v48（T3）：这次运行开头那份工作空间快照的坐标（`ws-snapshots/<agentId>/<stamp>/`）。
+   * `null` = 那次运行没有可回退快照（未绑定工作区、或快照失败、或是升级前的老账）。
+   */
+  snapshot_stamp: string | null
+  snapshot_files: number | null
+  snapshot_bytes: number | null
   created_at: number
 }
 

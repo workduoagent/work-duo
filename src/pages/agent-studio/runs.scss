@@ -228,6 +228,35 @@
     color: var(--color-foreground-muted);
   }
 
+  /* T3 回退二次确认：把"覆盖哪里、覆盖多少、能不能反悔"三件事分行写清 */
+  &__rollback {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    font-size: 13px;
+
+    code {
+      padding: 1px 5px;
+      border-radius: var(--radius-sm);
+      background: var(--color-code-bg);
+      color: var(--color-code-fg);
+      word-break: break-all;
+    }
+  }
+
+  &__rollback-warn {
+    margin: 0;
+    color: var(--color-danger, var(--color-warning));
+    line-height: 1.6;
+  }
+
+  &__rollback-note {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.6;
+    color: var(--color-foreground-muted);
+  }
+
   /* T2 活体检查结果：一条检查一行，失败明细给到 file:line（这才是"敢让它改 20 个文件"的前提） */
   &__health {
     margin: 0 0 12px;

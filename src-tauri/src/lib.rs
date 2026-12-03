@@ -222,6 +222,11 @@ pub fn run() {
             agent::commands::recall_memory,
             agent::knowledge::wd_mem::wd_mem_read_project_memory,
             agent::knowledge::wd_mem::wd_mem_write_project_memory,
+            // T3：工作空间快照的回退入口。此前只有 MCP 能调（mcp_server.rs 的
+            // agent_snapshot_list / agent_snapshot_rollback），UI 侧一个命令都没注册，
+            // 于是"运行前自动快照"抄了一份却没人能用。
+            ws_snapshot::ws_snapshot_list,
+            ws_snapshot::ws_snapshot_restore,
             fs_helper::canonicalize_path,
             fs_helper::migrate_storage_dir,
             logging::get_run_logs,

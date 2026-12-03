@@ -284,10 +284,26 @@ pub async fn run_pipeline(
     inject_hook: Option<&InjectHook>,
 ) -> PipelineResult {
     // D' 产物回滚（2026-09-24）：run 前对工作空间业务文件做快照（尽力而为，失败仅告警）。
-    // 回滚入口：MCP `agent:snapshot_list` / `agent:snapshot_rollback`。
+    // 回滚入口：MCP `agent:snapshot_list` / `agent:snapshot_rollback`；
+    // T3 起另加**运行内入口**——把这份快照绑到当前 run 上，运行记录才有"回退到这次之前"。
     if let Some(ws) = &ctx.workspace {
         match crate::ws_snapshot::snapshot_workspace(app, &ctx.agent_id, ws) {
-            Ok(p) => tracing::info!("[agent] 工作空间快照完成：{}", p.display()),
+            Ok(p) => {
+                let stamp = crate::ws_snapshot::stamp_of(&p);
+                let (files, bytes) = crate::ws_snapshot::snapshot_stats(&p);
+                tracing::info!(
+                    "[agent] 工作空间快照完成：{}（{files} 个文件 / {bytes} 字节）",
+                    p.display()
+                );
+                crate::agent::run::record_snapshot(
+                    app,
+                    &events::current_run_id(),
+                    &stamp,
+                    files,
+                    bytes,
+                )
+                .await;
+            }
             Err(e) => tracing::warn!("[agent] 工作空间快照失败（不阻塞任务）：{e}"),
         }
     }

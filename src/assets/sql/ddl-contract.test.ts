@@ -334,7 +334,7 @@ describe('DDL 单一事实源（F019 / F020）', () => {
     const version = /SCHEMA_VERSION:\s*(\d+)/.exec(init)?.[1]
     const updater = readFileSync(join(HERE, 'updater.sql'), 'utf8')
     const sections = [...updater.matchAll(/-{5,}\s*v(\d+)/g)].map((m) => Number(m[1]))
-    expect(version, 'init.sql 没有 SCHEMA_VERSION 标记').toBe('47')
+    expect(version, 'init.sql 没有 SCHEMA_VERSION 标记').toBe('48')
     expect(Math.max(...sections), 'updater.sql 末段版本号与 SCHEMA_VERSION 不一致').toBe(
       Number(version),
     )
@@ -426,5 +426,40 @@ describe('DDL 单一事实源（F019 / F020）', () => {
         colsByName(fromInit, table),
       )
     }
+  })
+
+  /**
+   * v48（T3 可回退）：快照与运行的绑定列。
+   * 这里防的是"前端按列名读、库里没这列"——`SELECT *` 不报错，
+   * 但 `snapshot_stamp` 恒为 undefined，于是回退入口永远显示"无快照"，
+   * 而磁盘上其实躺着能用的快照。
+   */
+  it('v48：agent_run 的快照坐标三列建表即就位，写入后读得回', () => {
+    const db = buildDb()
+    const cols = (db.prepare('PRAGMA table_info(agent_run)').all() as Array<{ name: string }>).map(
+      (c) => c.name,
+    )
+    for (const col of ['snapshot_stamp', 'snapshot_files', 'snapshot_bytes']) {
+      expect(cols, `agent_run 缺 ${col}（回退入口会永远显示"无快照"）`).toContain(col)
+    }
+    db.exec(
+      `INSERT INTO agent_run (run_id, agent_id, status, started_at, created_at,
+                              snapshot_stamp, snapshot_files, snapshot_bytes)
+       VALUES ('r-s','agt-1','running',1,1,'20261203-181552123',42,1048576)`,
+    )
+    const row = db
+      .prepare('SELECT snapshot_stamp, snapshot_files, snapshot_bytes FROM agent_run WHERE run_id = ?')
+      .get('r-s') as { snapshot_stamp: string; snapshot_files: number; snapshot_bytes: number }
+    expect(row).toEqual({ snapshot_stamp: '20261203-181552123', snapshot_files: 42, snapshot_bytes: 1048576 })
+
+    // 未绑定工作区的运行必须能留 NULL——"没有快照"是真实状态，不是缺省值
+    db.exec(
+      `INSERT INTO agent_run (run_id, agent_id, status, started_at, created_at)
+       VALUES ('r-n','agt-1','running',2,2)`,
+    )
+    const none = db
+      .prepare('SELECT snapshot_stamp FROM agent_run WHERE run_id = ?')
+      .get('r-n') as { snapshot_stamp: string | null }
+    expect(none.snapshot_stamp).toBeNull()
   })
 })
