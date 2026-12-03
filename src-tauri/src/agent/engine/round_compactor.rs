@@ -334,6 +334,37 @@ pub(crate) async fn persist_round_answer_if_empty(app: &AppHandle, round_id: &st
     }
 }
 
+/// 取消路径的步骤清单回填（T5-a · 修 P2 的下半边）。
+///
+/// `plan_steps` 此前**只有浏览器写**（`chat/terminal-bridge.tsx` 收到终态事件时把内存里的
+/// `runtime.planSteps` 落库）。于是"进程被杀 / 页面已关 / 纯 MCP 驱动"这三种取消场景下
+/// 这一列是空的——而它是"这次跑到第几步、每步什么状态"唯一的人读入口，
+/// 空着就等于续跑材料齐不齐只能靠猜（方案 §2.1 那条判据要检的正是它）。
+/// 与 `persist_round_answer_if_empty` 同一口径：**只在列空时写**，
+/// 不覆盖前端那份（前端带的是当轮实时状态，可能更新）。
+pub(crate) async fn persist_round_plan_steps_if_empty(app: &AppHandle, round_id: &str, plan_steps_json: &str) {
+    if plan_steps_json.trim().is_empty() || plan_steps_json == "[]" {
+        return;
+    }
+    let pool = match get_pool(app).await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!("[agent] persist_round_plan_steps: 取池失败：{e}");
+            return;
+        }
+    };
+    if let Err(e) = sqlx::query(
+        "UPDATE agent_conversation_round SET plan_steps = ? WHERE id = ? AND (plan_steps IS NULL OR plan_steps = '' OR plan_steps = '[]')",
+    )
+    .bind(plan_steps_json)
+    .bind(round_id)
+    .execute(&pool)
+    .await
+    {
+        tracing::warn!("[agent] persist_round_plan_steps: 回填 plan_steps 失败：{e}");
+    }
+}
+
 /// 启动时孤儿轮次清扫（20260922 #4）：进程退出/崩溃会遗留 `end_time IS NULL` 的「进行中」
 /// 轮次，重启后 UI 永远显示进行中且无任务可终态化。DB 就绪后（此刻必然无在跑任务）统一
 /// 标记终态。只补 `end_time`，不动正文/思考列（内容缺失即缺失，诚实呈现）。

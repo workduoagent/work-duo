@@ -31,6 +31,67 @@ fn approval_skip_note(member: bool) -> &'static str {
     }
 }
 
+/// 等一张审批卡的决策：**广播 → 台账置「等待决策」→ 挂起 → 复原**（T5-a 修 P1 的落点之一）。
+///
+/// 三个挂起点（host 域 / 现场升档 / 敏感操作）过去各写一遍"广播 + timeout + 清理"，
+/// 若 park 也写成三遍，漏掉任意一处就等于那一类卡对外不可见——而"没人答"与"在干活"
+/// 长得一样正是 P1 的原始形态。收进这一条之后，新增第四类审批卡自动带上挂起可见性。
+///
+/// `needs_emit=false`（已被策略短路：无人值守低危自动批）时**既不广播也不置位**：
+/// 那时根本没有卡在等人点头，把台账写成"等待决策"是朝反方向撒谎，
+/// 且会渲染一张点掉还报「已失效」的死卡（2026-10-01 复盘 P4 同一因果）。
+async fn await_approval(
+    app: &AppHandle,
+    approval: &ApprovalManager,
+    req: &ApprovalRequest,
+    suspended: crate::agent::hitl::approval::SuspendOutcome,
+    label: &str,
+) -> ApprovalOutcome {
+    let approval_id = req.approval_id.clone();
+    if !suspended.needs_emit {
+        tracing::info!(
+            "[agent] tool_round: {label} 审批被策略短路（无卡），不广播也不置挂起态 approval_id={approval_id}"
+        );
+        return match suspended.rx.await {
+            Ok(o) => o,
+            Err(_) => {
+                approval.cancel(&approval_id).await;
+                ApprovalOutcome::Cancelled("审批通道已撤销（策略短路后接收端失效）")
+            }
+        };
+    }
+    if let Some(sid) = approval.member_squad_id() {
+        events::emit_member_awaiting_approval(app, req, sid);
+    } else {
+        events::emit_awaiting_approval(app, req);
+    }
+    let outcome: ApprovalOutcome = match crate::agent::run::awaiting_decision(
+        app,
+        crate::agent::run::AwaitingInfo::new("tool", format!("{label}：{}", req.tool_name)),
+        timeout(Duration::from_secs(approval.approval_timeout_secs()), suspended.rx),
+    )
+    .await
+    {
+        Ok(Ok(o)) => o,
+        // 通道断（发送端被 drop）与超时是两件事，M1-B 起各归各的变体：
+        // 前者是任务被停止/窗口关闭（Cancelled），后者是没人答（Timeout）。
+        Ok(Err(_)) => {
+            approval.cancel(&approval_id).await;
+            ApprovalOutcome::Cancelled("审批通道已撤销（任务停止或窗口关闭）")
+        }
+        Err(_) => {
+            approval.cancel(&approval_id).await;
+            ApprovalOutcome::Timeout("等待人工决策超时")
+        }
+    };
+    tracing::info!(
+        "[agent] tool_round: {label} 审批完成 approval_id={} outcome={:?}",
+        approval_id,
+        outcome,
+    );
+    outcome
+}
+
 /// 单轮工具执行结果统计（供连续错误熔断判定）。
 pub(crate) struct ToolRoundStats {
     pub had_success: bool,
@@ -376,38 +437,11 @@ pub(crate) async fn run_tool_calls_round(
 
         // Host 挂起：弹 host 审批卡（ApprovalManager 同通道，前端按 domain=host 分型渲染）。
         if let Some(req) = host_approval_req.take() {
-            // 先注册后广播（2026-10-01 复盘 P4）：挂起表里已有 sender 再发事件，用户秒点
-            // 批准不会命中「已失效」；已被策略短路（同工具记忆/无人值守低危）时不广播，
-            // 否则会渲染一张永远无法决议的死卡。成员审批走独立事件通道并携带 squadId（P3）。
-            let approval_id = req.approval_id.clone();
+            // 先注册后广播（2026-10-01 复盘 P4）、成员事件分流、台账置挂起态，
+            // 全部收在 `await_approval` 里（三处审批共用一条）。
             let suspended = approval.suspend(req.clone()).await;
-            if suspended.needs_emit {
-                if let Some(sid) = approval.member_squad_id() {
-                    events::emit_member_awaiting_approval(app, &req, sid);
-                } else {
-                    events::emit_awaiting_approval(app, &req);
-                }
-            }
             let skip_note = approval_skip_note(approval.is_member());
-            let host_outcome: ApprovalOutcome = match timeout(
-                Duration::from_secs(approval.approval_timeout_secs()),
-                suspended.rx,
-            )
-            .await
-            {
-                Ok(Ok(o)) => o,
-                // 通道断（发送端被 drop）与超时是两件事，M1-B 起各归各的变体：
-                // 前者是任务被停止/窗口关闭（Cancelled），后者是没人答（Timeout）。
-                Ok(Err(_)) => {
-                    approval.cancel(&approval_id).await;
-                    ApprovalOutcome::Cancelled("审批通道已撤销（任务停止或窗口关闭）")
-                }
-                Err(_) => {
-                    approval.cancel(&approval_id).await;
-                    ApprovalOutcome::Timeout("等待人工决策超时")
-                }
-            };
-            tracing::info!("[agent] tool_round: Host 审批完成 approval_id={} outcome={:?}", approval_id, host_outcome);
+            let host_outcome = await_approval(app, approval, &req, suspended, "Host").await;
             match &host_outcome {
                 ApprovalOutcome::Approve => {}
                 ApprovalOutcome::Takeover(g) => takeover_guidance = Some(g.clone()),
@@ -508,39 +542,11 @@ pub(crate) async fn run_tool_calls_round(
                 host_meta: None,
                 run_id: cfg.round_id.clone(),
             };
-            // 先注册后广播 + 成员事件分流，语义同上方 Host 挂起点（2026-10-01 复盘 P3/P4）。
+            // 先注册后广播 + 成员事件分流 + 台账挂起态，语义同上方 Host 挂起点（走同一条 helper）。
             let suspended = approval.suspend(req.clone()).await;
-            if suspended.needs_emit {
-                if let Some(sid) = approval.member_squad_id() {
-                    events::emit_member_awaiting_approval(app, &req, sid);
-                } else {
-                    events::emit_awaiting_approval(app, &req);
-                }
-            }
             let skip_note = approval_skip_note(approval.is_member());
             // 超时/停止与既有语义一致：走 Skip 分支（详见静态敏感块注释）。
-            let approval_outcome: ApprovalOutcome = match timeout(
-                Duration::from_secs(approval.approval_timeout_secs()),
-                suspended.rx,
-            )
-            .await
-            {
-                Ok(Ok(o)) => o,
-                // 通道断（发送端被 drop）与超时是两件事，M1-B 起各归各的变体：
-                // 前者是任务被停止/窗口关闭（Cancelled），后者是没人答（Timeout）。
-                Ok(Err(_)) => {
-                    approval.cancel(&approval_id).await;
-                    ApprovalOutcome::Cancelled("审批通道已撤销（任务停止或窗口关闭）")
-                }
-                Err(_) => {
-                    approval.cancel(&approval_id).await;
-                    ApprovalOutcome::Timeout("等待人工决策超时")
-                }
-            };
-            tracing::info!(
-                "[agent] tool_round: 策略审批完成 approval_id={} outcome={:?}",
-                approval_id, approval_outcome,
-            );
+            let approval_outcome = await_approval(app, approval, &req, suspended, "策略").await;
             match &approval_outcome {
                 ApprovalOutcome::Approve => {}
                 ApprovalOutcome::Takeover(g) => {
@@ -641,42 +647,12 @@ pub(crate) async fn run_tool_calls_round(
                 host_meta: None,
                 run_id: cfg.round_id.clone(),
             };
-            // 先注册后广播 + 成员事件分流，语义同上方 Host 挂起点（2026-10-01 复盘 P3/P4）。
-            let suspended = approval.suspend(req.clone()).await;
-            if suspended.needs_emit {
-                if let Some(sid) = approval.member_squad_id() {
-                    events::emit_member_awaiting_approval(app, &req, sid);
-                } else {
-                    events::emit_awaiting_approval(app, &req);
-                }
-            }
-            let skip_note = approval_skip_note(approval.is_member());
+            // 先注册后广播 + 成员事件分流 + 台账挂起态，语义同上方两处挂起点（走同一条 helper）。
             // 审批挂起设独立超时，避免用户不点弹窗导致任务永久挂起。
             // 超时与「停止」(`cancel_all` drop Sender) 都走拒绝分支，不新增状态通路。
-            // 三态：`Ok(Ok)`=前端决策；`Ok(Err)`=Sender 被 drop（停止触发，通道关闭）；
-            // `Err`=超时（清理 pending 条目后自动拒绝）。
-            let approval_outcome: ApprovalOutcome = match timeout(
-                Duration::from_secs(approval.approval_timeout_secs()),
-                suspended.rx,
-            )
-            .await
-            {
-                Ok(Ok(o)) => o,
-                // 通道断（发送端被 drop）与超时是两件事，M1-B 起各归各的变体：
-                // 前者是任务被停止/窗口关闭（Cancelled），后者是没人答（Timeout）。
-                Ok(Err(_)) => {
-                    approval.cancel(&approval_id).await;
-                    ApprovalOutcome::Cancelled("审批通道已撤销（任务停止或窗口关闭）")
-                }
-                Err(_) => {
-                    approval.cancel(&approval_id).await;
-                    ApprovalOutcome::Timeout("等待人工决策超时")
-                }
-            };
-            tracing::info!(
-                "[agent] tool_round: 审批完成 approval_id={} outcome={:?}",
-                approval_id, approval_outcome,
-            );
+            let suspended = approval.suspend(req.clone()).await;
+            let skip_note = approval_skip_note(approval.is_member());
+            let approval_outcome = await_approval(app, approval, &req, suspended, "敏感操作").await;
             // 审批决策分流：批准/接管→继续执行；跳过→记 skipped 并继续后续步骤。
             match &approval_outcome {
                 ApprovalOutcome::Approve => {}

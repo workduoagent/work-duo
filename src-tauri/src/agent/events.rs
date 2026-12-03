@@ -522,6 +522,13 @@ pub const EVT_TOKEN_UPDATE: &str = "agent-token-update";
 /// 注释原话"不入 run_registry、前端不感知"），前端所有运行面板因此无法按 run 归属取数，
 /// 只能靠"正在运行会话"这种猜测路由。有了它，运行面板才谈得上跨重启复原。
 pub const EVT_RUN_STARTED: &str = "agent-run-started";
+/// 运行状态机**变更**广播（T5-a）：进入/离开"等待人工决策"各推一次。
+///
+/// 为什么单独一条而不是让前端去监听那四张卡的事件：卡片事件说的是"弹了一张卡"，
+/// 挂起态说的是"这条运行的台账翻了"——两者不是同一件事（策略短路的审批不广播卡片、
+/// 恢复卡超时也会翻回 running）。运行记录页原本只活刷新"起播/终态"三个事件，
+/// 于是"在等人点头"只能靠手动刷新才看得见；补这一条才是完整的可见。
+pub const EVT_RUN_STATUS: &str = "agent-run-status";
 /// 子任务产物登记：每当一个子任务成功闭环并登记文件产物即推送，
 /// 供前端「产物画廊」按步骤浏览 / 打开 / 定位 / 复制路径。
 pub const EVT_ARTIFACT_CREATED: &str = "agent-artifact-created";
@@ -798,6 +805,27 @@ pub struct RunStartedPayload<'a> {
 /// 广播"一次运行已建档"（M0 运行身份）。
 pub fn emit_run_started(app: &AppHandle, payload: &RunStartedPayload<'_>) {
     emit(app, EVT_RUN_STARTED, payload);
+}
+
+/// 运行状态变更载荷（T5-a）。`awaiting` 只在挂起时带，值域与 `probe_run_pending` 的
+/// `kind` 同一张词表（tool / plan / recovery / choice）——两处两名同义是词汇分裂的起点。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunStatusPayload<'a> {
+    pub run_id: &'a str,
+    /// 变更后的台账状态（`run::status::*` 之一）。
+    pub status: &'a str,
+    /// 挂起的是哪一类人工决策；非挂起为 None。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub awaiting: Option<&'a str>,
+    /// 挂起明细（人读一句，只进事件不进库）；非挂起为 None。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<&'a str>,
+}
+
+/// 广播"这条运行的状态机翻了"（挂起 / 复原）。
+pub fn emit_run_status(app: &AppHandle, payload: &RunStatusPayload<'_>) {
+    emit(app, EVT_RUN_STATUS, payload);
 }
 
 /// 整轮任务结束。同时把真实 token 用量写入 per-run 轨迹桶（成本观测；

@@ -629,8 +629,9 @@ export interface ServerHostRow {
 
 /**
  * 运行状态（agent_run.status）状态机取值。
- * M0 落地前四个；`awaiting_decision` 由 M1「模式与审批」接入决策中枢后置位。
- * 语义见 .workspace/.future/AgentStudio升级/AgentStudio升级方案-v1.md §3 支柱一。
+ * M0 落地前四个；`awaiting_decision` 自 T5-a 起**真的有产生方**了
+ * （`run::awaiting_decision` 包住四类人工挂起：审批 / 计划确认 / 步骤恢复 / 方案选择）。
+ * 语义见 .workspace/.future/AgentStudio升级/AgentStudio升级方案-v1.md §3 支柱一 + 附录 E.1 P1。
  */
 export type AgentRunStatus =
   | 'running'
@@ -640,6 +641,7 @@ export type AgentRunStatus =
   | 'failed'
   | 'cancelled'
   | 'blocked'
+  /** 半终态：卡正在等人点头，既不算完成也不算中断（T5-a 起有产生方） */
   | 'awaiting_decision'
 
 /**
@@ -654,8 +656,10 @@ export type AgentRunEndedReason =
   | 'run_budget_exhausted'
   | 'panic'
   | 'llm_error'
-  /** 上一进程遗留的 running（进程被杀/崩溃/断电），启动清扫置位，终态由 blocked 承载。 */
+  /** 上一进程遗留的 running（干活中被杀/崩溃/断电），启动清扫置位，终态由 blocked 承载。 */
   | 'orphaned'
+  /** T5-a：进程中断，但中断时那张卡正在等人点头（对应 status='blocked'）。 */
+  | 'orphaned_awaiting'
   /** T2 活体检查未通过（工程声明的构建/测试/lint 不绿），终态由 failed 承载。 */
   | 'health_failed'
 

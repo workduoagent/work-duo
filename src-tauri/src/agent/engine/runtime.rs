@@ -408,6 +408,9 @@ impl AgentRuntime {
         // 规划期间用户可能已点击取消：规划完成后立即检查，避免拉起无意义的流水线。
         if task.cancel_flag.load(Ordering::SeqCst) {
             tracing::info!("[agent] run_task: 规划完成后检测到取消信号，终止任务");
+            // 同属"提前收尾"这一类（T5-a 修 P2 的同类落点）：这一轮有计划、零执行，
+            // 不落材料的话库里就是一轮空转录。图还没开，故 graph=None（步骤一律 pending）。
+            Self::persist_aborted_round(app, &cfg, &prompt, &plan, None, "任务已被用户取消（规划完成后）").await;
             events::emit_status(app, "⛔ 任务已被用户取消");
             events::emit_task_done(app, plan_usage.0, plan_usage.1);
             return;
@@ -430,6 +433,15 @@ impl AgentRuntime {
             loop {
                 if task.cancel_flag.load(Ordering::SeqCst) {
                     tracing::info!("[agent] run_task: 计划审批等待期间检测到取消信号，终止任务");
+                    Self::persist_aborted_round(
+                        app,
+                        &cfg,
+                        &prompt,
+                        &plan,
+                        None,
+                        "任务已被用户取消（抵达计划门禁时取消标志已置位）",
+                    )
+                    .await;
                     events::emit_status(app, "⛔ 任务已被用户取消");
                     events::emit_task_done(app, plan_usage.0, plan_usage.1);
                     return;
@@ -448,7 +460,19 @@ impl AgentRuntime {
                 };
                 events::emit_plan_approval_needed(app, &req);
                 task.plan_approval.request(req);
-                let decision = task.plan_approval.wait(&task.cancel_flag).await;
+                // T5-a（修 P1）：计划门禁是**唯一没有超时兜底**的挂起——`PlanApprovalHub::wait`
+                // 会一直等到用户回话，"在等人点头 6 小时"全部发生在这里。
+                // 不置位台账，运行记录页与 MCP 都只能看见 `running`，于是"它在等你"与
+                // "它在干活"这两种完全不同的处境在库里长得一模一样。
+                let decision = crate::agent::run::awaiting_decision(
+                    app,
+                    crate::agent::run::AwaitingInfo::new(
+                        "plan",
+                        format!("计划确认：{}（{} 步）", plan.goal_summary, plan.tasks.len()),
+                    ),
+                    task.plan_approval.wait(&task.cancel_flag),
+                )
+                .await;
                 match decision {
                     crate::agent::hitl::plan_approval::PlanApprovalDecision::Approve => {
                         task.plan_approval.reset();
@@ -470,6 +494,17 @@ impl AgentRuntime {
                     crate::agent::hitl::plan_approval::PlanApprovalDecision::Reject => {
                         task.plan_approval.reset();
                         tracing::info!("[agent] run_task: 计划被用户拒绝，整体终止任务");
+                        // 拒绝也是提前收尾（同类落点）：这一轮用户看得见"我拒了哪份计划"，
+                        // 库里却什么都不留的话，下一轮的历史重建就把这次拒绝读丢了。
+                        Self::persist_aborted_round(
+                            app,
+                            &cfg,
+                            &prompt,
+                            &plan,
+                            None,
+                            "任务计划已被用户拒绝，已终止",
+                        )
+                        .await;
                         events::emit_status(app, "✋ 任务计划已被用户拒绝，已终止");
                         events::emit_task_done(app, plan_usage.0, plan_usage.1);
                         return;
@@ -496,6 +531,15 @@ impl AgentRuntime {
                         // 重新规划期间可能取消：完成即重新进入门禁循环。
                         if task.cancel_flag.load(Ordering::SeqCst) {
                             tracing::info!("[agent] run_task: 重新规划期间检测到取消信号，终止任务");
+                            Self::persist_aborted_round(
+                                app,
+                                &cfg,
+                                &prompt,
+                                &plan,
+                                None,
+                                "任务已被用户取消（按修改意见重新规划期间）",
+                            )
+                            .await;
                             events::emit_status(app, "⛔ 任务已被用户取消");
                             events::emit_task_done(app, plan_usage.0, plan_usage.1);
                             return;
@@ -505,6 +549,15 @@ impl AgentRuntime {
                     crate::agent::hitl::plan_approval::PlanApprovalDecision::Cancel => {
                         task.plan_approval.reset();
                         tracing::info!("[agent] run_task: 计划审批等待期间用户取消，终止任务");
+                        Self::persist_aborted_round(
+                            app,
+                            &cfg,
+                            &prompt,
+                            &plan,
+                            None,
+                            "任务已被用户取消（计划审批等待期间）",
+                        )
+                        .await;
                         events::emit_status(app, "⛔ 任务已被用户取消");
                         events::emit_task_done(app, plan_usage.0, plan_usage.1);
                         return;
@@ -527,6 +580,17 @@ impl AgentRuntime {
             Ok(g) => g,
             Err(e) => {
                 tracing::error!("[agent] run_task: 打开实体图失败：{e}");
+                // 同类落点（提前收尾 must 留材料）：这一步连图都没开，能落的只有计划正本；
+                // 失败原因写进正文，别让它看起来像"用户没等到回答"。
+                Self::persist_aborted_round(
+                    app,
+                    &cfg,
+                    &prompt,
+                    &plan,
+                    None,
+                    &format!("运行未能启动：打开实体图失败：{e}"),
+                )
+                .await;
                 events::emit_task_error(app, &format!("打开实体图失败：{e}"));
                 return;
             }
@@ -588,7 +652,8 @@ impl AgentRuntime {
         // 收尾：保存会话子图快照（完整子图，供后续检索/复盘）。
         graph.snapshot(&session_id);
 
-        // 用户中途取消：跳过正常收尾（不持久化半成品 round），仅做取消提示并收尾。
+        // 用户中途取消：跳过正常收尾（不做记忆沉淀、不跑活体检、不推终稿正文），
+        // 但**必须先回填轮次材料**再 return（T5-a 修 P2）。
         if result.cancelled {
             tracing::info!("[agent] run_task: 流水线检测到取消信号，已提前收尾");
             let task_usage = (plan_usage.0 + result.usage.0, plan_usage.1 + result.usage.1);
@@ -598,6 +663,15 @@ impl AgentRuntime {
                 None => "⛔ 任务已被用户取消".to_string(),
                 Some(r) => format!("⛔ {r}"),
             };
+            Self::persist_aborted_round(
+                app,
+                &cfg,
+                &prompt,
+                &plan,
+                Some((&graph, &session_id)),
+                status_msg.trim_start_matches('⛔').trim(),
+            )
+            .await;
             events::emit_status(app, &status_msg);
             events::emit_task_done(app, task_usage.0, task_usage.1);
             return;
@@ -686,6 +760,138 @@ impl AgentRuntime {
         }
         return;
 
+    }
+
+    /// 提前收尾时把「这一轮跑到哪了」回填进轮次表（T5-a · 修 P2）。
+    ///
+    /// 旧实现的五个提前 `return`（流水线取消 / 规划完就被取消 / 计划被拒 / 计划审批期间取消 /
+    /// 打开实体图失败）全部发生在回填 `raw_messages_json` 那段**之前**，于是这些运行在库里
+    /// 留下一轮空转录：会话表有这轮、正文与步骤列全空。续跑若照这份材料接下去，
+    /// 就是**静默从空上下文开始**——比"不能续跑"更坏（方案附录 E.1 P2）。
+    ///
+    /// 落的是引擎此刻**已经有**的三样，不新增表也不新增列：
+    ///  ① 计划正本（目标 + 步骤清单）；
+    ///  ② 每步的真实状态与摘要——读图节点（`plan_to_graph` / `set_task_status` 一直在增量落盘），
+    ///     没进到流水线的那几条分支图还没建，就按计划原样列成 `pending`，不假装有执行痕迹；
+    ///  ③ 取消前真发生过的思考流与工具调用明细（per-run 轨迹桶，此刻还没回收）。
+    ///
+    /// 🔴 续跑的射程（写进正文，不让人误以为取消的运行能逐字恢复）：接得住"哪一步做完了、
+    /// 产出是什么"，接不住"那一步里模型逐条说过什么"——后者要 `run_subtask` 把每步 messages
+    /// 交回来（P6 的根治，属 T5-c），本轮不假称有。
+    async fn persist_aborted_round(
+        app: &AppHandle,
+        cfg: &AgentRuntimeConfig,
+        prompt: &str,
+        plan: &PlanDAG,
+        graph: Option<(&KnowledgeGraph, &str)>,
+        note: &str,
+    ) {
+        let Some(round_id) = cfg.round_id.clone() else {
+            tracing::info!("[agent] run_task: 提前收尾且无 round_id（自由会话），跳过轮次材料回填");
+            return;
+        };
+        // ② 每步实况：图是唯一事实源，这里只读不写。
+        let mut steps: Vec<Value> = graph
+            .map(|(g, sid)| {
+                g.session_tasks(sid)
+                    .into_iter()
+                    .filter(|n| n.props.get("status").and_then(|v| v.as_str()) != Some("obsolete"))
+                    .map(|n| {
+                        json!({
+                            "step": n.props.get("step").and_then(|v| v.as_u64()).unwrap_or(0),
+                            "title": n.props.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                            "status": n.props.get("status").and_then(|v| v.as_str()).unwrap_or("pending"),
+                            "summary": n.props.get("summary").and_then(|v| v.as_str()).unwrap_or(""),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if steps.is_empty() {
+            // 图里一个节点都没有（早于阶段三，或图与计划不同源）→ 退回计划正本。
+            steps = plan
+                .tasks
+                .iter()
+                .map(|t| json!({ "step": t.step, "title": t.title, "status": "pending", "summary": "" }))
+                .collect();
+        }
+        let step_lines = steps
+            .iter()
+            .map(|s| {
+                let summary = s.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+                let tail = if summary.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("｜{}", clip(summary.trim(), 400))
+                };
+                format!(
+                    "步骤{}「{}」={}{}",
+                    s.get("step").and_then(|v| v.as_u64()).unwrap_or(0),
+                    s.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                    s.get("status").and_then(|v| v.as_str()).unwrap_or("pending"),
+                    tail
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let done = steps
+            .iter()
+            .filter(|s| s.get("status").and_then(|v| v.as_str()) == Some("completed"))
+            .count();
+        let mut compact_round = vec![
+            json!({ "role": "user", "content": prompt }),
+            json!({
+                "role": "assistant",
+                "content": format!(
+                    "[任务规划：{}（{} 步）]\n{}",
+                    plan.goal_summary,
+                    plan.tasks.len(),
+                    plan.tasks
+                        .iter()
+                        .map(|t| format!("步骤{}：{}", t.step, t.title))
+                        .collect::<Vec<_>>()
+                        .join("；")
+                )
+            }),
+            json!({
+                "role": "assistant",
+                "content": format!(
+                    "[运行中止：{note}]\n已完成 {done}/{} 步，逐步实况：\n{step_lines}\n\
+                     （以上取自取消那一刻的图与计划正本，可用于接着跑；\
+                     各步内部的逐条消息未落盘，续跑只能接步骤状态，接不回步骤内的对话。）",
+                    plan.tasks.len()
+                )
+            }),
+        ];
+        sanitize_message_sequence(&mut compact_round);
+        let steps_json = serde_json::to_string(&steps).unwrap_or_else(|_| "[]".to_string());
+        let raw_json = match serde_json::to_string(&compact_round) {
+            Ok(j) => j,
+            Err(e) => {
+                tracing::error!("[agent] run_task: 提前收尾序列化轮次转录失败：{e}");
+                return;
+            }
+        };
+        tracing::info!(
+            "[agent] run_task: 提前收尾回填轮次（round={round_id} 步骤={} 转录={}字符 取消原因={note}）",
+            steps.len(),
+            raw_json.chars().count(),
+        );
+        // 顺序与正常收尾一致：raw 带 end_time（这一轮就此收口），其余三样都只在列空时写，
+        // 不覆盖前端更完整的 updateRound 回填。
+        crate::agent::engine::round_compactor::persist_round_raw(app, &round_id, &raw_json).await;
+        crate::agent::engine::round_compactor::persist_round_plan_steps_if_empty(app, &round_id, &steps_json)
+            .await;
+        crate::agent::engine::round_compactor::persist_round_answer_if_empty(app, &round_id, &format!("⛔ {note}"))
+            .await;
+        let rid = crate::agent::events::current_run_id();
+        crate::agent::engine::round_compactor::persist_round_process_if_empty(
+            app,
+            &round_id,
+            &crate::agent::events::trace_thinking_snapshot(&rid),
+            &crate::agent::events::trace_tool_calls_summary_json(&rid),
+        )
+        .await;
     }
 
     /// 终态文本切片流式推送（#20260918011 工作空间模式打字机）：复合任务此前把聚合后的最终回复
@@ -1134,5 +1340,56 @@ mod tests {
             "活体闸门应在「简单对话」与「复合任务」两条分支各调一次"
         );
         assert!(shipped.contains("async fn run_health_gate("), "闸门应只有一个出处，不要在分支里复制实现");
+    }
+
+    /// T5-a 回归锚（修 P2 的机检）：**每一条提前收尾都必须回填轮次材料**。
+    ///
+    /// 判据不是"取消分支里有那个调用"（那只看一处），而是反向扫：凡是在正常收尾段之前
+    /// 就 `emit_task_done` / `emit_task_error` 的出口，其上方 14 行内必须出现
+    /// `persist_aborted_round(`。将来任何人加第六条提前 return（新门禁、新失败分支），
+    /// 这条会当场红——而漏掉的代价正是"续跑静默从空转录开始"，比不能续跑更坏。
+    ///
+    /// 与 `health_gate_runs_on_both_exit_branches` 同一手法：这条链要 AppHandle 才能跑行为测试，
+    /// 源码扫描是唯一能挡"再加一个分支"的形状（沿用了本文件既有先例）。
+    #[test]
+    fn every_early_exit_backfills_round_context() {
+        let shipped = include_str!("runtime.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        let lines: Vec<&str> = shipped.lines().collect();
+        let mut checked = 0usize;
+        let mut missing: Vec<String> = Vec::new();
+        for (i, l) in lines.iter().enumerate() {
+            let is_exit = l.contains("events::emit_task_done(app, plan_usage.0, plan_usage.1)")
+                || (l.contains("events::emit_task_error(app,") && l.contains("打开实体图失败"));
+            if !is_exit {
+                continue;
+            }
+            checked += 1;
+            let from = i.saturating_sub(14);
+            if !lines[from..i].iter().any(|p| p.contains("persist_aborted_round(")) {
+                missing.push(format!("L{}: {}", i + 1, l.trim()));
+            }
+        }
+        assert!(checked >= 5, "应至少扫到 5 条提前收口出口，实到 {checked}（扫描模式本身失效了）");
+        assert!(
+            missing.is_empty(),
+            "这些提前收尾出口没有回填轮次材料，续跑会从空转录开始：{missing:#?}"
+        );
+        // 流水线取消分支用的是累计 usage，不在上面的扫描模式里，单独钉一次；
+        // 且必须带图——每步真实状态才是续跑的主要材料，只落一份计划等于没修 P2。
+        assert!(
+            shipped.contains("Self::persist_aborted_round(")
+                && shipped.contains("Some((&graph, &session_id))"),
+            "流水线取消分支必须以 Some(图) 调用回填（否则每步实况丢失，只剩一份计划）"
+        );
+        // 定义 1 处 + 调用 7 处（规划后被取消 / 门禁入口已置取消 / 计划被拒 /
+        // 重新规划期间取消 / 等待期间点停止 / 打不开实体图 / 流水线取消）
+        assert_eq!(
+            shipped.matches("persist_aborted_round(").count(),
+            8,
+            "提前收尾回填的出处数量变了：新增分支要同步补调用并更新此数"
+        );
     }
 }

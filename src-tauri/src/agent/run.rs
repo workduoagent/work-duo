@@ -3,11 +3,16 @@
 //! 一次运行从此是一个有身份、有状态机、可回看的对象，而不是散在内存桶里等终态才落盘的日志。
 //! 表结构见 `src/assets/sql/init.sql` 的 `agent_run` / `agent_run_asset_pin`（schema v42）。
 //!
-//! 修掉的根因（方案 §2 #2/#3/#4）：
+//! 修掉的根因（方案 §2 #2/#3/#4，T5-a 补 #P1）：
 //!  - 旧实现只有 `agent_run_trace`，且由 `emit_task_done` 在**终态**才写盘——卡在审批、
 //!    崩溃、被强杀的运行库里一行都没有，"昨天那次卡在哪一步"物理上无法回答；
 //!  - 前端 `RunDagCanvas` / `DecisionCenter` 已在演"一次运行"，但 `runtimeStore` 里没有
-//!    runId，面板状态全在内存，切走即丢。
+//!    runId，面板状态全在内存，切走即丢；
+//!  - P1（T5-a）：`status::AWAITING_DECISION` 曾**只有声明、全仓没有产生方**——"在等人点头"
+//!    与"正在干活"在库里长得一样，进程被杀后两者又一起收敛成 `blocked/orphaned`。
+//!    产生方现在是本模块的 `awaiting_decision`（四个挂起入口把等待包在它里面），
+//!    收割器按死前所处状态分成 `blocked/orphaned_awaiting`（等决策时被杀）与
+//!    `blocked/orphaned`（干活中被杀）两个终态。
 //!
 //! 分工：本表是「运行的身份与状态机」（起播即建档，全程 UPDATE）；
 //! `agent_run_trace` 仍是「事件流归档」（终态才写，可能因崩溃而缺席，由 `trace_persisted` 区分）。
@@ -35,7 +40,9 @@ pub mod status {
     pub const CANCELLED: &str = "cancelled";
     /// 受阻：上一进程遗留的 running（进程被杀/崩溃/断电），启动清扫时收敛而来。
     pub const BLOCKED: &str = "blocked";
-    /// 等待用户点头。M1「模式与审批」接入决策中枢后置位，M0 仅声明不产生。
+    /// 等待用户点头（半终态，**活的**：既不算完成也不算中断）。
+    /// T5-a 起有产生方：`run::park_wait` 在四个挂起入口（审批 / 计划确认 / 步骤恢复 /
+    /// 方案选择）置位，收到决策或超时后由 `unpark` 复原为 `running`。
     pub const AWAITING_DECISION: &str = "awaiting_decision";
 }
 
@@ -51,6 +58,11 @@ pub mod reason {
     /// 上一进程遗留的半终态运行被启动清扫收敛（对应 status::BLOCKED）。
     /// 过去只在清扫 SQL 里写字面量，词汇表就不是唯一源：加档时会漏掉这条对外可见的原因码。
     pub const ORPHANED: &str = "orphaned";
+    /// 进程没了、但它**当时正在等人工决策**（对应 status::BLOCKED）。
+    /// 与 `ORPHANED` 分开的理由就是 T5-a 的判别性判据：`ORPHANED` 是"干活干到一半没的"，
+    /// 这条是"卡在等人点头时没的"——续跑点完全不同（前者重跑那一步，后者先把那张卡重新显示）。
+    /// 状态词不新增（`blocked` 仍是唯一的中断态），细分只落在这张原因码表上。
+    pub const ORPHANED_AWAITING: &str = "orphaned_awaiting";
     /// T2 活体检查未通过（工程构建不了 / 测试不绿），对应 `status::FAILED`。
     /// 与 `COMPLETED_WITH_SKIPS` 分开的理由：那条是"跑完了但有步骤打折"，
     /// 这条是"跑完了，可项目已经不活了"——后者不能说"这次交付能用"。
@@ -439,6 +451,219 @@ async fn finalize_run_in(
     Ok(r.rows_affected())
 }
 
+/// 等待决策期间"在等什么"的记账文案（只进日志，不进库）。
+///
+/// 🔴 `kind` 取值必须与 `commands::probe_run_pending` 返回的 `kind` 同一张词表
+/// （`tool` / `plan` / `recovery` / `choice`）：那是 MCP 侧对外报挂起现场用的词汇，
+/// 台账这边另起一套名字，就是本仓已经修过一次的那种状态词汇分裂（`fb9a91c`）。
+#[derive(Debug, Clone)]
+pub struct AwaitingInfo {
+    pub kind: &'static str,
+    pub detail: String,
+}
+
+impl AwaitingInfo {
+    pub fn new(kind: &'static str, detail: impl Into<String>) -> Self {
+        Self { kind, detail: detail.into() }
+    }
+}
+
+/// 挂起等待人工决策期间的台账守卫（T5-a · 修 P1「park 状态从不落库」）。
+///
+/// 旧实现：`status::AWAITING_DECISION` 声明了却**全仓没有产生方**，于是"在等人点头"
+/// 与"正在干活"在库里长得一样，进程被杀后两者又一起收敛成 `blocked/orphaned`
+/// ——续跑无从区分该从哪儿接（方案附录 E.1 P1）。
+///
+/// 为什么是 RAII 而不是「调用点自己 park + 对称 unpark」：挂起后有 4 条离开路径
+/// （决策 / 超时 / 取消 / 整条 Future 被 drop）。手写配对最容易漏的是最后一条——
+/// 取消与拒绝分支直接 `return`，漏掉的后果恰好是 P1 换个地方复发（台账一直停在
+/// `awaiting_decision`）。故显式出口调 `unpark().await`（顺序有保证），
+/// 守卫的 Drop 只兜"没走到显式出口"那条路径（异步补写，顺序不保证但状态是 CAS 的）。
+///
+/// 写失败只 warn 不打断运行（与 `open_run`/`finalize_run` 同一口径）：观测面不能让正事干不成。
+pub struct WaitGuard<'a> {
+    app: &'a AppHandle,
+    run_id: String,
+    /// 仍然生效的等待原因；`unpark()` 取走它。
+    pending: Option<AwaitingInfo>,
+}
+
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        if self.pending.take().is_none() {
+            return; // 已显式 unpark，正常收口
+        }
+        let rid = self.run_id.clone();
+        if rid.is_empty() {
+            return;
+        }
+        // 提前退出路径（取消/拒绝的 `return`、panic、整条 Future 被 drop）：把台账复原补上。
+        // 拿不到运行时（不在 tokio 上下文）就不补——那条行会由启动清扫收敛成
+        // `blocked/orphaned_awaiting`，仍然比谎报"没在等人"诚实。
+        if tokio::runtime::Handle::try_current().is_err() {
+            tracing::warn!("[agent] run: 守卫补位 unpark 无 tokio 运行时（run_id={rid}）");
+            return;
+        }
+        let app = self.app.clone();
+        tokio::spawn(async move {
+            unpark(&app, &rid).await;
+        });
+    }
+}
+
+/// 包住一次「等人工决策」的挂起：进前置 `awaiting_decision`，出后置回 `running`。
+///
+/// **这是本仓唯一合法的挂起入口。** 四类卡（工具审批 / 计划确认 / 步骤恢复 / 方案选择）
+/// 全部经它——挂起可见性只有一处实现，新增第五类卡只要走这条链就自动带上，
+/// 绕过它则由 §3 门禁第⑧项（广播卡片却不经挂起入口）当场报红。
+///
+/// 为什么传 Future 而不是传闭包：调用点写成 `awaiting_decision(app, info, hub.wait(flag)).await`，
+/// 括号里就是原本那行等待，改动面最小；且 unpark 与 wait 在同一函数体内，结构上无法漏配。
+pub async fn awaiting_decision<F>(app: &AppHandle, info: AwaitingInfo, wait: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    let mut guard = park_wait(app, info).await;
+    let out = wait.await;
+    guard.unpark().await;
+    out
+}
+
+/// 进入"等待人工决策"：置位台账 + 内存注册表，返回守卫（drop 时兜底复原）。
+/// 只由 `awaiting_decision` 调用，别处不要直接用（那会造出第二个挂起入口）。
+/// `info` 是这次挂起在等的是什么，随守卫一起登记，供 `unpark` 时写日志——
+/// 查"这次到底等了谁"用得上。
+///
+/// 自由会话等没有建档的 run_id（空串）直接返回空守卫，调用方无需判空。
+async fn park_wait<'a>(app: &'a AppHandle, info: AwaitingInfo) -> WaitGuard<'a> {
+    let run_id = crate::agent::events::current_run_id();
+    let mut pending = None;
+    if !run_id.is_empty() {
+        match park(app, &run_id, &info).await {
+            Ok(true) => pending = Some(info),
+            Ok(false) => {
+                // 行不存在（未建档/已回收）或已不在 running（已终态、或已在等待中）。
+                // 后者是真信号：一个 run 嵌套挂起会把外层挂起态盖掉，本函数不做计数栈。
+                tracing::debug!("[agent] run: park 未置位（无台账行或状态已变）run_id={run_id}");
+            }
+            Err(e) => tracing::warn!("[agent] run: {e}（run_id={run_id}，运行继续）"),
+        }
+    }
+    WaitGuard { app, run_id, pending }
+}
+
+/// 结束等待：`guard.unpark().await`。重复调用幂等（第二次直接返回）。
+impl WaitGuard<'_> {
+    pub async fn unpark(&mut self) {
+        let Some(info) = self.pending.take() else { return };
+        if self.run_id.is_empty() {
+            return;
+        }
+        unpark(&self.app, &self.run_id).await;
+        tracing::info!(
+            "[agent] run: 等待结束 run_id={} 等的是={} 详情={}",
+            self.run_id,
+            info.kind,
+            info.detail
+        );
+    }
+}
+
+/// 把台账状态回写内存注册表（`run_registry` 是台账的缓存，MCP `agent_get_status` 读它）。
+/// 不回填这一步，运行中挂起/恢复在 `agent_get_status` 里就永远显示 `running`，
+/// 外部驱动只能靠超时猜"它是不是在等我"（真机 2026-12-03 实测到同类偏差：
+/// 台账是 partial、工具报 done）。
+async fn sync_registry(app: &AppHandle, run_id: &str, ledger_status: &str, ended_reason: Option<&str>) {
+    let rt = app.state::<crate::agent::engine::runtime::AgentRuntime>();
+    let mut reg = rt.run_registry.lock().await;
+    if let Some(rec) = reg.get_mut(run_id) {
+        rec.ledger_status = Some(ledger_status.to_string());
+        if let Some(r) = ended_reason {
+            rec.ended_reason = Some(r.to_string());
+        }
+    }
+}
+
+/// 置位（守卫与单测共用）：只在 `status = running` 的行上生效，**不写 `finished_at`**
+/// （写了就成了终态）。返回是否真的置上。
+async fn park(app: &AppHandle, run_id: &str, info: &AwaitingInfo) -> Result<bool, String> {
+    let pool = crate::agent::engine::round_compactor::get_pool(app)
+        .await
+        .map_err(|e| format!("park 跳过（取池失败）：{e}"))?;
+    let parked = park_in(&pool, run_id).await?;
+    if parked {
+        sync_registry(app, run_id, status::AWAITING_DECISION, None).await;
+        // 台账翻了就广播：运行记录页只活刷新"起播/终态"三个事件，不补这一条的话
+        // "在等人点头"仍要手动刷新才看得见——那 T5-a 只修了一半。
+        crate::agent::events::emit_run_status(
+            app,
+            &crate::agent::events::RunStatusPayload {
+                run_id,
+                status: status::AWAITING_DECISION,
+                awaiting: Some(info.kind),
+                detail: Some(info.detail.as_str()),
+            },
+        );
+        tracing::info!(
+            "[agent] run: 进入等待决策 run_id={} 类型={} 详情={}",
+            run_id,
+            info.kind,
+            info.detail,
+        );
+    }
+    Ok(parked)
+}
+
+/// 复原（守卫与单测共用）：只把"正在等待决策"的行放回 `running`，**不碰其他状态**。
+/// 因此迟到/重复的 unpark 都不会把已终结的运行复活。
+async fn unpark(app: &AppHandle, run_id: &str) {
+    let Ok(pool) = crate::agent::engine::round_compactor::get_pool(app).await else {
+        tracing::warn!("[agent] run: unpark 跳过（取池失败）run_id={run_id}");
+        return;
+    };
+    match unpark_in(&pool, run_id).await {
+        Ok(true) => {
+            sync_registry(app, run_id, status::RUNNING, None).await;
+            crate::agent::events::emit_run_status(
+                app,
+                &crate::agent::events::RunStatusPayload {
+                    run_id,
+                    status: status::RUNNING,
+                    awaiting: None,
+                    detail: None,
+                },
+            );
+        }
+        Ok(false) => {
+            // 两种可能：运行已终态（正常），或它压根没被 park 成功过（异常，值得看一眼）。
+            tracing::debug!("[agent] run: unpark 未命中（已终态或未置位）run_id={run_id}");
+        }
+        Err(e) => tracing::warn!("[agent] run: {e}（run_id={run_id}）"),
+    }
+}
+
+async fn park_in(pool: &sqlx::SqlitePool, run_id: &str) -> Result<bool, String> {
+    let r = sqlx::query("UPDATE agent_run SET status = ? WHERE run_id = ? AND status = ?")
+        .bind(status::AWAITING_DECISION)
+        .bind(run_id)
+        .bind(status::RUNNING)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("agent_run park 写入失败：{e}"))?;
+    Ok(r.rows_affected() > 0)
+}
+
+async fn unpark_in(pool: &sqlx::SqlitePool, run_id: &str) -> Result<bool, String> {
+    let r = sqlx::query("UPDATE agent_run SET status = ? WHERE run_id = ? AND status = ?")
+        .bind(status::RUNNING)
+        .bind(run_id)
+        .bind(status::AWAITING_DECISION)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("agent_run unpark 写入失败：{e}"))?;
+    Ok(r.rows_affected() > 0)
+}
+
 /// 写终态（对外）：token 用量从当轮轨迹桶取（终态时桶还在，`emit_task_done` 已回填）。
 pub async fn finalize_run(app: &AppHandle, run_id: &str, new_status: &str, ended_reason: &str, error: Option<&str>) {
     let (p, c) = crate::agent::events::run_trace_usage(run_id);
@@ -453,12 +678,7 @@ pub async fn finalize_run(app: &AppHandle, run_id: &str, new_status: &str, ended
     // 落库成功才回写内存态：台账是权威词汇，注册表只是它的缓存。
     // 不回填这一步，MCP 的 agent_get_status 就只会报三态粗化副本，
     // 把 partial / completed_with_skips 说成 done（真机 2026-12-03 实测到）。
-    let rt = app.state::<crate::agent::engine::runtime::AgentRuntime>();
-    let mut reg = rt.run_registry.lock().await;
-    if let Some(rec) = reg.get_mut(run_id) {
-        rec.ledger_status = Some(new_status.to_string());
-        rec.ended_reason = Some(ended_reason.to_string());
-    }
+    sync_registry(app, run_id, new_status, Some(ended_reason)).await;
 }
 
 /// 事件流已归档 → 置 `trace_persisted=1`（运行行可能已终态，故不带状态条件）。
@@ -470,45 +690,63 @@ pub async fn mark_trace_persisted(app: &AppHandle, run_id: &str) {
         .await;
 }
 
+/// 半终态 → `blocked` 的单条收敛（启动清扫的两条 UPDATE 共用）。
+/// `by_owner=false` 是 `owner_pid` 列缺失时的退路（升级后首个启动序列里本清扫可能先于
+/// 前端建列；该窗口内本进程尚无 run 建档，无条件清扫安全）。
+/// 返回 `None` = 语句失败（列缺失或库不可用），调用方据此决定是否走退路。
+async fn sweep_half_terminal(
+    pool: &sqlx::SqlitePool,
+    from_status: &str,
+    ended_reason: &str,
+    by_owner: bool,
+) -> Option<usize> {
+    let sql = if by_owner {
+        "UPDATE agent_run SET status = ?, ended_reason = ?, finished_at = ? \
+         WHERE status = ? AND (owner_pid IS NULL OR owner_pid <> ?)"
+    } else {
+        "UPDATE agent_run SET status = ?, ended_reason = ?, finished_at = ? WHERE status = ?"
+    };
+    let mut q = sqlx::query(sql)
+        .bind(status::BLOCKED)
+        .bind(ended_reason)
+        .bind(now_ms())
+        .bind(from_status);
+    if by_owner {
+        q = q.bind(std::process::id() as i64);
+    }
+    q.execute(pool).await.map(|v| v.rows_affected() as usize).ok()
+}
+
 /// 启动清扫可测核心：上一进程遗留的半终态运行收敛为 `blocked`。
 ///
 /// 判"无主"的口径与 v41 小分队会话清扫一致：
 ///  - owner_pid 为空或异 PID → 无主，清扫；
 ///  - owner_pid 为本进程 → 启动竞态下可能有在跑的 run，绝不触碰。
-/// 单条 UPDATE 自带 `status IN (半终态)` 条件，与并发终态写互斥。
+/// 每条 UPDATE 自带 `status = ?` 条件，与并发终态写互斥。
+///
+/// **T5-a 起是两条 UPDATE，而不是一条 `status IN (…)` + CASE**（修 P1 的下半边）：
+/// 死前"正在等人工点头"（`awaiting_decision`）与"正在干活"（`running`）必须落成两个不同的
+/// 终态——`blocked/orphaned_awaiting` 与 `blocked/orphaned`。绑回同一个值就是这条判据没过，
+/// 而续跑点根本不同（前者要先把那张卡重新显示，后者要重跑那一步）。
+/// 次序有意义：先收敛等待态，第二条的 `status = running` 条件才碰不到已改写的行。
 async fn sweep_orphan_runs_in(pool: &sqlx::SqlitePool) -> usize {
-    let my_pid = std::process::id() as i64;
-    let clause = semi_terminal_in_clause();
-    let primary = sqlx::query(&format!(
-        "UPDATE agent_run \
-         SET status = ?, ended_reason = ?, finished_at = ? \
-         WHERE status IN {clause} AND (owner_pid IS NULL OR owner_pid <> ?)",
-    ))
-    .bind(status::BLOCKED)
-    .bind(reason::ORPHANED)
-    .bind(now_ms())
-    .bind(my_pid)
-    .execute(pool)
-    .await;
-    match primary {
-        Ok(v) => v.rows_affected() as usize,
-        // owner_pid 列缺失（升级后首个启动序列里本清扫可能先于前端建列）→ 退回无列语义。
-        // 该窗口内本进程尚无 run 建档，无条件清扫安全。
-        Err(_) => sqlx::query(&format!(
-            "UPDATE agent_run SET status = ?, ended_reason = ?, finished_at = ? \
-             WHERE status IN {clause}",
-        ))
-        .bind(status::BLOCKED)
-        .bind(reason::ORPHANED)
-        .bind(now_ms())
-        .execute(pool)
-        .await
-        .map(|v| v.rows_affected() as usize)
-        .unwrap_or(0),
+    let awaiting = match sweep_half_terminal(pool, status::AWAITING_DECISION, reason::ORPHANED_AWAITING, true).await {
+        Some(n) => n,
+        None => sweep_half_terminal(pool, status::AWAITING_DECISION, reason::ORPHANED_AWAITING, false)
+            .await
+            .unwrap_or(0),
+    };
+    let running = match sweep_half_terminal(pool, status::RUNNING, reason::ORPHANED, true).await {
+        Some(n) => n,
+        None => sweep_half_terminal(pool, status::RUNNING, reason::ORPHANED, false).await.unwrap_or(0),
+    };
+    if awaiting > 0 {
+        tracing::info!("[agent] run: 启动清扫将 {awaiting} 条「等人工决策时被杀」的遗留收敛为 blocked/orphaned_awaiting");
     }
+    awaiting + running
 }
 
-/// 启动清扫（对外）：把上一进程遗留的 running 收敛为 `blocked`。
+/// 启动清扫（对外）：把上一进程遗留的半终态运行收敛为 `blocked`。
 /// 这是"中断"这一状态能被看见的唯一途径——否则库里会永远留着一堆假装在跑的行。
 pub async fn sweep_orphan_runs(app: &AppHandle) -> usize {
     let Ok(pool) = crate::agent::engine::round_compactor::get_pool(app).await else {
@@ -516,7 +754,7 @@ pub async fn sweep_orphan_runs(app: &AppHandle) -> usize {
     };
     let n = sweep_orphan_runs_in(&pool).await;
     if n > 0 {
-        tracing::info!("[agent] run: 启动清扫将 {n} 条遗留 running 收敛为 blocked");
+        tracing::info!("[agent] run: 启动清扫共收敛 {n} 条遗留半终态运行（等决策 / 干活中被杀按 ended_reason 细分）");
     }
     n
 }
@@ -623,6 +861,22 @@ mod tests {
 
     async fn status_of(pool: &sqlx::SqlitePool, rid: &str) -> String {
         sqlx::query_scalar::<_, String>("SELECT status FROM agent_run WHERE run_id=?")
+            .bind(rid)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn ended_reason_of(pool: &sqlx::SqlitePool, rid: &str) -> Option<String> {
+        sqlx::query_scalar::<_, Option<String>>("SELECT ended_reason FROM agent_run WHERE run_id=?")
+            .bind(rid)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn finished_at_of(pool: &sqlx::SqlitePool, rid: &str) -> Option<i64> {
+        sqlx::query_scalar::<_, Option<i64>>("SELECT finished_at FROM agent_run WHERE run_id=?")
             .bind(rid)
             .fetch_one(pool)
             .await
@@ -929,6 +1183,105 @@ mod tests {
         assert!(reason_text.contains("native__submit_step_result"), "{reason_text}");
     }
 
+    /// T5-a 机检（防 P1 复发）：**任何向人广播"待决卡片"的代码，都必须经 `awaiting_decision` 挂起台账**。
+    ///
+    /// 为什么需要这条而不是只靠上面那几个行为测试：P1 的本质不是"某个状态没落库"，
+    /// 而是"**弹卡**与**台账可见**是两处代码，加一类卡就会漏一处"。行为测试只能证明
+    /// 已经接上的那四处没掉，挡不住第五处不接。这条扫描的是全部落点：
+    /// 只要某个 .rs 里出现了五张卡之一的广播调用，同一个文件就必须出现挂起入口。
+    /// 新写一类卡（比如"要不要覆盖这份文件"）忘了 park，这里当场红。
+    #[test]
+    fn every_decision_card_broadcast_parks_the_ledger() {
+        const CARDS: [&str; 5] = [
+            "emit_awaiting_approval(",
+            "emit_member_awaiting_approval(",
+            "emit_plan_approval_needed(",
+            "emit_recovery_needed(",
+            "emit_choice_needed(",
+        ];
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/src/agent");
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        collect_rs(std::path::Path::new(root), &mut files);
+        assert!(files.len() > 20, "扫不到 agent/ 源码目录（CARGO_MANIFEST_DIR={root}）");
+        let mut offenders: Vec<String> = Vec::new();
+        let mut card_files: Vec<String> = Vec::new();
+        for f in &files {
+            // events.rs 是这五个函数的定义处，不参与"调用方必须 park"的判定。
+            if f.file_name().map(|n| n == "events.rs").unwrap_or(false) {
+                continue;
+            }
+            let Ok(src) = std::fs::read_to_string(f) else { continue };
+            let Some(at) = CARDS.iter().find_map(|c| src.find(c).map(|i| (*c, i))) else {
+                continue;
+            };
+            let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string();
+            card_files.push(format!("{name}:{}", at.0));
+            if !src.contains("awaiting_decision(") {
+                offenders.push(format!("{name} 广播卡片 {} 却没经挂起入口", at.0));
+            }
+        }
+        assert!(
+            card_files.len() >= 4,
+            "只扫到 {} 个弹卡文件（应为 tool_round / runtime / pipeline / native 四处）：{card_files:?}",
+            card_files.len()
+        );
+        assert!(
+            offenders.is_empty(),
+            "P1 复发：这些文件会弹卡但不会把台账置成 awaiting_decision：{offenders:#?}"
+        );
+    }
+
+    /// T5-a 机检：**挂起态的写权限只有本模块有**。
+    /// 状态词汇表唯一事实源是 `run.rs`（`fb9a91c` 的教训），别处再写一次 SQL 字面量
+    /// 就是第二份真相——下一次改名或加档必然漏改它。
+    #[test]
+    fn only_this_module_writes_the_parked_status() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/src/agent");
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        collect_rs(std::path::Path::new(root), &mut files);
+        let mut offenders: Vec<String> = Vec::new();
+        for f in &files {
+            if f.file_name().map(|n| n == "run.rs").unwrap_or(false) {
+                continue;
+            }
+            let Ok(src) = std::fs::read_to_string(f) else { continue };
+            if src.contains("'awaiting_decision'") || src.contains("\"awaiting_decision\"") {
+                offenders.push(
+                    f.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("?")
+                        .to_string(),
+                );
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "这些文件里出现了挂起态的裸字面量，状态词汇表不再是唯一源：{offenders:#?}"
+        );
+        // 反向确认产生方还在（删掉它 = P1 以另一种形式回来：声明了但没人产生）。
+        let here = include_str!("run.rs");
+        assert!(
+            here.contains("bind(status::AWAITING_DECISION)"),
+            "AWAITING_DECISION 必须仍有产生方（park 写路径）"
+        );
+        assert!(
+            here.contains("pub async fn awaiting_decision"),
+            "挂起入口必须仍然对外（四个 hub 的等待都包在它上面）"
+        );
+    }
+
+    fn collect_rs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                collect_rs(&p, out);
+            } else if p.extension().map(|x| x == "rs").unwrap_or(false) {
+                out.push(p);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn sweep_only_converges_orphaned_rows() {
         let pool = pool_with_tables().await;
@@ -947,5 +1300,103 @@ mod tests {
         assert_eq!(status_of(&pool, "nopid").await, status::BLOCKED);
         assert_eq!(status_of(&pool, "wait").await, status::BLOCKED);
         assert_eq!(status_of(&pool, "done").await, status::SUCCEEDED, "已终态不重写");
+    }
+
+    /// T5-a 的判别性判据（§2.1）在库层的固化版本：**两个终态必须不相等**。
+    /// 弹审批卡不点直接杀进程（`wait` 行）与不弹卡中途杀进程（`dead` 行），
+    /// 收敛后的 (status, ended_reason) 必须不同——相同就说明"在等人点头"和"被杀"
+    /// 又塌回一个值，续跑无从决定该重跑那一步还是先把那张卡重新显示出来。
+    #[tokio::test]
+    async fn killed_while_parked_and_killed_mid_step_converge_differently() {
+        let pool = pool_with_tables().await;
+        let my = std::process::id() as i64;
+        insert_run_row(&pool, "mid_step", status::RUNNING, Some(my + 9999)).await;
+        insert_run_row(&pool, "parked", status::AWAITING_DECISION, Some(my + 9999)).await;
+
+        assert_eq!(sweep_orphan_runs_in(&pool).await, 2);
+
+        let mid = (status_of(&pool, "mid_step").await, ended_reason_of(&pool, "mid_step").await);
+        let parked = (status_of(&pool, "parked").await, ended_reason_of(&pool, "parked").await);
+        assert_eq!(mid.0, status::BLOCKED);
+        assert_eq!(mid.1.as_deref(), Some(reason::ORPHANED));
+        assert_eq!(parked.0, status::BLOCKED);
+        assert_eq!(parked.1.as_deref(), Some(reason::ORPHANED_AWAITING));
+        assert_ne!(mid, parked, "等决策时被杀与干活时被杀收敛成同一个终态 ⇒ P1 复发");
+    }
+
+    /// park 只改状态，不许留任何终态副作用。
+    /// `finished_at` 一旦写上，这一行就同时是"在等待"和"已结束"——读侧（运行记录页的耗时列、
+    /// 成本归因、续跑取"最后一次活动时刻"）都会拿到一个看起来自洽但假的值。
+    #[tokio::test]
+    async fn park_marks_awaiting_without_terminal_side_effects() {
+        let pool = pool_with_tables().await;
+        let my = std::process::id() as i64;
+        insert_run_row(&pool, "p1", status::RUNNING, Some(my)).await;
+
+        assert!(park_in(&pool, "p1").await.unwrap(), "running 行必须能被置位");
+        assert_eq!(status_of(&pool, "p1").await, status::AWAITING_DECISION);
+        assert_eq!(finished_at_of(&pool, "p1").await, None, "park 不许写 finished_at");
+        assert_eq!(ended_reason_of(&pool, "p1").await, None, "park 不是终态，不该带原因码");
+        // 重复 park 幂等（嵌套挂起时第二条不得声称自己置了位——它没改变任何事实）
+        assert!(!park_in(&pool, "p1").await.unwrap(), "已等待的行重复 park 不应命中");
+        // 已终结的行 park 不动它
+        insert_run_row(&pool, "p2", status::SUCCEEDED, Some(my)).await;
+        assert!(!park_in(&pool, "p2").await.unwrap(), "终态行不得被挂起态盖掉");
+    }
+
+    #[tokio::test]
+    async fn unpark_only_restores_parked_rows() {
+        let pool = pool_with_tables().await;
+        let my = std::process::id() as i64;
+        insert_run_row(&pool, "u1", status::RUNNING, Some(my)).await;
+        park_in(&pool, "u1").await.unwrap();
+        assert!(unpark_in(&pool, "u1").await.unwrap());
+        assert_eq!(status_of(&pool, "u1").await, status::RUNNING);
+        assert_eq!(finished_at_of(&pool, "u1").await, None, "unpark 同样不该留下终态痕迹");
+        // 迟到/重复的 unpark 不得把已终结的运行复活——这是"等待中被用户停止"的真实形态。
+        assert!(!unpark_in(&pool, "u1").await.unwrap(), "running 行不该被 unpark 改写");
+        finalize_run_in(&pool, "u1", status::CANCELLED, reason::USER_CANCEL, None, 0, 0)
+            .await
+            .unwrap();
+        assert!(!unpark_in(&pool, "u1").await.unwrap(), "已取消的行不得被 unpark 复活成 running");
+        assert_eq!(status_of(&pool, "u1").await, status::CANCELLED);
+    }
+
+    /// 挂起态不能把运行 stranded：等待期间用户点停止、或整轮跑完，终态写必须照常命中。
+    /// 判据在 `semi_terminal_in_clause()` 里——它含 `awaiting_decision`，
+    /// 一旦有人把它收窄成只剩 running，等待中的运行就永远写不上终态。
+    #[tokio::test]
+    async fn parked_run_can_still_be_finalized() {
+        let pool = pool_with_tables().await;
+        let my = std::process::id() as i64;
+        insert_run_row(&pool, "f1", status::RUNNING, Some(my)).await;
+        park_in(&pool, "f1").await.unwrap();
+        assert_eq!(
+            finalize_run_in(&pool, "f1", status::CANCELLED, reason::USER_CANCEL, None, 3, 4)
+                .await
+                .unwrap(),
+            1,
+            "等待中的运行必须能被终态覆盖（半终态清单含 awaiting_decision）"
+        );
+        assert_eq!(status_of(&pool, "f1").await, status::CANCELLED);
+        assert!(finished_at_of(&pool, "f1").await.is_some(), "终态才写 finished_at");
+    }
+
+    /// 挂起 → 收到决策 → 进程再被杀：这一行必须回到 `running`，
+    /// 于是下一次启动收敛出来的还是 `orphaned`，而不是"等决策时被杀"。
+    /// 少了这条，unpark 写漏就等于把"干活中被杀"谎报成"等人中被杀"——判据反过来也成立。
+    #[tokio::test]
+    async fn unparked_run_sweeps_as_mid_step_not_parked() {
+        let pool = pool_with_tables().await;
+        let other = std::process::id() as i64 + 9999;
+        insert_run_row(&pool, "r1", status::RUNNING, Some(other)).await;
+        park_in(&pool, "r1").await.unwrap();
+        unpark_in(&pool, "r1").await.unwrap();
+        sweep_orphan_runs_in(&pool).await;
+        assert_eq!(
+            ended_reason_of(&pool, "r1").await.as_deref(),
+            Some(reason::ORPHANED),
+            "决策已收到却被杀 ⇒ 该记干活中断，不该冒领 orphaned_awaiting"
+        );
     }
 }

@@ -597,14 +597,18 @@ pub async fn run_task_ex(
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentStatusDetail {
-    /// 运行态。**终态一律报台账词汇**：`running` | `succeeded` | `partial` | `blocked`
-    /// | `error` | `cancelled`（台账没落上时退回内存三态 `done`/`error`/`cancelled`）。
+    /// 运行态。**一律报台账词汇**：`running` | `awaiting_decision` | `succeeded` | `partial`
+    /// | `blocked` | `error` | `cancelled`（台账没落上时退回内存三态 `done`/`error`/`cancelled`）。
     ///
     /// 以前这里只报内存三态粗化副本，于是"有步骤被跳过、没干完"的运行会被报成 `done`。
+    /// `awaiting_decision` 是 T5-a 起的**半终态**（卡片正等人点头，`is_terminal_status` 不认它），
+    /// 别拿它当"还在干活"，也别拿它当结束。
     /// 判终态请用 `is_terminal_status`，别自己比字符串。
     pub status: String,
-    /// 台账 `agent_run.ended_reason`（`done` | `completed_with_skips` | `orphaned` | …）。
+    /// 台账 `agent_run.ended_reason`（`done` | `completed_with_skips` | `orphaned`
+    /// | `orphaned_awaiting` | …）。
     /// 与 `status` 配套：`partial` + `completed_with_skips` 才是"干了一部分"的完整说法。
+    /// `orphaned` 与 `orphaned_awaiting` 的差别是被杀时**在干活还是在等人点头**（T5-a）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended_reason: Option<String>,
     pub run_id: String,

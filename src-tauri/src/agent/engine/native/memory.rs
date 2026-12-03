@@ -205,6 +205,8 @@ impl AgentTool for AskUserChoiceTool {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let choice_id = format!("choice-{}-{}", ctx.agent_id, nanos);
+        // 挂起态日志要带问题摘要，但 `question` 下面会被 move 进 req——先裁一份留着。
+        let choice_hint = crate::agent::engine::runtime::clip(&question, 80);
         let req = ChoiceRequest {
             choice_id: choice_id.clone(),
             question,
@@ -245,7 +247,16 @@ impl AgentTool for AskUserChoiceTool {
             .task_state(&ctx.agent_id)
             .ok_or_else(|| ToolError::ExecutionFailed("任务状态已失效（任务可能已被回收）".into()))?;
         let rx = task_state.choice.suspend(req).await;
-        let outcome = match timeout(Duration::from_secs(CHOICE_TIMEOUT_SECS), rx).await {
+        // T5-a（修 P1）：`ask_user_choice` 同样是等人点头的挂起。此前它既不进台账挂起态、
+        // 也不在 `probe_run_pending` 的三样（tool/plan/recovery）里——外部驱动完全看不见它，
+        // 只能等 CHOICE_TIMEOUT 自己到点。台账挂起态一置，至少"这次运行在等人"是查得出的。
+        let outcome = match crate::agent::run::awaiting_decision(
+            &self.app,
+            crate::agent::run::AwaitingInfo::new("choice", format!("方案选择：{choice_hint}")),
+            timeout(Duration::from_secs(CHOICE_TIMEOUT_SECS), rx),
+        )
+        .await
+        {
             Ok(Ok(o)) => o,
             Ok(Err(_)) => {
                 // 通道关闭（停止触发 drop Sender）：回灌「已取消」，避免循环挂死。

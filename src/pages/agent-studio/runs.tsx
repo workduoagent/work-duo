@@ -160,12 +160,13 @@ export default function RunRecordsPage() {
   }, [])
 
   /**
-   * 活刷新：起播与终态三个事件到就重查。
+   * 活刷新：起播、终态、以及**挂起/复原**（`agent-run-status`，T5-a）三个事件到就重查。
    * 不做轮询——轮询会在无人查看时也持续打库，而事件本身就代表"有变化"。
+   * 少了 `agent-run-status`，"等你点头"这一档就只能靠手动刷新才看得见（T5-a 修一半）。
    */
   useEffect(() => {
     if (!isTauri) return
-    const events = ['agent-run-started', 'agent-task-done', 'agent-task-error']
+    const events = ['agent-run-started', 'agent-run-status', 'agent-task-done', 'agent-task-error']
     const unsubs = events.map((ev) => listen(ev, () => void reload()))
     return () => {
       unsubs.forEach((p) => void p.then((fn) => fn()))

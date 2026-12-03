@@ -53,6 +53,35 @@ describe('运行记录状态口径', () => {
   })
 
   /**
+   * T5-a 的判别性判据在读侧的镜像：**两种中断必须读得出差别**。
+   * 后端把终态拆成两个值，若前端给它们配同一句标签，用户看到的仍是一个"中断"，
+   * 这条判据等于白做——所以这里断言标签文本不相等，而不只是"都有标签"。
+   */
+  it('等决策时被杀与干活中被杀是两个不同的原因码与两句不同的话', () => {
+    expect(ENDED_REASON_LABELS.orphaned).toBeTruthy()
+    expect(ENDED_REASON_LABELS.orphaned_awaiting).toBeTruthy()
+    expect(ENDED_REASON_LABELS.orphaned).not.toBe(ENDED_REASON_LABELS.orphaned_awaiting)
+    expect(ENDED_REASON_LABELS.orphaned_awaiting).toContain('等你决策')
+    // 挂起态本身仍是「等待决策」，且必须在筛选顺序里（否则运行列表筛不到它）。
+    expect(STATUS_META.awaiting_decision.label).toBe('等待决策')
+    expect(STATUS_ORDER).toContain('awaiting_decision')
+  })
+
+  /**
+   * T5-a 的界面这半边：挂起/复原要有事件，且运行记录页必须订它。
+   * 后端把台账翻了但页面不重查，用户看到的仍是"进行中"——那这条判据只过了库那一半。
+   * 断言取自源码（与 `every_decision_card_broadcast_parks_the_ledger` 同一手法）：
+   * 有人把事件名改掉或把订阅删了，这里当场红。
+   */
+  it('运行记录页订阅了挂起状态事件（agent-run-status）', () => {
+    const here = dirname(fileURLToPath(import.meta.url))
+    const page = readFileSync(join(here, 'runs.tsx'), 'utf8')
+    const rust = readFileSync(join(here, '../../../src-tauri/src/agent/events.rs'), 'utf8')
+    expect(rust).toContain('pub const EVT_RUN_STATUS: &str = "agent-run-status"')
+    expect(page).toContain("'agent-run-status'")
+  })
+
+  /**
    * 原因码清单同样**从 Rust 源里抠**（`run.rs::reason`），不手抄——
    * 手抄的那份永远绿：后端加一档（如 T2 的 health_failed），这里不会自己变长，
    * 要等到用户在页面上看到一个裸码才被发现。

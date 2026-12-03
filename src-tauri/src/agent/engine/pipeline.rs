@@ -689,8 +689,30 @@ pub async fn run_pipeline(
                 // P2-3 模式感知恢复：手动模式（unattended=false）保持永久阻塞等待用户决策，
                 // 行为完全不变；无人值守模式（schedule/api）下若 120s 内无响应则自动取消整条流水线，
                 // 避免无人值守下因恢复面板无人处理而卡死。超时包的是 `recovery.wait()`，非子任务执行。
+                //
+                // T5-a（修 P1）：恢复卡同样是"等人工点头"，手动这一支同样**没有超时上限**
+                // （`RecoveryHub::WAIT_TIMEOUT` 在 wait 内部，900s）。经 `awaiting_decision`
+                // 包住之后，无人值守那支被外层 120s 掐掉时守卫 Drop 兜底复原——
+                // 那条路径没有显式 unpark，靠的正是 RAII，不是运气。
+                let awaiting = crate::agent::run::AwaitingInfo::new(
+                    "recovery",
+                    format!(
+                        "步骤 {step}/{total}「{}」恢复决策：{}",
+                        runtime::clip(&title, 60),
+                        runtime::clip(out.summary.trim(), 120)
+                    ),
+                );
                 let decision = if unattended {
-                    match tokio::time::timeout(Duration::from_secs(120), recovery.wait(cancel)).await {
+                    match tokio::time::timeout(
+                        Duration::from_secs(120),
+                        crate::agent::run::awaiting_decision(
+                            app,
+                            awaiting.clone(),
+                            recovery.wait(cancel),
+                        ),
+                    )
+                    .await
+                    {
                         Ok(d) => d,
                         Err(_) => {
                             tracing::warn!(
@@ -725,7 +747,7 @@ pub async fn run_pipeline(
                         }
                     }
                 } else {
-                    recovery.wait(cancel).await
+                    crate::agent::run::awaiting_decision(app, awaiting, recovery.wait(cancel)).await
                 };
                 match decision {
                     RecoveryDecision::Retry => {
