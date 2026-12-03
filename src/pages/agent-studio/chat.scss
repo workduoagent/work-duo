@@ -5370,6 +5370,16 @@
     color: var(--color-warning);
   }
 
+  /* T1④（2026-12-03）：来源说明行。原先标题写"批准后随计划一次性授权"，
+     而任务级授权集已在 M1-3③ 撤掉、执行期判据也换成了「档位 × 实际位置」——
+     那句话会让用户以为点了批准就等于把这些操作批了。 */
+  .agent-plan-note__sensitive-note {
+    margin: 0 0 6px;
+    font-size: 11px;
+    line-height: 1.55;
+    color: var(--color-foreground-muted);
+  }
+
   .agent-plan-note__sensitive-list {
     margin: 0;
     padding: 0 0 0 4px;

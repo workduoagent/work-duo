@@ -540,12 +540,23 @@ export function PlanApprovalContent({
       <div className="agent-plan-note__summary agent-plan-note__summary--md">
         <MarkdownRenderer content={planApproval.goalSummary || '（无目标描述）'} />
       </div>
-      {/* 15007 边审批策略：敏感操作清单——批准计划即一次性授权整清单（执行期不再逐次询问） */}
+      {/*
+        T1④（2026-12-03）：这份清单的来源是「拿步骤标题+描述做关键词匹配」（policy.rs evaluate_plan_step），
+        所以它只是**预告**，不是拦截清单，也不再构成任何授权——
+        「批准后随计划一次性授权」那句话在 M1-3③ 撤掉任务级授权集之后就已经是假的，
+        加上执行期判据换成了「能力档位 × 实际目标位置」，措辞命中与否都不影响放行。
+        保留展示的理由：它能提前提醒"这步看起来要动 CI/系统"，误报代价低；
+        但必须说清来源，否则用户会以为点了批准就等于把这些操作也批了。
+      */}
       {planApproval.sensitiveOps && planApproval.sensitiveOps.length > 0 && (
         <div className="agent-plan-note__sensitive">
           <p className="agent-plan-note__sensitive-head">
             <ShieldAlert size={13} />
-            本计划包含 {planApproval.sensitiveOps.length} 处敏感操作，批准后随计划一次性授权：
+            按步骤描述文字提示 {planApproval.sensitiveOps.length} 处可能要动系统/越界的操作（仅供你读计划时参考）：
+          </p>
+          <p className="agent-plan-note__sensitive-note">
+            批准计划<b>不等于</b>预先授权这些操作——拦不拦在执行期按实际参数与目标位置判定，
+            越界与出网仍会单独问你。清单可能误报（措辞像）也可能漏报（描述写得平淡）。
           </p>
           <ul className="agent-plan-note__sensitive-list">
             {planApproval.sensitiveOps.map((s, i) => (

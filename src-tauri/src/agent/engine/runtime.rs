@@ -423,8 +423,12 @@ impl AgentRuntime {
                     events::emit_task_done(app, plan_usage.0, plan_usage.1);
                     return;
                 }
-                // 15007 闸 1：计划门禁处对整个 DAG 做策略评估——敏感操作清单随审批卡下发，
-                // 用户「批准执行」即一次性授权整计划（清单写入 grants，执行期同信号不再弹卡）。
+                // 15007 闸 1：计划门禁处对整个 DAG 做策略评估——**这里产出的清单只是给用户读计划时的预告**
+                // （来源是步骤标题+描述的关键词匹配，见 policy::evaluate_plan_step）。
+                // 它不是授权：批准的语义在下方 440 行起写得很清楚「批准计划不再预授权清单里的操作」，
+                // 执行期是否挂起仍由 gate::decide（档位）× gate::escalate（实际目标位置）决定。
+                // T1④：上面这句原先写的是"批准即一次性授权整计划（清单写入 grants）"——
+                // 那是 M1-3③ 撤掉任务级授权集（50336bd）之前就成立的行为，注释留在原地等于骗后来人。
                 let sensitive_ops = crate::agent::engine::policy::evaluate_plan(&plan);
                 let req = crate::agent::hitl::plan_approval::PlanApprovalRequest {
                     goal_summary: plan.goal_summary.clone(),
