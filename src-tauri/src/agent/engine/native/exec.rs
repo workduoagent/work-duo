@@ -560,74 +560,115 @@ impl AgentTool for ExecuteCommandTool {
             cwd.display(),
             crate::agent::engine::runtime::clip(command, 500),
         );
-        let start = Instant::now();
-        // 防僵死：使用异步 tokio::process::Command 替代阻塞型 std::process::Command，
-        // 外层包裹绝对硬超时；超时则显式 Kill 子进程（kill_on_drop 兜底），并向模型返回 JSON 错误提示。
-        let mut cmd = if cfg!(target_os = "windows") {
-            AsyncCommand::new("cmd")
-        } else {
-            AsyncCommand::new("sh")
-        };
-        cmd.arg(if cfg!(target_os = "windows") { "/C" } else { "-c" })
-            .arg(command)
-            .current_dir(cwd)
-            .kill_on_drop(true)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        let child = cmd
-            .spawn()
-            .map_err(|e| ToolError::ExecutionFailed(format!("命令启动失败：{e}")))?;
-
-        let waited = timeout(Duration::from_secs(COMMAND_TIMEOUT_SECS), child.wait_with_output()).await;
-        match waited {
-            Ok(Ok(out)) => {
-                let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-                let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        match run_host_command(command, &cwd, COMMAND_TIMEOUT_SECS).await {
+            Ok(out) => {
                 tracing::info!(
                     "[agent] native__execute_command: 返回 exit_code={:?} stdout={}字符 stderr={}字符 耗时={}ms stdout_preview={} stderr_preview={}",
-                    out.status.code(),
-                    stdout.chars().count(),
-                    stderr.chars().count(),
-                    start.elapsed().as_millis(),
-                    crate::agent::engine::runtime::clip(&stdout, 500),
-                    crate::agent::engine::runtime::clip(&stderr, 500),
+                    out.exit_code,
+                    out.stdout.chars().count(),
+                    out.stderr.chars().count(),
+                    out.elapsed_ms,
+                    crate::agent::engine::runtime::clip(&out.stdout, 500),
+                    crate::agent::engine::runtime::clip(&out.stderr, 500),
                 );
-                let code = out.status.code();
                 // 缺口 A 修复：非零退出码按「执行失败」返回（对齐 P2a「命令非 0→档A」契约），
                 // 驱动 pipeline 连续错误计数→受阻弹窗。命令可能合法返回非 0（如 grep 无匹配）时，
                 // 调用方可传 fail_on_nonzero=false 关闭此行为。
-                if fail_on_nonzero && !out.status.success() {
+                if fail_on_nonzero && !out.success {
                     return Err(ToolError::ExecutionFailed(format!(
                         "命令非零退出（code={:?}）：stdout={} stderr={}",
-                        code,
-                        crate::agent::engine::runtime::clip(&stdout, 300),
-                        crate::agent::engine::runtime::clip(&stderr, 300),
+                        out.exit_code,
+                        crate::agent::engine::runtime::clip(&out.stdout, 300),
+                        crate::agent::engine::runtime::clip(&out.stderr, 300),
                     )));
                 }
                 Ok(serde_json::to_string_pretty(&json!({
-                    "exit_code": code,
-                    "stdout": stdout,
-                    "stderr": stderr,
-                    "elapsed_ms": start.elapsed().as_millis() as u64
+                    "exit_code": out.exit_code,
+                    "stdout": out.stdout,
+                    "stderr": out.stderr,
+                    "elapsed_ms": out.elapsed_ms
                 }))
                 .unwrap_or_else(|_| "{}".into()))
             }
-            Ok(Err(e)) => Err(ToolError::ExecutionFailed(format!("命令等待失败：{e}"))),
-            Err(_elapsed) => {
-                // 超时：wait_with_output 的 future 被 drop，kill_on_drop(true) 已显式终止子进程，
-                // 确保主 Tokio 运行时不被永久挂起、进程不留活口。
+            Err(CmdRunError::Spawn(e)) => Err(ToolError::ExecutionFailed(format!("命令启动失败：{e}"))),
+            Err(CmdRunError::Wait(e)) => Err(ToolError::ExecutionFailed(format!("命令等待失败：{e}"))),
+            Err(CmdRunError::Timeout(secs)) => {
                 tracing::info!(
                     "[agent] native__execute_command: 超时 {}s，已强制终止子进程 command={}",
-                    COMMAND_TIMEOUT_SECS,
+                    secs,
                     crate::agent::engine::runtime::clip(command, 300),
                 );
                 Err(ToolError::ExecutionFailed(format!(
-                    "{{\"error\": \"Command execution timed out after {}s. Process killed.\"}}",
-                    COMMAND_TIMEOUT_SECS
+                    "{{\"error\": \"Command execution timed out after {secs}s. Process killed.\"}}"
                 )))
             }
         }
+    }
+}
+
+/* ============================ 宿主命令执行（唯一通道） ============================ */
+
+/// `run_host_command` 的成功返回：进程跑完了（退出码可能是非 0）。
+pub(crate) struct CmdOutcome {
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub elapsed_ms: u64,
+    /// 进程是否以 0 退出（`status.success()`）。
+    pub success: bool,
+}
+
+/// `run_host_command` 的失败分类：**没跑成**（启动/等待/超时），与"跑成了但项目不绿"严格分开。
+/// 健康检查要的是后者作为证据，所以这条区分不能被抹平。
+pub(crate) enum CmdRunError {
+    Spawn(String),
+    Wait(String),
+    Timeout(u64),
+}
+
+/// **全工程唯一的宿主命令执行通道**：`native__execute_command`（模型侧）与 T2 活体检查（引擎侧）共用。
+///
+/// 为什么要抽出来，而不是让健康检查自己再写一遍 `Command::new("cmd")`：
+/// 边界规则、超时语义、`kill_on_drop`、UTF-8 lossy 解码一旦分叉成两处，
+/// 迟早出现"工具拦得住、引擎放行"这种洞——而引擎那条恰好**不过审批**。
+///
+/// 职责边界（刻意不做的事）：
+///  - **不做边界检查**：调用方自己先过 `ensure_command_in_boundary`（工具与引擎用同一条规则）；
+///  - **不解释非零退出**：工具层按 `fail_on_nonzero` 决定报不报错，健康检查层把非零当成
+///    "项目不活"的证据而不是执行失败——两者语义不同，只能由调用方判。
+///  - **不接受取消信号**：与既有工具行为一致（现状就没有取消通道，见 `script_cancel.rs` 注释）。
+///    健康检查靠 `timeout_secs` + `kill_on_drop` 兜底，不新增挂死面。
+pub(crate) async fn run_host_command(
+    command: &str,
+    cwd: &std::path::Path,
+    timeout_secs: u64,
+) -> Result<CmdOutcome, CmdRunError> {
+    // 防僵死：异步 tokio::process::Command + 外层绝对硬超时；超时 future 被 drop，
+    // kill_on_drop 显式终止子进程，绝不留活口、绝不永久挂起主运行时。
+    let mut cmd = if cfg!(target_os = "windows") {
+        AsyncCommand::new("cmd")
+    } else {
+        AsyncCommand::new("sh")
+    };
+    cmd.arg(if cfg!(target_os = "windows") { "/C" } else { "-c" })
+        .arg(command)
+        .current_dir(cwd)
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = cmd.spawn().map_err(|e| CmdRunError::Spawn(e.to_string()))?;
+    let start = Instant::now();
+    match timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await {
+        Ok(Ok(out)) => Ok(CmdOutcome {
+            exit_code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+            stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            success: out.status.success(),
+        }),
+        Ok(Err(e)) => Err(CmdRunError::Wait(e.to_string())),
+        Err(_elapsed) => Err(CmdRunError::Timeout(timeout_secs)),
     }
 }
 
