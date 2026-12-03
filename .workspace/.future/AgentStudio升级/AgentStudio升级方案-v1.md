@@ -1726,15 +1726,15 @@ Rust 侧本小步未改动（`cargo test --lib` 338 零告警）。
 |---|---|---|---|
 | **P1** | **park 状态从不落库**：`status::AWAITING_DECISION` 声明了但**全仓没有产生方**（只有 `run.rs:63` 读它的 WHERE、`:546` 断言、`:940` 测试夹具） | 已核实 | "在等人点头 6 小时"和"第 3 步被杀"收敛成**同一个** `blocked/orphaned`，界面与续跑都无从区分该从哪儿接 |
 | **P2** | **取消路径丢消息上下文**：`runtime.rs:592-604` 的 `result.cancelled` 分支在回填 `raw_messages_json`（`:648-670`）**之前 `return`** | 已核实 | 被取消的运行没有上下文可恢复 ⇒ 续跑会**静默从空转录开始**，比不能续跑更坏 |
-| **P3** | **`run_id` 一名两义**：`ToolContext.run_id`（`tools.rs:91` 注释写"当前 run id"）在 `runtime.rs:299` 被赋成 `cfg.round_id`；`ApprovalRequest.run_id`（`tool_round.rs:509/642`）与 host 授权键（`:241`）同样替换。而 `agent_run` 台账和 `agent_run_change`（`change.rs:320` 用 `events::current_run_id()`）用的是**真 run_id** | 已核实 | 审批记录、授权键、改动台账**不共享 join key**。续跑若要"把当时那张审批卡重新显示出来"，现在拼不出来 |
+| **P3** | ✅ **T5-c 已修**（修法与采纳建议不同，见 E.4「#3 的实况更正」）。原缺陷：`ToolContext.run_id`（`tools.rs:91` 注释写"当前 run id"）在 `runtime.rs:299` 被赋成 `cfg.round_id`；`ApprovalRequest.run_id`（`tool_round.rs:509/642`）与 host 授权键（`:241`）同样替换。而 `agent_run` 台账和 `agent_run_change`（`change.rs:320` 用 `events::current_run_id()`）用的是**真 run_id** | 已核实 | 审批记录、授权键、改动台账**不共享 join key**。续跑若要"把当时那张审批卡重新显示出来"，现在拼不出来。**附带修掉的洞**：MCP 直驱的运行没有 roundId 时授权键退化成空串，两次运行共享同一个 `host_grant.run_id=''` ⇒ "本任务内记住"实际跨任务生效 |
 | **P4** | **没有任何服务端续跑入口**：MCP 工具清单里有 `squad_resume`，**没有 `agent_resume`**；`branch_from_step` 需要调用方手里已经有活计划（`commands.rs:1467/1470` 明说"后端不持运行期规划状态"），且它只**提议**不应用（`:1557`） | 已核实 | 关页面即不可达。"接着跑"目前只对 JS 内存里还留着计划的前端成立 |
 
 **非阻塞但会误导设计：**
 
 | # | 洞 | 说明 |
 |---|---|---|
-| P5 | `plan_to_graph` ** destructive**：`graph.rs:891-908` 第一件事是把同会话所有旧任务节点置 `obsolete` | 续跑若重新走一次规划，会把要恢复的那份计划本身销毁 |
-| P6 | `raw_messages_json` 名字过度承诺：复合路径存的是**合成的 3 条摘要**（`runtime.rs:651-666`：用户问题 + 伪造的"[任务规划…]" + 终答），不含任何 tool 调用/结果；而 `round_compactor.rs:6/:288` 的文档说它是"当前轮完整 ChatMessage 数组" | 照文档设计续跑的人，会建在空地上 |
+| P5 | `plan_to_graph` **destructive**：`graph.rs:891-908` 第一件事是把同会话所有旧任务节点置 `obsolete` | ✅ **T5-c 已绕开**：续跑用 `resume_source` 一次性只读快照，判定与执行共用它；`commands.rs` 里出现 `.plan_to_graph(` 由 `resume_never_destroys_its_own_recovery_source` 当场报红。**顺带修掉同族的另一处**：`find_task_node` 不过滤 obsolete，导致 `pre_completed` 标到作废节点、那一步被重跑（真机抓到，见「T5-c 落地实况」②） |
+| P6 | `raw_messages_json` 名字过度承诺：复合路径存的是**合成的 3 条摘要**（`runtime.rs:651-666`：用户问题 + 伪造的"[任务规划…]" + 终答），不含任何 tool 调用/结果；而 `round_compactor.rs:6/:288` 的文档说它是"当前轮完整 ChatMessage 数组" | ✅ **T5-c 已修（两半都做）**：① `run_subtask` 交出本步逐条 messages，落进运行档案事件 `agent-subtask-transcript` → `agent_run_trace`（13 条出口由 `every_subtask_exit_carries_its_transcript` 逐条对齐）；② `round_compactor` 模块文档改成"两种形状各说清"，并写明复合轮次那一列**为什么刻意不放逐条报文**（会被下一轮装配展开回 prompt）。真机：单条运行的 transcript 事件含 role=tool 的报文 12 条 |
 | P7 | `plan_steps`（`init.sql:475`）看着像计划正本，实际只有 `{step,title,status,summary}` 四字段，由浏览器收尾时写（`terminal-bridge.tsx:119-124`），**无 task_id / depends_on / description** | 反序列化成 `PlanDAG` 必然失败（`types.rs:312-315` 那四个字段没有 serde default） |
 | P8 | 待决卡片**结构上不可恢复**：`oneshot::Sender`（`approval.rs:40`）/ `Mutex<Option<…>>`（`recovery.rs:98-99`）都在内存；`ledger_status` 硬写 `pending: None`（`commands.rs:844-846`） | 重启后"当时那张卡"只能靠事件流反推，而事件流只在终态归档 |
 | P9 | UI 输入框在运行时**直接拒绝发送**：`useChatRun.ts:273` `if (!text || isRunning || !agent) return` | 即使钩子接上，也没有用户入口 |
@@ -1797,6 +1797,26 @@ Rust 侧本小步未改动（`cargo test --lib` 338 零告警）。
    沿用 T3-a「无快照就写文字不写灰按钮」那条口径）。
 5. MCP 侧加 `agent_resume`（与 `squad_resume` 对称），否则外部编程工具只能看不能续。
 
+#### T5-c 施工图的两条实况更正（2026-12-04 施工时实测，按 §0.1 第 4 条先改文档再干活）
+
+- **第 2 步那句"必须重写 `owner_pid`，否则下一次启动收割会把它再收一遍"在新模型下不需要，
+  而且不该照抄**。小分队那边 `resume_squad_session` 复用**同一行**会话记录，不 rewrite 就会被
+  自己进程下次启动的清扫再收一次；单 Agent 这边因为 E.4 #1 采纳了"续跑算新一次运行"，
+  新 `run_id` 走 `open_run` 建档时已经带上本进程 PID，**天然不会**被误伤。
+  真正的等价物是"新行 + `resumed_from` 指回旧行"——归属这件事从"改写一行"变成"多记一行"，
+  反而更可查。照抄 squad 那一步会把一个已经不存在的坑补成一个假的 `owner_pid` 写路径。
+- **第 3 步"续跑要用只读的图快照"落地时比字面更难一层**：快照必须在**判定阶段**就读干净
+  （`prepare_resume` 同时服务 `check_run_resume` 与 `resume_run`，两次读会不一致），
+  而且 `run_task` 起来之后**仍然会**调一次 `plan_to_graph` 把旧节点置 obsolete——这是
+  分支重跑既有语义，不能为续跑破例。所以"绕开 P5"的真正含义是"销毁之前已经把要的东西
+  读出来了"，不是"不去销毁"。这条区别如果写错，下一个会话会以为要给 `plan_to_graph`
+  加一个"保留旧节点"的开关——那就是 §8.4 点名禁止的加开关绕过。
+- **顺带修掉一处本图没列的同类洞**：`graph.rs::find_task_node` 不过滤 obsolete，
+  于是 `run_task` 那段"把 `pre_completed` 标成 completed"的循环会把状态写到一个**已作废的
+  同名旧节点**上，当前那份计划的这一步仍是 pending → 续跑（以及既有的分支重跑）会把已完成的
+  活再干一遍。F004 当年修的是同一类问题，但只修在 `topo_ready`。真机证据与反向验证见
+  「T5-c 落地实况」②。
+
 ### E.3 明确不做
 
 - 不做"任意时刻精确恢复内存状态"（`oneshot` 结构上不可序列化，P8 只能做到"把该决的东西重新显示出来"）。
@@ -1813,11 +1833,40 @@ Rust 侧本小步未改动（`cargo test --lib` 338 零告警）。
 
 | # | 采纳的决定 | 落在哪一批 | 可逆性 |
 |---|---|---|---|
-| 1 | 续跑**算新一次运行**：新 `run_id` + `agent_run` 加一列 `resumed_from` | T5-c（本批未加列，避免先建列后不用） | 加列可回退；删列要走迁移（§3.0 第 2 档） |
+| 1 | 续跑**算新一次运行**：新 `run_id` + `agent_run` 加一列 `resumed_from` | ✅ **T5-c 已落**（v51 迁移 `init.sql` + `updater.sql` 同形，写侧只有 `run::open_run_in` 一处；`resume_run` 是唯一能给这列赋值的入口——刻意**不**放进 `RunAgentTaskInput`，外部可填的台账事实不是事实，机检 `resumed_from_has_exactly_one_writer`） | 加列可回退；删列要走迁移（§3.0 第 2 档） |
 | 2 | 运行中插话**不允许打断当前这一步**，只排队到步边界 | T5-b（接线时按此实现，不改安全点） | 判据改回只需动 `InjectHook` 消费点 |
-| 3 | P3 的 `ToolContext.run_id` **改名 `round_id` 算本期**，与 T5 一并做 | **T5-b 或 T5-c 开工时先做**（纯改名，编译器揪出全部用法；本批 T5-a 没碰，避免与 T8 抢文件） | 改名可逆 |
-| 4 | 两套收割器纪律**一并统一** | **仍未做**，记在这里不冒充完成：`sweep_orphan_rounds`（`round_compactor.rs:340`）至今不看归属就无条件盖 `end_time`，而 `agent_run` 收割看 `owner_pid`。轮次表没有归属列，"统一"要先决定用什么判归属（加列 = 迁移）⇒ 归 T5-c/T8 一并定 | 需加列或改判据，属可逆但要先定形状 |
+| 3 | P3 的 `ToolContext.run_id` **改名 `round_id` 算本期**，与 T5 一并做 | ✅ **T5-c 已落，但按实况换了修法**（见下方「E.4 #3 的实况更正」）：不改名，而是让 `run_id` 真的装 run id | 改名与改值都可逆 |
+| 4 | 两套收割器纪律**一并统一** | ✅ **T5-c 已落**：`agent_conversation_round` 加 `owner_pid`（v51），`sweep_orphan_rounds` 改成与 `sweep_half_terminal` 同一条"只收敛无主行"的判据 + 列缺失退路；认领点在 `run_task` 开头（`claim_round`）。列缺失那条退路**只允许由列不可用分支调用**（`ownership_is_the_primary_sweep_criterion`） | 需加列或改判据，属可逆但要先定形状 |
 | 5 | **（T5-b 施工时新增，QBot 已按实况采纳）插话跨步骤持续生效**：只接安全点钩子的那一版，插话随它落进的那个步骤一起结束，后续步骤不认它（真机实测：让把 `two.txt` 改成 `GUIDED-9527`，步骤 2 照原计划写了 `TWO`）。采纳做法 = 当场走 `InjectHook`，同时把这句话带进**之后每一步**的 user 消息（新增 `CarriedGuidance` 钩子 + 信箱 `carried` 列表，上限 20 条，换 run 清空） | T5-b（已实现） | 可逆：去掉 carried 拼块即回到"只影响当前步骤"；不改 system 前缀，T4-a 的缓存判据不受影响 |
+
+#### E.4 #3 的实况更正（2026-12-04 T5-c 施工时实测）
+
+采纳建议写的是"把 `ToolContext.run_id` 改名 `round_id`"。**照字面做会留下两个更坏的洞**，
+所以改成"让这个字段真的装 run id"，理由与实测证据：
+
+1. **改名字对不上另一个调用方**。小分队那条路径（`squad_orchestrator.rs:3543`）本来就往
+   `ToolContext.run_id` 传 `next_run_id()` 生成的**真 run id**。改名叫 `round_id` 之后，
+   同一个字段在单 Agent 侧诚实、在成员侧撒谎——"一名两义"没消除，只是换了主人。
+2. **空键授权洞（真读代码读出来的，不是推测）**。审批与 host 授权的键此前取
+   `cfg.round_id`，而 MCP 直驱的运行通常**没有 roundId** → 键退化成空串。
+   `lookup_grant` 的 `WHERE run_id=?` 里 `''` 是**能被等值命中的值**，
+   于是 A 次运行点"本任务内记住"的授权会被 B 次运行直接放行（免弹），
+   且 run 结束的清理因空键被 `if !rid.is_empty()` 整段跳过。
+   `host/authz.rs::remember_grant` 上方那句"跨 run 天然不互认"因此在 MCP 链路上是假的。
+   反证测试：`grants_from_one_run_are_never_reused_by_another`（同键两次必须不同结果）
+   + `blank_run_key_row_exists_but_is_not_honoured`（先证明空键行真的会被 SQL 命中，
+   再证明闸门让它不可用）。
+3. `run_task_ex`（MCP 那条入口）**从来没有做 host_grant 清理**，只有 `run_agent_task` 做了。
+   已补齐——同类落点只修一处就是 §8.4 说的"规避"。
+
+落点：`ToolContext.run_id` / `ApprovalRequest.run_id` / `HostApprovalMeta.run_id` /
+`GateInput.run_id` 一律取 `events::current_run_id()`（与台账、插话审计同一个值）；
+`grant_key_usable()` 兜住没有 run 归属的场景（没有身份就没有免弹）。
+**数据库列名 `host_grant.run_id` / `host_authz_log.run_id` 未改**：那是存量数据上的列改名，
+属 §3.0 第 2 档的不可逆动作，留给用户点头；v51 起这两列存真 run id，
+此前的行存的是 round_id，不回填（猜出来的映射会把审计带偏）。
+防复发：`host_grant_key_never_comes_from_round_id` 扫源码，谁再把 `cfg.round_id`
+当 run 归属键用就当场红。
 
 原四条待拍的倾向与理由（保留，别当已消失的讨论）：
 1. **续跑算不算"新的一次运行"**？我倾向**新 run_id + `agent_run` 加一列 `resumed_from`**：
@@ -2063,6 +2112,168 @@ E.2 第 2 步写"收割器保持不动"。实际做不到"不动"：收割 SQL �
    行为、信箱、审计表全部原样。
 
 
+
+---
+
+## T5-c 落地实况（2026-12-04 03:30–05:0x，断点续跑 + 三条前置缺陷）
+
+> 施工面按附录 E.2 的 T5-c 五步 + E.4 #1/#3/#4，行号基准 = 提交 `13c1ff9`。
+> 本节只记实测到的东西：改在哪、判据怎么跑、输出是什么、机检在哪、射程到哪。
+> 与本节有关的**两处施工图更正**已写进 E.2/E.4（#3 换了修法、第 2 步的 owner_pid 与新 run 的关系），
+> 那里是因、这里是果。
+
+### 改了什么（一个恢复源 + 一条续跑入口 + 三个键/判据修正）
+
+1. **恢复源 = 实体图，不是新表**（`engine/graph.rs`）：`KnowledgeGraph::resume_source(session_id, run_id)`
+   返回 `ResumeSource{plan, pre_completed, initial_context, total_steps, legacy}`。
+   三条过滤各挡一种"静默错续跑"：① 跳过 `obsolete`（P5 的销毁性）；② 只认节点上 `runId`
+   等于本次要续的那个（只按 session 找会捞到**同会话后来那次**的计划——这才是真正的
+   "从错上下文续跑"）；③ 没有 `runId` 的旧图节点标 `legacy=true`，由调用方按"该会话最新一次运行"
+   再核一遍，核不上就拒。`plan_to_graph` 从此给 Session/Task 节点都写 `runId`。
+   **零新表零检查点列**（E.3 那条"图 JSONL 已是增量事实源"的口径守住了）。
+2. **续跑入口 = 一条命令两处用**（`commands.rs`）：`prepare_resume` 一次读齐"台账行 + 恢复材料 +
+   原任务文本"，`check_run_resume` 与 `resume_run` 共用它——判的时候说能续、跑的时候读不到材料，
+   是"两个答案并存"的另一种形态。`resume_run` 把材料塞进 `RunAgentTaskInput`
+   （`plan_override` / `pre_completed` / `initial_context`），交给从 `run_task_ex` 抽出来的
+   `run_task_ex_with_origin(app, runtime, input, resumed_from)`。
+   🔴 `resumed_from` **刻意不是入参字段**：那是前端与 MCP 都能直接填的东西，能填出来的台账事实
+   不算事实（机检 `resumed_from_has_exactly_one_writer` 连这条一起钉）。
+3. **E.4 #1 续跑算新一次运行**（v51）：`agent_run` 加 `resumed_from`（NULL=不是续跑来的），
+   运行记录页抽屉多一行「续跑自」。`idx_agent_run_resumed` 写在 updater.sql 的 ALTER 之后
+   （见下面"迁移踩到的洞"）。
+4. **E.4 #3 键名实修正**：`ToolContext.run_id` / `ApprovalRequest.run_id` / host 授权键
+   一律改取 `events::current_run_id()`（真 run id），`grant_key_usable()` 拒空键免弹，
+   `run_task_ex` 补上此前只有前端入口才做的 `cleanup_run_grants`。采纳建议原本是"改名成
+   `round_id`"，换修法的理由与实测证据写在 E.4「#3 的实况更正」。
+5. **E.4 #4 两套收割器同一条纪律**（v51）：`agent_conversation_round` 加 `owner_pid`，
+   `run_task` 开头 `claim_round` 认领，`sweep_orphan_rounds` 改成
+   `WHERE end_time IS NULL AND (owner_pid IS NULL OR owner_pid <> ?)`，
+   列缺失时才退回旧的全量清扫（与 `run.rs::sweep_half_terminal` 同一套写法与理由）。
+6. **P6 的根治**：`SubTaskOutput` 多一个 `transcript` 字段，`run_subtask` 的 **13 条出口**
+   统一包 `with_transcript(..., messages)`（不是每条出口手写一遍——手写必然漏，
+   而漏的那一步症状是"transcript 静默为空"，正是 P6 原来的形态）。落点选**运行档案**
+   而不是 `raw_messages_json`：后者会被 `build_request_messages` 原样展开回下一轮 prompt
+   （K3-4 #6 实测代价 5 轮 50K / 2 session 107K），塞进整步工具报文等于把 T4-a 刚稳住的
+   跨轮前缀重新吹散。同时把 `round_compactor` 模块文档那句"当前轮完整 ChatMessage 数组"
+   改成**两种形状各说清**——复合轮次确实是三条合成摘要，逐条报文要到 `agent_run_trace` 里看。
+7. **入口齐了**：Tauri `check_run_resume` / `resume_run`，MCP `agent_check_resume` / `agent_resume`
+   （与 `squad_resume` 对称，契约文本里写全 `blockedBy` 十个取值）；运行记录页 `blocked` /
+   `cancelled` 行的抽屉给「从断点继续」，不可续时**写那一句原因、不给灰按钮**。
+
+### 🔴 真机抓出来的三个洞（三个都是"绿在判据写错/靶子选错"，不是代码没问题）
+
+| # | 现象 | 根因 | 处置 |
+|---|---|---|---|
+| ① | dev 库 `user_version` 停在 **50**，两个新列都没建出来 | 我把 `CREATE INDEX ... ON agent_run (resumed_from)` 写进了 **init.sql**。存量库上 `CREATE TABLE IF NOT EXISTS` 整条跳过 ⇒ 该列此时不存在 ⇒ 索引报 `no such column` ⇒ `initTables` 抛错（`runScriptLineByLine` 的兜底是 **rethrow**）⇒ `InitContext` 停在 `updateTables` 之前，**v51 迁移永远轮不到** | 索引移回 `updater.sql` 的 ALTER 之后（仓库里 `idx_agent_session_lookup` 早就是这个写法，我没照做）；补一条**不写死版本号**的升级路径机检：从 updater.sql 末段自动解析本版新增列，`DROP COLUMN` 模拟升级前的库，再重放 init.sql 全文不许报错。反向验证过：把索引加回去，该测试立即红 |
+| ② | 判据①c **假绿**：`one.txt` 的 mtime 与内容逐字节不变，看起来"已闭环那步没重做" | 查 run2 的逐步骤报文才发现 `transcript` 覆盖步骤 **1/2/3** —— 第 1 步真的又跑了一遍，只是模型自己先 `path_exists` 看见文件在、就没重写。根因：`graph.rs::find_task_node` **没有 obsolete 过滤**，`session_task_ids` 又只按 step 排序 ⇒ 新旧两批同名节点里命中的是 HashMap 顺序碰到的那个 ⇒ `pre_completed` 被标到**已作废的旧节点**上，当前那份计划的 t1 仍是 pending | `find_task_node` 加 obsolete 跳过（与 F004 当年给 `topo_ready` 的修法同一类——**当时只修了一处**）；判据换成"新运行的逐步骤报文里不得出现第 1 步"这种不依赖文件是否被重写的硬证据；单测 `find_task_node_never_returns_the_superseded_node`（去掉过滤立即红：`left ["n_…_9"] right ["n_…_3"]`）。这条洞同样影响既有的**分支重跑**，不只是续跑 |
+| ③ | 判据④ 报"transcript 事件 0 条" | 探针自己读错层：`agent_get_run_trace` 返回的是 `{trace:{events,...}}`，驱动脚本有现成的 `traceInner()` 我没用。库里实际有 3 条事件、20 条报文、role 含 tool | 改用 `traceInner`；顺带把判据③的靶子换对——第一版拿 `run-1796319825474-0` 当 `no_session` 现场，实测落 `no_agent`（那个 T5-a 探针角色早被删），红的是靶子不是判据 |
+
+### 真机判据怎么跑的（dev 实例 `com.workduo.dev`，经内建 MCP 驱动真实运行，非模拟）
+
+驱动脚本 `.workspace/.sys_tool/workduo-mcp/scripts/run_resume_probe.mjs`（本批新增，可重放；
+`report` 只读重打印）。靶子：一个三步任务（逐步写 one/two/three.txt），第 1 步闭环后取消；
+临时 Agent `t5c-resume-probe`（full_access，避免审批卡抢戏）、临时工作区
+`.workspace/.tmp/t5c-probe`，绝不碰用户真实配置与真实工程。
+
+第二轮（`find_task_node` 修好后，run1 `run-1796330791462-0` → run2 `run-1796330812591-1`）：
+
+```
+| 判据 | 期望 | 实到 | 结论 |
+| --- | --- | --- | --- |
+| ⑤ 运行途中调按需收割 | 本进程那一轮 end_time 仍为 NULL | swept=0 end_time=null owner_pid=7180（当时 step=2） | ✅ |
+| ① 中断那次能续，步数与图一致 | resumable=true，done=1，pending=2 | resumable=true doneSteps=1 totalSteps=3 pending=[新建 two.txt｜新建 three.txt] | ✅ |
+| ①b 续跑是新一次运行 | 新行 resumed_from = 旧 run_id | run-1796330812591-1 ← run-1796330791462-0，owner_pid=7180，同一会话 | ✅ |
+| ①c 已闭环那步没被重做 | 新运行的逐步骤报文**不含步骤 1**，two/three 都产出 | run2 跑过的步骤 = [2,3]；one.txt 内容不变；two=TWO three=THREE | ✅ |
+| ② 同一个 run_id 撞两次 | 续前 resumable，续后 already_resumed 且 resumedBy=新 run | 第一次 resumable=true；第二次 blockedBy=already_resumed resumedBy=run-1796330812591-1 | ✅ |
+| ③ 四种不可续处境四个码 | already_resumed / no_session / not_interrupted / no_agent 互不相同 | 实到四值各不相同（靶子分别取：本批续过的 / run-1796323861938-2 / run-1796324120853-0 / run-1796319825474-0） | ✅ |
+| ④ 逐条报文落进运行档案 | ≥1 条 agent-subtask-transcript 且含 role=tool | 事件 2 条、报文 12 条、role={system,user,assistant,tool} | ✅ |
+```
+
+- **①c 是这批最硬的一条**，因为它的证据不依赖文件有没有被改写、也不依赖模型配合：
+  第一轮（带洞的实现）在这里给出 `[1,2,3]`，第二轮给出 `[2,3]`——同一套判据在修前修后
+  **能给出不同答案**，这才算反例。
+- **③ 用的是库里现成的历史现场**，不是新造的：三种"跑完的 / 没会话的 / 角色已删的"运行
+  分别来自 T5-b、T5-b、T5-a 那两批留下的行，只读不改。
+- **①c 的 toast 教训**：第一版 A2 判据写的是"抓成功提示文案"，实到 0 命中——`doResume`
+  成功后立刻 `closeDetail() + reload()`，提示条早被换掉。改成**以台账行为准**才对：
+  toast 是展示，"有没有起新运行"才是事实。同类错法在 T5-a/T5-b 各栽过一次，这轮又差点栽一次。
+
+### UI 真机点验（WebView2 CDP 9223；T5-b 欠的那笔本批补做）
+
+起实例时带 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9223`，
+用全局那份 playwright-core `connectOverCDP` 真点（零新增依赖）。靶子是库里一条真的
+"取消后留下可续材料"的运行 `run-1796331010582-0`（临时 Agent `t5c-resume-probe`、
+临时工作区 `.workspace/.tmp/t5c-ui`）。
+
+| 点验项 | 实到 | 结论 |
+| --- | --- | --- |
+| 进运行记录页 | 列表 43 行 | ✅ |
+| 中断那次的抽屉 | 出现「从断点继续」（截图 `ui-a-resumable.png`） | ✅ |
+| 点一下的后果 | 台账多出 `run-1796331742500-1`，`resumed_from=run-1796331010582-0`，终态 `succeeded/done` | ✅ |
+| 已经续过的那次（`run-1796330791462-0`） | 不给灰按钮，写「这次中断续不了：…已经由 run-1796330812591-1 接过一次了。」（截图 `ui-b-blocked.png`） | ✅ |
+| 新那条的抽屉「续跑自」这一行 | **没点成**：reload 之后重走导航，「运行记录」入口在 20 秒内没被定位到 | ❌ 未点验（见下） |
+
+🔴 **点验踩到的路由坑（记给下一个会话）**：直接改 `location.href` 或
+`pushState + dispatchEvent(popstate)` 都**进不到运行记录页**——URL 变了但渲染的仍是工作台。
+本应用是 hash 路由，必须走应用自己的导航（顶栏「智能体」→「运行记录」）。
+我前两轮把它当成"页面没数据"在排查，白烧两轮取证；判据先确认 `page.url()` 里有没有 `#/`。
+补测「续跑自」那一行时又栽第二次：`location.reload()` 之后重走同一条导航，
+「运行记录」按钮 20 秒内定位不到（同一条导航在上一轮明明点通了）。按 §"第 3 轮同一现象就停"
+的规矩收手，**这一项记为未点验**，不当已完成：
+证据链现在停在"台账里 `resumed_from` 确实写进去了 + `listRuns` 走 `SELECT r.*` +
+mapper 映射 `resumedFrom` + `runs.test.ts` 钉着抽屉里有 `detail.resumedFrom` 这段渲染"，
+缺的只有"真人看得见那一行"。下一个会话要补的话：先确认 `#/agent-studio` 已挂载再点，
+别在 reload 的空窗里找按钮。
+
+### 机检在哪（防复发，不是防这一次）
+
+| 机检 | 位置 | 挡的是什么 |
+|---|---|---|
+| `resume_source_returns_only_the_named_run_plan` | `graph.rs` 单测 | 按 session 而非 (session, run) 取计划——把同会话后来那次的计划当成被中断那次（P5/P1 换个形式回来） |
+| `resume_source_flags_nodes_without_run_id_as_legacy` | 同上 | 旧图节点被无条件采信，`legacy` 标志被删掉导致后端不再核归属 |
+| `find_task_node_never_returns_the_superseded_node` | 同上（`topo_tests`） | **本批真机抓出来的那个洞**：同名旧节点顶替当前计划，`pre_completed` 标到作废节点、已完成的活重做一遍（反向验证过：去掉 obsolete 过滤立即红） |
+| `resume_never_destroys_its_own_recovery_source` | `commands.rs::resume_tests` | 有人在判定与起运行之间又去写图（`plan_to_graph` 销毁恢复源），或把次序改成"先起后读" |
+| `resumed_from_has_exactly_one_writer` | 同上 | 把 `resumed_from` 塞进 `RunAgentTaskInput`——外部可填的台账事实不是事实 |
+| `resume_reason_vocabulary_is_clean` | 同上 | 原因码重名/大写/空串（界面按它查文案） |
+| `grants_from_one_run_are_never_reused_by_another` | `host/authz.rs`（吃真实 init.sql） | 授权键跨运行互认（P3 的空键形态） |
+| `blank_run_key_row_exists_but_is_not_honoured` | 同上 | 只测"查不到行"的假绿——先证明空键行真的会被 SQL 命中，再证明闸门让它不可用 |
+| `host_grant_key_never_comes_from_round_id` | 同上（扫源码） | 谁再把 `cfg.round_id` 当 run 归属键用（只扫生产段，不让判据咬自己） |
+| `sweep_closes_foreign_rounds_but_not_the_one_being_written` | `round_compactor.rs`（吃真实 init.sql） | 轮次收割不看归属，把本进程正在写的一轮盖成已结束 |
+| `claim_round_stamps_the_owning_pid` | 同上 | "认领"与"清扫"各测各的，列名漂移时两段都绿 |
+| `ownership_is_the_primary_sweep_criterion` | 同上（扫源码） | 把不判归属的退路提成主路径 |
+| `every_subtask_exit_carries_its_transcript` | `pipeline.rs`（扫函数体） | `run_subtask` 新增一条出口却忘了带上报文 → 那一步 transcript 静默为空（P6 换地方复发）。出口条数钉死 13 |
+| v51 段（4 条） | `src/assets/sql/ddl-contract.test.ts` | 列缺失、两路不同形、`resumed_from` 写成空串而非 NULL、认领后仍被清扫 |
+| **升级路径闸门**（不写死版本号） | 同上 | **init.sql 在缺本版新增列的存量库上必须能全文重放**——本批真机踩到的那条（索引引用未建的列 ⇒ `initTables` 抛错 ⇒ 迁移永远轮不到）。清单从 updater.sql 末段自动解析，下一版不用改这里 |
+| 「断点续跑（T5-c）读侧口径」6 条 | `src/pages/agent-studio/runs.test.ts` | 原因码漏配中文标签（显示裸码）、前端自己按 status 猜可续、灰按钮顶替原因文案、`resumed_from` 漏进表行镜像 |
+| 机制名 7 条 + `resume_block` 词表比对 | `.workspace/.sys_tool/workduo-mcp/scripts/mcp-contract-check.mjs` | 契约文本说不清续跑语义（驱动方不知道能用/不知道有几个码），以及 SKILL.md 写死的工具数与前缀分布腐烂 |
+
+### 射程到哪 / 没做的（诚实计数）
+
+1. **续跑接不住"当时那张审批卡"**（P8 未动）：卡片是内存 `oneshot::Sender`，结构上不可序列化。
+   续跑是从**步骤边界**重新执行，已闭环那步的产出摘要作为基底；那张卡要重新弹一次。
+   这条写进了 `agent_check_resume` 的工具描述与运行记录页文案，不让人以为能原地接着点。
+2. **不接管正在跑的运行**（E.3 不变）：`still_active` 是刻意的一条拒绝码，不是没做完。
+3. **逐条报文只在终态归档**：`agent-subtask-transcript` 进的是内存事件桶，随
+   `persist_finished_trace` 落 `agent_run_trace`。**硬杀进程时这批报文仍会丢**——
+   要跨硬杀留逐条消息需要一个增量落盘点，那会动图的写入节奏（F034 节流），本批不做。
+   续跑本身不依赖它（依赖的是图里的步骤状态，那个一直增量落盘）。
+4. **`host_grant.run_id` / `host_authz_log.run_id` 两个列名没改**：改存量列属 §3.0 第 2 档，
+   等用户点头。v51 起这两列存真 run id，此前的行存的是 round_id，**不回填**（猜出来的映射
+   会把审计带偏）。这条差异已在 `host/authz.rs` 的注释与「E.4 #3 的实况更正」里写明。
+5. **旧图（v51 之前）的计划只能核到"该会话最新一次运行"**：没有 `runId` 就无法精确归属，
+   核不上就拒（`no_plan`）。宁可不给续，不许猜一份计划出来跑。
+6. **小分队那套没动**（E.3）：只给它 `run_member_subtask` 里的 `ToolContext` 与
+   `plan_to_graph` 各补一个真 run id 实参，行为、信箱、审计表原样。
+7. **续跑后的新运行不进原会话正文**（`round_id=None`）：材料进运行档案。要在对话里看到
+   续跑结果，目前得去运行记录页——这是刻意的归属选择（原那轮转录封存才可比对），
+   但界面上还没有"从会话直接跳到续跑运行"的入口，属后续项。
+8. **「续跑自」那一行只做到静态+单测同形，没做到真人看得见**（补测第二次栽在导航上，
+   按"同一现象第 3 轮就停"收手）。缺口、证据链与补法都写在上面「UI 真机点验」末段。
+
+### 门禁（本批实测）
+
+见值守手册 §0「门禁基线」那行（`cargo test --lib` / `tsc` / `vitest` / `mcp-contract-check`
+四条的条数与绿值都在那里，本文件不重复登记，避免两份真相）。
 
 > 🔴 **取证声明**：这四项本会话**一行源码都没读过**。每条的第一个子项都是取证，不是实现。
 > QBot 派活时必须把取证当独立可验收的一步，不许跳过——跳过就是 §9.1 说的"在空地上盖楼"。

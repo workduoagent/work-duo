@@ -853,8 +853,21 @@ impl KnowledgeGraph {
 
     /// 反查某会话下指定 task_id（PlanSubTask.task_id）对应的图节点 id。
     pub fn find_task_node(&self, session_id: &str, task_id: &str) -> Option<String> {
+        // 🔴 同 `topo_ready`（F004 ②）一样跳过 obsolete：`session_task_ids` 只按 step 排序，
+        // 而二次规划/分支重跑/续跑之后，**新旧两批节点的 step 与 taskId 完全同名**。
+        // 漏这一条时 `find_task_status` 会把状态改到那个已经被作废的旧节点上，
+        // 当前那份计划的同名步骤纹丝不动——真机实测（2026-12-04 T5-c）：续跑明明带着
+        // `pre_completed=[t1]`，t1 还是被重跑了一遍（台账显示 doneSteps=1，图里却是 0）。
+        // 症状不是报错，而是"已经做完的活白做第二次"，并且续跑带来的基底与重做结果
+        // 谁赢不确定——正是 F004 那条注释说的"避免同名旧节点顶替"，只是当时只修了 topo_ready。
         self.session_task_ids(session_id)
             .into_iter()
+            .filter(|id| {
+                self.nodes
+                    .get(id)
+                    .and_then(|n| n.props.get("status").and_then(|v| v.as_str()))
+                    != Some("obsolete")
+            })
             .find(|id| {
                 self.nodes
                     .get(id)
@@ -1361,6 +1374,37 @@ mod topo_tests {
         assert_eq!(src2.total_steps, 2);
         assert!(src2.pre_completed.is_empty(), "新一次运行从 0 步闭环开始");
         assert!(src2.initial_context.is_empty(), "没有已闭环步骤就不该编出一段基底");
+    }
+
+    /// **判别性判据（真机抓出来的洞）**：同一会话两次规划后，`find_task_node` 必须
+    /// 命中**当前**那份计划的节点，绝不许回落到被作废的同名旧节点。
+    ///
+    /// 旧实现没有 obsolete 过滤，而 `session_task_ids` 只按 step 排序、新旧两批 step 与
+    /// taskId 完全同名 → 命中的是 HashMap 迭代顺序里碰到的那一个（不确定）。
+    /// 后果落在 `runtime.rs` 唯一的生产调用点上：分支重跑/续跑的 `pre_completed`
+    /// 被标到作废节点，当前那份计划的这一步仍是 pending，于是**已经做完的活重做一遍**。
+    /// 真机 run `run-1796330293079-1`：check 报 doneSteps=1，图里 t1 却是新节点在跑。
+    #[test]
+    fn find_task_node_never_returns_the_superseded_node() {
+        let mut g = KnowledgeGraph::open(None).unwrap();
+        let sid = "s-superseded";
+        g.plan_to_graph(&dag(vec![(1, "t1", vec![]), (2, "t2", vec!["t1"])]), sid, "run-old");
+        let old = g.find_task_node(sid, "t1").unwrap();
+        g.set_task_status(&old, "completed");
+        // 第二次规划（分支重跑 / 续跑 / 同会话再发一题）：旧节点整批被置 obsolete
+        g.plan_to_graph(&dag(vec![(1, "t1", vec![]), (2, "t2", vec!["t1"])]), sid, "run-new");
+
+        let hit = g.find_task_node(sid, "t1").expect("当前计划里应当找得到 t1");
+        assert_ne!(hit, old, "同名旧节点顶替了当前计划的节点（pre_completed 会被标到作废节点上）");
+        assert_eq!(
+            g.nodes.get(&old).and_then(|n| n.props.get("status")).and_then(|v| v.as_str()),
+            Some("obsolete"),
+            "旧节点应当留在图里当历史，只是不再被当成当前计划"
+        );
+        // 反向确认修的是行为不是名字：状态标到 hit 上之后，调度必须真的跳过它
+        g.set_task_status(&hit, "completed");
+        assert!(!g.topo_ready(sid).contains(&hit), "标成 completed 后仍被 topo_ready 拾起");
+        assert_eq!(g.topo_ready(sid), vec![g.find_task_node(sid, "t2").unwrap()]);
     }
 
     /// 全部步骤都闭环 ≠ 可续：这条判据给界面的"没有要接着做的"文案提供事实。
