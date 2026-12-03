@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WorkDuo 工作台 · 控制塔方案</title>
+<style>
+:root{
+  --bg:#f6f7f9; --surface:#fff; --surface-2:#fafbfc;
+  --border:#e5e7eb; --border-2:#d1d5db;
+  --text:#111827; --text-2:#6b7280; --text-3:#9ca3af;
+  --accent:#2563eb; --accent-soft:#eff6ff;
+  --green:#16a34a; --amber:#d97706; --red:#dc2626; --purple:#7c3aed; --teal:#0891b2;
+  --r:10px; --r-lg:14px;
+  --sh:0 1px 2px rgba(16,24,40,.06),0 1px 3px rgba(16,24,40,.1);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font:14px/1.55 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text);padding:16px}
+.wrap{max-width:1560px;margin:0 auto}
+
+.note{background:#eff6ff;border:1px solid #bfdbfe;border-radius:var(--r);padding:10px 14px;margin-bottom:14px;font-size:12.5px;color:#1e3a8a}
+.note b{color:#1e40af}
+
+.win{background:var(--surface);border:1px solid var(--border);border-radius:var(--r-lg);box-shadow:var(--sh);overflow:hidden}
+
+/* 顶栏（沿用真实 TopBar 结构：工作台 + 百宝箱下拉 + 一级页） */
+.top{height:46px;border-bottom:1px solid var(--border);display:flex;align-items:center;padding:0 14px;gap:12px;background:var(--surface)}
+.brand{display:flex;align-items:center;gap:8px;font-weight:600}
+.logo{width:22px;height:22px;background:linear-gradient(135deg,var(--accent),var(--teal));border-radius:6px}
+.ver{font-size:10px;padding:1px 6px;background:var(--surface-2);border:1px solid var(--border);border-radius:20px;color:var(--text-2)}
+.nav{display:flex;gap:2px;margin-left:8px;align-items:center}
+.nav a{padding:5px 12px;border-radius:7px;color:var(--text-2);text-decoration:none;font-size:13px;cursor:pointer}
+.nav a.on{background:var(--accent-soft);color:var(--accent);font-weight:500}
+.nav a:hover{background:var(--surface-2)}
+.nav .drop{position:relative}
+.nav .drop>a::after{content:'▾';margin-left:4px;font-size:10px}
+.top-r{margin-left:auto;display:flex;align-items:center;gap:10px}
+.icon-btn{width:28px;height:28px;border:1px solid var(--border);border-radius:7px;background:var(--surface);cursor:pointer;font-size:13px}
+.icon-btn:hover{background:var(--surface-2)}
+
+.body{padding:16px 20px 24px}
+
+/* ── 态势摘要条：一行紧凑数字，非成就卡 ── */
+.sumbar{
+  display:flex;align-items:center;gap:0;background:var(--surface);
+  border:1px solid var(--border);border-radius:var(--r);padding:10px 6px;margin-bottom:14px;box-shadow:var(--sh);
+}
+.sum{flex:1;display:flex;align-items:center;gap:9px;padding:0 18px;border-right:1px solid var(--border)}
+.sum:last-child{border-right:0}
+.sum .n{font-size:21px;font-weight:700;line-height:1;font-variant-numeric:tabular-nums}
+.sum .l{font-size:11.5px;color:var(--text-2);line-height:1.3}
+.sum .n.warn{color:var(--amber)}
+.sum .n.run{color:var(--accent)}
+.sum .n.ok{color:var(--green)}
+.sum .n.bad{color:var(--red)}
+.sum .ic{width:30px;height:30px;border-radius:8px;display:grid;place-items:center;font-size:14px}
+.ic.run{background:var(--accent-soft)} .ic.warn{background:#fef3c7} .ic.ok{background:#dcfce7} .ic.bad{background:#fee2e2}
+
+.row{display:grid;gap:14px}
+.mid{grid-template-columns:1.6fr 1fr;align-items:start}
+.col-stack{display:flex;flex-direction:column;gap:14px;min-width:0}
+
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r-lg);box-shadow:var(--sh);overflow:hidden}
+.card-h{padding:11px 14px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:8px}
+.card-h h3{font-size:13.5px;font-weight:600}
+.card-h .more{margin-left:auto;font-size:11.5px;color:var(--text-2);cursor:pointer}
+.card-h .more:hover{color:var(--accent)}
+.card-h .cnt{font-size:11px;padding:1px 8px;border-radius:20px;background:var(--surface-2);border:1px solid var(--border);color:var(--text-2)}
+.card-h .cnt.hot{background:#fef3c7;border-color:#fde68a;color:#92400e}
+.card-b{padding:12px 14px}
+
+/* ── 挂起待决策（琥珀警示块，置顶）── */
+.pending{
+  border-left:3px solid var(--amber);background:#fffbeb;border-radius:9px;
+  padding:11px 13px;margin-bottom:11px;
+}
+.pending .p-h{display:flex;align-items:center;gap:8px}
+.pending .p-badge{font-size:10.5px;font-weight:600;color:#92400e;background:#fef3c7;border:1px solid #fde68a;padding:1px 8px;border-radius:20px}
+.pending .p-badge.p-approve{background:#fee2e2;border-color:#fecaca;color:#991b1b}
+.pending .p-badge.p-choice{background:#e0e7ff;border-color:#c7d2fe;color:#3730a3}
+.pending .p-badge.p-recovery{background:#ffedd5;border-color:#fed7aa;color:#9a3412}
+.pending .p-t{font-size:12.5px;font-weight:600}
+.pending .p-x{color:inherit;opacity:.5;cursor:pointer;font-size:14px;margin-left:auto}
+.pending .p-x:hover{opacity:.9}
+.pending .p-c{font-size:12px;color:#78350f;line-height:1.5;margin:5px 0 8px}
+.pending .p-f{display:flex;align-items:center;gap:8px;font-size:11px;color:#a16207}
+.pending .p-f .late{color:#991b1b;font-weight:600}
+.pending .p-act{margin-left:auto;display:flex;gap:6px}
+.mini{padding:4px 11px;border-radius:7px;font-size:11.5px;cursor:pointer;border:1px solid var(--border-2);background:var(--surface);color:var(--text)}
+.mini:hover{background:var(--surface-2)}
+.mini.pri{background:var(--amber);border-color:var(--amber);color:#fff}
+.mini.pri:hover{background:#b45309}
+
+/* ── 运行态势列表 ── */
+.run{
+  display:flex;align-items:center;gap:11px;padding:11px 4px;border-bottom:1px dashed var(--border);cursor:pointer;border-radius:8px;
+}
+.run:hover{background:var(--surface-2)}
+.run:last-child{border-bottom:0}
+.run:hover .run-act{opacity:1}
+.kind{width:34px;height:34px;border-radius:9px;display:grid;place-items:center;font-size:15px;flex:none}
+.kind.agent{background:var(--accent-soft)}
+.kind.squad{background:#f3e8ff}
+.run-x{flex:1;min-width:0}
+.run-t{font-size:13px;font-weight:600;display:flex;align-items:center;gap:7px}
+.run-t .mode{font-size:10px;padding:0 6px;border-radius:4px;background:var(--surface-2);border:1px solid var(--border);color:var(--text-2);font-weight:500}
+.run-m{font-size:11.5px;color:var(--text-2);margin-top:2px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.run-m .sep{color:var(--border-2)}
+.run-m .dur{font-variant-numeric:tabular-nums}
+/* 小分队成员进度珠 */
+.beads{display:inline-flex;gap:3px;align-items:center}
+.bead{width:7px;height:7px;border-radius:50%}
+.bead.ok{background:var(--green)} .bead.run{background:var(--accent);animation:bl 1.4s ease-in-out infinite}
+.bead.wait{background:var(--border-2)}
+@keyframes bl{0%,100%{opacity:1}50%{opacity:.35}}
+/* 步进进度 */
+.steps{display:inline-flex;gap:2.5px;align-items:center}
+.st{width:14px;height:4px;border-radius:2px;background:var(--border-2)}
+.st.done{background:var(--green)}
+.st.cur{background:var(--accent);animation:bl 1.4s ease-in-out infinite}
+.run-act{opacity:0;transition:.15s;display:flex;gap:6px;flex:none}
+.run-act .mini{padding:3px 10px;font-size:11px}
+
+/* ── 继续工作 / 快速开工 ── */
+.resume{display:flex;align-items:center;gap:10px;padding:9px 6px;border-radius:8px;cursor:pointer}
+.resume:hover{background:var(--surface-2)}
+.avt{width:30px;height:30px;border-radius:8px;display:grid;place-items:center;font-size:13px;color:#fff;flex:none;font-weight:600}
+.resume-x{flex:1;min-width:0}
+.resume-t{font-size:12.5px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.resume-m{font-size:11px;color:var(--text-3)}
+.resume time{font-size:10.5px;color:var(--text-3);flex:none}
+.seg{display:flex;background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:2px;margin-bottom:10px}
+.seg b{flex:1;text-align:center;font-size:11.5px;font-weight:500;padding:4px 0;border-radius:6px;cursor:pointer;color:var(--text-2)}
+.seg b.on{background:var(--surface);color:var(--text);box-shadow:var(--sh)}
+.laun{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.laun-i{border:1px solid var(--border);border-radius:9px;padding:9px 10px;cursor:pointer;display:flex;align-items:center;gap:8px}
+.laun-i:hover{border-color:var(--accent);background:var(--accent-soft)}
+.laun-i .avt{width:26px;height:26px;font-size:11.5px}
+.laun-i .nm{font-size:12px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.laun-new{grid-column:1/-1;border:1px dashed var(--border-2);border-radius:9px;padding:8px;text-align:center;font-size:12px;color:var(--text-2);cursor:pointer}
+.laun-new:hover{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
+
+/* ── 事件流 ── */
+.flow{display:grid;grid-template-columns:1fr 1fr;gap:9px 22px}
+.flow-i{display:flex;gap:9px;font-size:12px;align-items:flex-start}
+.flow-dot{width:6px;height:6px;border-radius:50%;margin-top:6px;flex:none}
+.flow-x{flex:1;min-width:0}
+.flow-x p{margin:0;line-height:1.45;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.flow-x p b{cursor:pointer}
+.flow-x p b:hover{color:var(--accent)}
+.flow-x time{font-size:10.5px;color:var(--text-3)}
+.flow-x .ev-err{color:var(--red);font-weight:500}
+.flow-x .tag2{font-size:10px;padding:0 6px;border-radius:4px;background:var(--surface-2);border:1px solid var(--border);color:var(--text-2);margin-right:5px}
+
+.empty{text-align:center;padding:22px 0;color:var(--text-3);font-size:12px}
+.empty .e-ic{font-size:22px;margin-bottom:6px;opacity:.6}
+
+/* 深色 */
+.dark{
+  --bg:#0f1115;--surface:#171a21;--surface-2:#1d212a;
+  --border:#272c36;--border-2:#39404d;
+  --text:#e5e7eb;--text-2:#9ca3af;--text-3:#6b7280;
+  --accent:#3b82f6;--accent-soft:#16203a;
+  --sh:0 1px 2px rgba(0,0,0,.3);
+}
+.dark .pending{background:#2a2110;border-left-color:var(--amber)}
+.dark .pending .p-c{color:#d97706}
+.dark .pending .p-f{color:#b45309}
+.dark .sum .ic.run{background:#16203a}
+@media (max-width:1280px){
+  .mid{grid-template-columns:1fr}
+  .flow{grid-template-columns:1fr}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<div class="note">
+  <b>工作台 · 控制塔方案</b> —— 重新定位：不与设计稿 v3（仪表盘）比较美观，回答一个<v3 不回答的问题：<b>「我的任务现在怎么样了，有没有卡住等我的」</b>。三块信息全部来自<b>已有表，零新表</b>：运行态势（conversation_session + squad_round 终态外的活跃 run，挂起门禁置顶）、继续工作（最近会话）、事件流（run 终态归档）。<b>已移除</b>：拨号盘（8 个未开发工具全是死链）、热力图、工作日历、小纸条（价值不足，留路线图）。数据为确定性 mock，实现时逐项对接真实查询。
+</div>
+
+<div class="win" id="win">
+  <div class="top">
+    <div class="brand"><div class="logo"></div>Work Duo<span class="ver">v0.0.1</span></div>
+    <div class="nav">
+      <a class="on">工作台</a><a>智能体</a><a>小分队</a><a>知识库</a><span class="drop"><a>百宝箱</a></span><a>设置</a>
+    </div>
+    <div class="top-r">
+      <button class="icon-btn" onclick="tog()">◐</button>
+      <button class="icon-btn">─</button><button class="icon-btn">✕</button>
+    </div>
+  </div>
+
+  <div class="body">
+
+    <!-- 态势摘要条：一行数字看全局，不是成就指标 -->
+    <div class="sumbar">
+      <div class="sum"><span class="ic run">⚡</span><span class="n run">2</span><span class="l">运行中<br>1 单智能体 · 1 小分队</span></div>
+      <div class="sum"><span class="ic warn">✋</span><span class="n warn">1</span><span class="l">待你决策<br>挂起 23 分钟</span></div>
+      <div class="sum"><span class="ic ok">✓</span><span class="n ok">5</span><span class="l">今日完成<br>失败 0</span></div>
+      <div class="sum"><span class="ic ok">💬</span><span class="n">12</span><span class="l">今日轮次<br>Token 1.2M</span></div>
+      <div class="sum"><span class="ic run">🗂</span><span class="n">9</span><span class="l">智能体<br>小分队 4</span></div>
+    </div>
+
+    <div class="row mid">
+
+      <!-- 左：运行态势（挂起置顶 + 运行中列表） -->
+      <div class="card">
+        <div class="card-h">
+          <h3>运行态势</h3>
+          <span class="cnt hot">1 待决策</span><span class="cnt">2 运行中</span>
+          <span class="more">历史 →</span>
+        </div>
+        <div class="card-b">
+
+          <!-- 挂起：交付确认 -->
+          <div class="pending">
+            <div class="p-h">
+              <span class="p-badge">交付确认</span>
+              <span class="p-t">需求发布流水线 · L5 交付阶段</span>
+              <span class="p-x">×</span>
+            </div>
+            <div class="p-c">小分队完成交付包组装（PRD + 接口文档 + 测试报告），等待确认后归档入库。</div>
+            <div class="p-f">
+              <span>sqd_…324100</span><span class="sep">·</span><span class="late">已挂起 23 分钟</span>
+              <span class="p-act">
+                <button class="mini pri">去处理</button>
+                <button class="mini">详情</button>
+              </span>
+            </div>
+          </div>
+
+          <!-- 挂起：工具审批（示例第二类，红牌） -->
+          <div class="pending" style="margin-bottom:13px">
+            <div class="p-h">
+              <span class="p-badge p-approve">高危审批</span>
+              <span class="p-t">运维助手 · 执行 cleanup.sh</span>
+              <span class="p-x">×</span>
+            </div>
+            <div class="p-c">智能体请求在服务器 web-01 执行 <b>sh /opt/scripts/cleanup.sh</b>（exec 类，RequireApproval）。</div>
+            <div class="p-f">
+              <span>sess_…771201</span><span class="sep">·</span><span>挂起 4 分钟</span>
+              <span class="p-act">
+                <button class="mini pri">批准</button>
+                <button class="mini">拒绝</button>
+                <button class="mini">详情</button>
+              </span>
+            </div>
+          </div>
+
+          <!-- 运行中：单智能体 -->
+          <div class="run">
+            <span class="kind agent">🤖</span>
+            <div class="run-x">
+              <div class="run-t">技术架构师 <span class="mode">复合任务</span></div>
+              <div class="run-m">
+                <span>子任务 3/5</span><span class="steps"><i class="st done"></i><i class="st done"></i><i class="st cur"></i><i class="st"></i><i class="st"></i></span>
+                <span class="sep">·</span><span>第 4 轮</span><span class="sep">·</span><span class="dur">已跑 12 分钟</span>
+              </div>
+            </div>
+            <div class="run-act"><button class="mini">查看</button><button class="mini">取消</button></div>
+          </div>
+
+          <!-- 运行中：小分队 -->
+          <div class="run">
+            <span class="kind squad">👥</span>
+            <div class="run-x">
+              <div class="run-t">全栈迭代组 <span class="mode">主管制</span></div>
+              <div class="run-m">
+                <span>成员</span>
+                <span class="beads"><i class="bead ok" title="前端：完成"></i><i class="bead run" title="后端：执行中"></i><i class="bead wait" title="评审：等待"></i><i class="bead wait" title="整合：等待"></i></span>
+                <span class="sep">·</span><span>第 2 轮</span><span class="sep">·</span><span class="dur">已跑 31 分钟</span>
+              </div>
+            </div>
+            <div class="run-act"><button class="mini">查看</button><button class="mini">暂停</button></div>
+          </div>
+
+          <!-- 空状态示意（实现时：无活跃 run 时整卡显示这个）
+          <div class="empty"><div class="e-ic">🌙</div>没有进行中的任务<br>从右侧「快速开工」发起，或去小分队页触发编排</div>
+          -->
+
+        </div>
+      </div>
+
+      <!-- 右列 -->
+      <div class="col-stack">
+
+        <!-- 继续工作 -->
+        <div class="card">
+          <div class="card-h"><h3>继续工作</h3><span class="more">全部会话 →</span></div>
+          <div class="card-b">
+            <div class="resume"><span class="avt" style="background:#2563eb">架</span><div class="resume-x"><div class="resume-t">微前端 Iframe 集成方案评估</div><div class="resume-m">技术架构师 · 12 轮</div></div><time>10:02</time></div>
+            <div class="resume"><span class="avt" style="background:#7c3aed">需</span><div class="resume-x"><div class="resume-t">需求发布流水线 · 第 2 期</div><div class="resume-m">小分队 · 4 成员 · 第 5 阶段</div></div><time>09:41</time></div>
+            <div class="resume"><span class="avt" style="background:#0891b2">运</span><div class="resume-x"><div class="resume-t">web-01 磁盘水位巡检</div><div class="resume-m">运维助手 · 3 轮</div></div><time>09:12</time></div>
+            <div class="resume"><span class="avt" style="background:#16a34a">图</span><div class="resume-x"><div class="resume-t">工作台配图生成</div><div class="resume-m">图片生成师 · 2 轮</div></div><time>昨天</time></div>
+          </div>
+        </div>
+
+        <!-- 快速开工 -->
+        <div class="card">
+          <div class="card-h"><h3>快速开工</h3><span class="more">管理 →</span></div>
+          <div class="card-b">
+            <div class="seg"><b class="on">最近使用</b><b>全部智能体</b><b>小分队</b></div>
+            <div class="laun">
+              <div class="laun-i"><span class="avt" style="background:#2563eb">架</span><span class="nm">技术架构师</span></div>
+              <div class="laun-i"><span class="avt" style="background:#0891b2">运</span><span class="nm">运维助手</span></div>
+              <div class="laun-i"><span class="avt" style="background:#7c3aed">产</span><span class="nm">产品经理</span></div>
+              <div class="laun-i"><span class="avt" style="background:#d97706">评</span><span class="nm">技术评审</span></div>
+              <div class="laun-new">＋ 新建智能体</div>
+            </div>
+          </div>
+        </div>
+
+      </div>
+    </div>
+
+    <!-- 最近事件（通栏） -->
+    <div class="card" style="margin-top:14px">
+      <div class="card-h"><h3>最近事件</h3><span class="more">全部日志 →</span></div>
+      <div class="card-b">
+        <div class="flow">
+          <div class="flow-i"><span class="flow-dot" style="background:var(--green)"></span><div class="flow-x"><p><span class="tag2">完成</span><b>技术评审圆桌</b> 交付确认通过，产出 3 份文档</p><time>14:51</time></div></div>
+          <div class="flow-i"><span class="flow-dot" style="background:var(--red)"></span><div class="flow-x"><p><span class="tag2">失败</span><span class="ev-err">Python 数据清洗</span> 连续 2 轮无产出，熔断转失败</p><time>14:20</time></div></div>
+          <div class="flow-i"><span class="flow-dot" style="background:var(--purple)"></span><div class="flow-x"><p><span class="tag2">交付</span><b>需求发布流水线</b> L5 交付包已组装，待确认</p><time>14:02</time></div></div>
+          <div class="flow-i"><span class="flow-dot" style="background:var(--amber)"></span><div class="flow-x"><p><span class="tag2">挂起</span><b>运维助手</b> 请求执行 cleanup.sh，等待审批</p><time>13:55</time></div></div>
+          <div class="flow-i"><span class="flow-dot" style="background:var(--teal)"></span><div class="flow-x"><p><span class="tag2">系统</span>工作空间快照已创建（snap_…9f2）</p><time>13:41</time></div></div>
+          <div class="flow-i"><span class="flow-dot" style="background:var(--green)"></span><div class="flow-x"><p><span class="tag2">完成</span><b>图片生成师</b> 出图 4 张，已归档 artifacts</p><time>13:12</time></div></div>
+        </div>
+      </div>
+    </div>
+
+</div>
+</div>
+</div>
+
+<script>
+function tog(){document.getElementById('win').classList.toggle('dark');}
+// 交互均为示意：实现时「去处理/批准/拒绝」对接 submit_*_decision 命令，
+// 「查看」跳转 agent-studio/:id/chat，「取消」调 agent_cancel_task。
+document.querySelectorAll('.mini,.resume,.run,.laun-i,.laun-new').forEach(el=>{
+  el.addEventListener('click',e=>{e.stopPropagation();});
+});
+</script>
+</body>
+</html>
