@@ -1,8 +1,8 @@
 {
   "_meta": {
-    "generated_at": "2026-12-03T17:32:06.809Z",
-    "tool_count": 99,
-    "registered_count_in_source": 99,
+    "generated_at": "2026-12-03T18:37:54.225Z",
+    "tool_count": 100,
+    "registered_count_in_source": 100,
     "source_file": "src-tauri/src/mcp_server.rs"
   },
   "tools": [
@@ -531,6 +531,26 @@
         "required": [
           "approvalId",
           "decision"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "agent_submit_guidance",
+      "description": "【运行中追加引导】往一条**正在跑**的单 Agent 运行里插一句话（T5-b）。用于跑到一半发现方向不对、要补一个约束、要提醒别看漏了某个文件——不必停下来重跑，也不必等它弹卡。\n语义（这是硬边界，不是实现细节）：- **排队到安全点**：这句话在下一个工具轮边界注入，**绝不打断当前正在执行的那一次工具调用**（拍板依据见方案附录 E.4 #2：打断在跑的工具会留下半截状态）。返回体里的 effective_at='next_tool_round' 就是这个意思。\n- **不需要有卡待决**：与 agent_submit_recovery_decision 的 takeover 是两回事——那条必须步骤正受阻，这条随时可发。\n- 单条 ≤2000 字、同一条运行两次间隔 ≥2 秒；超长按错误返回，不静默截断。无在跑任务、运行刚结束、内容为空也都报错（不是 Ok(false)）。\n- **每一句都有下落**：入队即落 agent_run_inject（status=queued），注入时翻 delivered；若运行在安全点之前就到终点，这句翻 dropped 且**不会投给下一次运行**。可查该表，或看 agent_get_run_trace 里的 agent-run-guidance 事件。\n- 生效对象是这条运行接下来的步骤，不回改已执行完的步骤产出。",
+      "inputSchema": {
+        "properties": {
+          "agentId": {
+            "description": "目标 Agent id（多任务并行时必填；省略则取唯一在跑任务）",
+            "type": "string"
+          },
+          "content": {
+            "description": "要补的那一句话（≤2000 字，会被原样作为用户补充指示注入）",
+            "type": "string"
+          }
+        },
+        "required": [
+          "content"
         ],
         "type": "object"
       }

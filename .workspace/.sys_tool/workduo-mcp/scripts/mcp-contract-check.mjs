@@ -136,6 +136,10 @@ const MECHANISMS = [
   { term: 'awaiting_decision（等人点头时台账/状态有挂起档）', probe: 'pub async fn awaiting_decision', mustHaveCodeHit: true, expectContractText: true, contractTerm: 'awaiting_decision' },
   { term: 'orphaned_awaiting（等决策时被杀 ≠ 干活中被杀）', probe: 'ORPHANED_AWAITING', mustHaveCodeHit: true, expectContractText: true, contractTerm: 'orphaned_awaiting' },
   { term: '提前收尾回填轮次（取消的运行不留空转录）', probe: 'async fn persist_aborted_round', mustHaveCodeHit: true, expectContractText: true, contractTerm: 'raw_messages_json' },
+  // ── T5-b（2026-12-04）：运行中追加引导，两个入口共用一条实现 ──
+  { term: 'enqueue_run_guidance（运行中插话的唯一实现，命令与 MCP 共用了它）', probe: 'pub async fn enqueue_run_guidance(', mustHaveCodeHit: true, expectContractText: true, contractTerm: 'agent_submit_guidance' },
+  { term: '插话排队到工具轮边界（不打断当前这一步）', probe: 'EFFECTIVE_AT', mustHaveCodeHit: true, expectContractText: true, contractTerm: 'next_tool_round' },
+  { term: 'agent_run_inject（插话审计：queued → delivered | dropped）', probe: 'agent_run_inject', mustHaveCodeHit: true, expectContractText: true, contractTerm: 'agent_run_inject' },
 ]
 const DECL_FILES = /src[\\/]types[\\/]|agent-mapper\.ts|mcpBridge-validate\.ts|src[\\/]core[\\/]mapper/
 const isComment = (l) => /^\s*(\/\/|\/\*|\*|#)/.test(l)
@@ -381,7 +385,10 @@ function checkShapeClaims() {
 // 驱动方最需要知道的不是"有哪些工具"，而是"哪一下会改数据、改了能不能回退"。
 // 本检查把 MCP 工具面按副作用分类，并断言破坏性工具的描述交代了代价。
 const DESTRUCTIVE = /(delete|remove|rollback|rebuild|import_file|sweep|cancel|delete_path)/
-const MUTATING = /(save|create|update|upsert|write|add_|_add|import|rename|bind|anchor|set_|_set|publish|install|compact)/
+// `submit_` 补进来（T5-b 时发现）：agent_submit_approval / _plan_decision / _recovery_decision /
+// _guidance 四条都会改运行状态，却因名字里没有写类动词被归进"只读"桶——
+// 写路径清单少报四类工具，等于给驱动方一张假的副作用地图。
+const MUTATING = /(save|create|update|upsert|write|add_|_add|import|rename|bind|anchor|set_|_set|publish|install|compact|submit_)/
 function classifyTool(name) {
   if (DESTRUCTIVE.test(name)) return 'destructive'
   if (MUTATING.test(name)) return 'mutating'
@@ -440,6 +447,24 @@ function checkCount(tools, regs) {
       ['SKILL.md'])
     else if (claims.length) notes1.push(`✅ SKILL.md 写死的工具数 ${claims.length} 处均等于实数 ${tools.length}`)
     else warn('count', 'SKILL.md 工具数', '正文找不到可机检的数量声明（"共 **N** 个"这类），检查是否被改写')
+    // 前缀分布也钉住：文档第 612 行那串"agent 37 / kb 15 / …"是加/删工具时最先腐烂的一处
+    //（本轮实测就已落后一个：加 agent_submit_guidance 之前它写 37、实际 38）。
+    const distLine = /前缀分布 ([^\n（]+)/.exec(skill)
+    if (distLine) {
+      const claimed = {}
+      for (const m of distLine[1].matchAll(/([a-z_]+)\s+(\d+)/g)) claimed[m[1]] = Number(m[2])
+      const actual = {}
+      for (const t of tools) {
+        const p = t.name.split('_')[0]
+        actual[p] = (actual[p] || 0) + 1
+      }
+      const keys = new Set([...Object.keys(claimed), ...Object.keys(actual)])
+      const bad = [...keys].filter((k) => (claimed[k] ?? 0) !== (actual[k] ?? 0))
+      if (bad.length) viol('count', 'SKILL.md 前缀分布写死值',
+        `这些前缀的数量与 tools/list 实数不符：${bad.map((k) => `${k} 声明 ${claimed[k] ?? '-'} / 实到 ${actual[k] ?? '-'}`).join('，')}（合计实数 ${tools.length}）`,
+        ['SKILL.md'])
+      else notes1.push(`✅ SKILL.md 前缀分布等于实数（${Object.entries(actual).map(([k, v]) => `${k} ${v}`).join(' / ')}）`)
+    } else warn('count', 'SKILL.md 前缀分布', '找不到"前缀分布 …"那行，机检无处可比')
   }
   return `① 工具数：✅ live ${tools.length} == 注册 ${regs.length}${names.size === regs.length ? '（名称集合吻合）' : ''}`
 }

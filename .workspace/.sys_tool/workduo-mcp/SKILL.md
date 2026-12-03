@@ -1,6 +1,6 @@
 ---
 name: workduo-mcp
-description: WorkDuo 桌面应用（Tauri2 + React19）内建 MCP Server 的集成指南。面向外部编程工具（AI IDE / Agent 框架等任意支持 MCP 的客户端），说明如何将 127.0.0.1:18755/mcp（Streamable HTTP）注册为标准 MCP Server，并以 UI 级真实链路驱动 WorkDuo 全模块（Agent 对话 / 本地插件 / 知识库 / 记忆宫殿 / 技能中心）。覆盖：99 个工具分层（S3 起含小分队 squad_* 14 个）、UI 级各模块流程、插件脚本范式（scripts/）、已知坑与根因修复。
+description: WorkDuo 桌面应用（Tauri2 + React19）内建 MCP Server 的集成指南。面向外部编程工具（AI IDE / Agent 框架等任意支持 MCP 的客户端），说明如何将 127.0.0.1:18755/mcp（Streamable HTTP）注册为标准 MCP Server，并以 UI 级真实链路驱动 WorkDuo 全模块（Agent 对话 / 本地插件 / 知识库 / 记忆宫殿 / 技能中心）。覆盖：100 个工具分层（S3 起含小分队 squad_* 14 个）、UI 级各模块流程、插件脚本范式（scripts/）、已知坑与根因修复。
 agent_created: true
 ---
 
@@ -34,8 +34,9 @@ MCP 客户端 **UI 级**驱动 WorkDuo 全模块。
 - 端点：`POST http://127.0.0.1:18755/mcp`（Streamable HTTP；可选 `GET /mcp` SSE）。
 - 开关：`app_config.mcp_server_enabled`（默认启用）、`mcp_server_port`（默认 18755）。改端口/开关需重启 WorkDuo。
 - 启动位置：`src-tauri/src/mcp_server.rs::start_mcp_server`，在 app setup 中以独立 std 线程监听。
-- 工具分层，共 **99** 个（按前缀可机检：`agent_*` 37 = 引擎层 + 模块发现层 + Agent/会话 UI 意图层，
-  `kb_*` 15、`memory_*` 9、`plugin_*` 8、`skill_*` 10、`server_host_*` + `agent_server_bind` 6、`squad_*` 14）。
+- 工具分层，共 **100** 个（前缀按工具名的第一段算，与 `mcp-contract-check.mjs` ① 的口径同一份算法：
+  `agent_*` 39（含 `agent_server_bind`）= 引擎层 + 模块发现层 + Agent/会话 UI 意图层，
+  `kb_*` 15、`squad_*` 14、`skill_*` 10、`memory_*` 9、`plugin_*` 8、`server_*` 5）。
   引擎层含 `agent_get_run_progress`、`agent_sweep_orphan_rounds`、`agent_session_compact_status`、
   `agent_project_ensure`/`agent_project_list`、`agent_snapshot_list`/`agent_snapshot_rollback`。
   **别在文档或描述里写死工具计数之外的分层数字**——改一次工具就要漏改一处（2026-12-03 对账实锤：
@@ -55,7 +56,7 @@ WorkDuo 内建 MCP Server 是标准 Streamable HTTP 端点，可注册到**任�
 - URL：`http://127.0.0.1:18755/mcp`
 - 安全边界（MCP 对账 2026-12-03 核实，驱动方必读）：闸门**只判身份，不区分工具**——
   `decide_access` / `authorize` 之后没有 per-tool 权限档、没有按设备的白名单。
-  也就是说：拿到有效凭证（或本机回环且开了本机信任）的调用方，可以调 **99 个工具里的任意一个**，
+  也就是说：拿到有效凭证（或本机回环且开了本机信任）的调用方，可以调 **100 个工具里的任意一个**，
   包括 `kb_delete` / `agent_ui_delete` / `server_host_delete` / `agent_snapshot_rollback` 这类破坏性写路径。
   两条真实红线：① `server_host_save` 不接收凭证字段，服务器密码/私钥只能在 App「百宝箱 → 服务器」UI 录入
   （明文经外部会话记录会泄露）；② 浏览器页面发起的请求（带 `Origin` 头）一律 403，
@@ -92,14 +93,14 @@ curl -s -X POST http://127.0.0.1:18755/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
 
-应返回含 99 个工具的 `tools` 数组（2026-09-25 起含服务器托管层 server_host_* / agent_server_bind）。
+应返回含 100 个工具的 `tools` 数组（2026-09-25 起含服务器托管层 server_host_* / agent_server_bind）。
 
 > 注意：部分客户端会缓存工具清单。若改过 Rust 后工具数/签名没刷新，**重新加载该 MCP Server 连接**即可；
 > 也可直接打上面的 `tools/list` 端点绕过缓存核对。
 
 ---
 
-## 工具清单（99 个，按层）
+## 工具清单（100 个，按层）
 
 ### A. 引擎层（Rust 直调，无需前端）
 | 工具 | 作用 | 关键入参 |
@@ -112,6 +113,7 @@ curl -s -X POST http://127.0.0.1:18755/mcp \
 | `agent_submit_plan_decision` | 回传计划审批门禁决策（approve/reject/revise） | `decision`(+`agentId`/`guidance`) |
 | `agent_submit_recovery_decision` | 回传步骤级恢复决策（子任务失败重试耗尽后的恢复门禁；不回应则 run 永久挂起） | `decision`(retry/skip/takeover/change-approach)+`guidance?`(+`agentId`) |
 | `agent_cancel_task` | 取消指定 Agent 的当前任务 | `agentId?` |
+| `agent_submit_guidance` | **运行中追加引导（T5-b）**：往一条正在跑的运行里插一句话，排队到下一个工具轮边界生效，**不打断当前那一次工具调用**；不需要有卡待决。返回 `{guidanceId, runId, status:'queued', effectiveAt:'next_tool_round', pending}`；无在跑运行/过长/2 秒内连发/空内容都是 Err（不是 `Ok(false)`）。每句的去向落 `agent_run_inject`（queued→delivered\|dropped），也可在 `agent_get_run_trace` 的 `agent-run-guidance` 事件里看到 | `content`（必填，≤2000 字）+`agentId?` |
 | `agent_get_run_logs` | 增量读 Rust 运行日志 | `cursor` / `since_ts` / `level` / `limit` |
 | `agent_get_run_trace` | 取**指定 run** 的轨迹缓冲；**返回外层是 `{"run_id":..., "trace":{...}}` 包裹**，取字段须先剥 `trace` 层：`r.trace.{events, thinking, reply, counts}`。#8 per-run：必须传 `run_id`（由 `agent_run_task` 返回的 `run_id`），按 run 取独立桶，**并发 run 互不串台**；不传则返回空桶 | `run_id`（必填，来自 `agent_run_task` 返回） |
 | `agent_get_run_history` | **历史 run 归档索引（台账 D4）**：按 `session_id`/`agent_id` 过滤（至少传一个）列 `agent_run_trace` 落盘表（v32），started_at 倒序默认 20 条；每条含 run_id / reply 首行 / tokens / 事件数——先选 run 再用 `agent_get_run_trace` 回放完整时间线（trace 内存 miss 自动回退查 DB，同一工具即可回放历史） | `session_id` 或 `agent_id`（至少一个），`limit` 可选 |
@@ -412,6 +414,33 @@ npm run squad:gate   # 同 gate
    `agent::engine::runtime::tests::every_early_exit_backfills_round_context`（新增提前 return 分支必须补回填），
    以及本脚本第④项（描述漏挂起词汇即违例）。
 
+#### 2026-12-04 起（T5-b 运行中追加引导，外部驱动必读）
+
+1. **`agent_submit_guidance` 是"跑到一半再说一句"的唯一入口**（前端输入框运行中发送走的是同一条
+   Rust 实现 `commands::enqueue_run_guidance`，只是 `source` 记 `ui` / `mcp` 不同）。
+   判据是**这条运行还活着**，不是"有没有卡待决"——所以步骤正常执行中、或正卡在审批/计划/恢复门禁时都能发。
+   🔴 别去复用 `agent_submit_recovery_decision` 的 `takeover` 顶替它：那条开头是
+   `if !recovery.is_blocked() { return false }`（方案里的 P10），没受阻就必然早退。
+2. **它是排队，不是打断**：这句话在**下一个工具轮边界**注入，正在执行的那一次工具调用跑完才轮到它
+   （返回体 `effectiveAt='next_tool_round'` 就是这个意思）。真机实测：30 秒的命令照常跑满、
+   结果不被撕，插话晚 2 秒多才落进上下文。
+3. **它对之后的每一步都算数**：每个步骤是独立的微 ReAct 上下文，只做当场注入的话，
+   这句话会随它落进的那一步一起结束（第一版判据就是这么落空的）。所以现在除了当场那一次，
+   这句话还会拼进**后续每个步骤**的 user 消息（上限 20 条，换一次运行清空）。
+   它不进 system 段，所以 T4-a 那条"跨步骤前缀逐字节不变"的缓存判据不受影响。
+4. **每一句都有下落**：入队即落 `agent_run_inject`（`queued`）→ 注入时 `delivered`（带
+   `delivered_at`）→ 运行先到终点没赶上安全点则 `dropped`（`delivered_at` 留 NULL）。
+   库外还可以看 `agent_get_run_trace` 里的 `agent-run-guidance` 事件（三段状态同一张词表）。
+   被拒的（过长 / 2 秒内连发 / 空 / 没有运行）**不入表、不占窗口**，直接 Err。
+5. 机检：`cargo test --lib` 的 `agent::engine::guidance::tests::*`（含"未绑定运行一律拒收"
+   "被拒不占限流窗口""carried 随排空留存""两个终态各来自不同现场"）、
+   `agent::engine::tool_round::tests::user_guidance_is_appended_only_after_the_tool_call_loop`
+   （用户的话不得再插回 tool_calls 序列中间）、
+   `agent::engine::runtime::tests::guidance_settles_reenter_the_run_scope`
+   （后台回写必须重注 run 作用域，否则事件落进空 run 桶、trace 里查不到）、
+   前端 `src/pages/agent-studio/chat/guidance.test.ts`（三处状态词同源）与
+   `src/assets/sql/ddl-contract.test.ts` 的 v50 段（init/updater 两路同形 + 写读闭环）。
+
 ### 标准驱动循环（无人值守推荐形态）
 
 ```text
@@ -609,7 +638,7 @@ node scripts/kb_driver.mjs
 
 ## 集成核对清单
 
-- [ ] `tools/list` 返回 99 个工具（前缀分布 agent 37 / kb 15 / squad 14 / skill 10 / memory 9 / plugin 8 / host 6，与正文分层一致；由 mcp-contract-check.mjs ① 自动比对源码注册数）。
+- [ ] `tools/list` 返回 100 个工具（前缀分布 agent 39 / kb 15 / squad 14 / skill 10 / memory 9 / plugin 8 / server 5，与正文分层一致；由 mcp-contract-check.mjs ① 自动比对源码注册数与前缀分布）。
 - [ ] 端口 18755 有监听；外部编程工具已成功连上该 MCP Server。
 - [ ] 绑定 KB 的 Agent 跑「kb_chunks 的 id 字段格式是什么？」→ trace events 出现 `native__kb_search`，reply 引用 KB。
 - [ ] `plugin_upsert` 编写插件后 `plugin_test` 返回 `ok:true`；前端插件列表可见。

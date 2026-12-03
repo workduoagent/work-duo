@@ -1768,6 +1768,22 @@ Rust 侧本小步未改动（`cargo test --lib` 338 零告警）。
 4. 照小分队加限流与审计（≤2000 字、≥2s 间隔、落一张 `agent_run_inject` 表）。
 5. 修 `tool_round.rs:864-869` 那个**未消费**的 `takeover_guidance`：同一轮多次工具调用会重复追加同一条指示。
 
+#### T5-b 施工图的两条实况更正（2026-12-04 施工时实测，按 §0.1 第 4 条先改文档再干活）
+
+- **第 1 步不够，缺"跨步骤持续生效"这一半**。只接 `InjectHook` 的第一版，真机判据直接落空：
+  插话落在步骤 1 的上下文里，步骤 2 是**独立的微 ReAct**（`run_subtask` 崭新的 messages），
+  完全看不见那句话——实测提示词让把 `two.txt` 改成 `GUIDED-9527`，步骤 2 照原计划写了 `TWO`。
+  所以落地时多加了一条 `CarriedGuidance` 钩子（`pipeline.rs`，与 `InjectHook` 成对）：
+  当场那句仍走安全点，同时这句话从**下一步骤起**每步都拼进 user 消息。
+  小分队侧不需要它（那边的插话按成员/任务定向），故 squad 调用点传 `None`（E.3「不动小分队」不变）。
+- **第 5 步写的成因不成立**。`takeover_guidance` 从 `f90cb64` 起就声明在 `for tc in &outcome.tool_calls`
+  **循环体内**（`git show f90cb64:…/tool_round.rs` 第 322 行，循环头在 182 行），每条工具调用重建一次，
+  不存在"变量在多次调用间复用导致重复追加"。真存在的两个缺陷是：
+  ① 落点——它把 user 消息插在 `assistant(tool_calls)` 与它剩下的 tool 结果**之间**，
+     而本文件上方注释自己就写着"assistant.tool_calls 后必须跟对应 tool 消息"；
+  ② 次数——同一轮里用户对多张卡填了**同一段**指示，会重复注入 N 条。
+  按这两条修（整轮 tool 结果齐了再插、按内容去重），机检见「T5-b 落地实况」。
+
 **T5-c 断点续跑（≈1 人日，移植 `resume_squad_session` 的形状）**
 1. `graph.rs` 加 `session_plan(session_id) -> Option<PlanDAG>`（过滤 `status != "obsolete"`），
    复用已有的 `task_to_plan`（`graph.rs:961`）。**不新增表、不加 v50 列**——每步状态本来就在图里增量落盘。
@@ -1801,6 +1817,7 @@ Rust 侧本小步未改动（`cargo test --lib` 338 零告警）。
 | 2 | 运行中插话**不允许打断当前这一步**，只排队到步边界 | T5-b（接线时按此实现，不改安全点） | 判据改回只需动 `InjectHook` 消费点 |
 | 3 | P3 的 `ToolContext.run_id` **改名 `round_id` 算本期**，与 T5 一并做 | **T5-b 或 T5-c 开工时先做**（纯改名，编译器揪出全部用法；本批 T5-a 没碰，避免与 T8 抢文件） | 改名可逆 |
 | 4 | 两套收割器纪律**一并统一** | **仍未做**，记在这里不冒充完成：`sweep_orphan_rounds`（`round_compactor.rs:340`）至今不看归属就无条件盖 `end_time`，而 `agent_run` 收割看 `owner_pid`。轮次表没有归属列，"统一"要先决定用什么判归属（加列 = 迁移）⇒ 归 T5-c/T8 一并定 | 需加列或改判据，属可逆但要先定形状 |
+| 5 | **（T5-b 施工时新增，QBot 已按实况采纳）插话跨步骤持续生效**：只接安全点钩子的那一版，插话随它落进的那个步骤一起结束，后续步骤不认它（真机实测：让把 `two.txt` 改成 `GUIDED-9527`，步骤 2 照原计划写了 `TWO`）。采纳做法 = 当场走 `InjectHook`，同时把这句话带进**之后每一步**的 user 消息（新增 `CarriedGuidance` 钩子 + 信箱 `carried` 列表，上限 20 条，换 run 清空） | T5-b（已实现） | 可逆：去掉 carried 拼块即回到"只影响当前步骤"；不改 system 前缀，T4-a 的缓存判据不受影响 |
 
 原四条待拍的倾向与理由（保留，别当已消失的讨论）：
 1. **续跑算不算"新的一次运行"**？我倾向**新 run_id + `agent_run` 加一列 `resumed_from`**：
@@ -1918,6 +1935,133 @@ E.2 第 2 步写"收割器保持不动"。实际做不到"不动"：收割 SQL �
 4. **续跑本身没做**（那是 T5-c），本批只保证"续跑要的材料不再缺席"。
 
 ---
+
+## T5-b 落地实况（2026-12-04 02:00–03:10，运行中追加引导）
+
+> 施工面按附录 E.2 的 T5-b 五步做，行号基准 = 提交 `3a0d660`。
+> 本节只记实测到的东西：改在哪、判据怎么跑、输出是什么、机检在哪、射程到哪。
+> 与本节有关的**两条施工图更正**已写进 E.2 末尾（第 1 步缺"跨步骤"这一半、第 5 步成因不成立），
+> 那里是因、这里是果，两处不再互相矛盾。
+
+### 改了什么（一个信箱 + 一条命令 + 两个入口 + 一处落点修正）
+
+1. **信箱**（新文件 `src-tauri/src/agent/engine/guidance.rs`，约 470 行含 10 项单测）：
+   `GuidanceMailbox` 是"一次运行一个箱"，形状照小分队 `squad_orchestrator.rs` 的 S2 §4.11 段搬，
+   归属键从 `(session, target)` 换成 run（单 Agent 没有多目标）。三段状态词
+   `inject_status`（queued/delivered/dropped）与两段来源词 `inject_source`（ui/mcp）都只在这一个模块里定义。
+   两步式 `claim`（校验 + 限流 + 生成 id）/ `commit`（让消费者可见）是为了让**审计行先落库**——
+   反过来的话写库失败会出现"模型吃过这句话、库里却没有它"。
+2. **接线**（`runtime.rs`）：`AgentTaskState` 加 `guidance` 字段；`run_task` 开头把信箱绑到
+   `events::current_run_id()`（**真** run_id，与台账同源；不用 `cfg.round_id`，那正是 P3 的名实错位现场），
+   原先硬传的 `None` 换成排空信箱的 `InjectHook` 闭包；消费点仍是 `pipeline.rs` 那段
+   "绝不撕裂工具调用"的安全点，**没有新造机制**。收尾挂 `GuidanceFlushGuard`（Drop 覆盖
+   正常返回 / 七条提前 return / panic / 预算 abort 四类出口，逐条出口手写必然漏）。
+3. **跨步骤持续生效**（E.2 第 1 步缺的那一半，真机逼出来的）：新增 `CarriedGuidance` 钩子
+   （`pipeline.rs` 与 `InjectHook` 成对）+ 信箱 `carried` 列表（上限 20 条、换 run 清空），
+   在 `run_subtask` 拼 user 消息时带上。拼在 user 段而不是 system 段——T4-a 的
+   "跨步骤前缀逐字节不变"判据因此不受影响。squad 调用点传 `None`（E.3「不动小分队」）。
+4. **两个入口共用一条实现**：`commands::submit_run_guidance`（Tauri，`source=ui`）与
+   MCP `agent_submit_guidance`（`source=mcp`）都走 `commands::enqueue_run_guidance`。
+   🔴 按值守硬约束：**不复用 `resolve_subtask`**——那条开头就是 `if !task.recovery.is_blocked()`，
+   运行中没有受阻步骤时必然早退（P10）。新命令只看状态束存在且信箱已绑定。
+5. **审计表 v50**（`src/assets/sql/init.sql` + `updater.sql`，`SCHEMA_VERSION` 49→50）：
+   新表 `agent_run_inject`（id/run_id/agent_id/session_id/source/content/status/created_at/delivered_at）。
+   刻意**不加外键**：本库从未 `PRAGMA foreign_keys`，写了只是装饰；而台账行因建档失败缺席时
+   （`run.rs` 的口径是只 warn 不打断运行）插话记录仍必须写得进去。
+   `status`/`source` 无默认值——省略必须报错，不许兜成一个像"已送达"的值。
+6. **事件面**（`events.rs`）：新增一条 `agent-run-guidance`（带 `status` 字段），
+   不拆成三个事件名——小分队那三条是历史成因，这里状态词汇已经收在 `inject_status` 一处。
+   事件同时进 per-run 轨迹桶，外部驱动经 `agent_get_run_trace` 能核对"这句投没投"。
+7. **接管指示的落点修正**（E.2 第 5 步，按实况重写）：`tool_round.rs` 里
+   `takeover_guidance` 从"每条工具调用执行完当场插一条 user 消息"改成
+   "整轮 tool 结果齐了之后统一插，且按内容去重"，并复用信箱那份文案
+   （`format_guidance_user_msg`），不再有两套用户补充指示的措辞。
+
+### 真机判据怎么跑的（dev 实例 `com.workduo.dev`，非模拟）
+
+驱动脚本 `.workspace/.sys_tool/workduo-mcp/scripts/run_guidance_probe.mjs`（本批新增，可重放）：
+`ab` 跑对照组与实验组，`late` 跑"长命令中插话 + 取消 + 补发"，`report` 只读库重打印。
+
+**靶子形状是有意的**（第一版不是这样，判据落空了）：
+第 1 步是一条 30 秒的命令（给出确凿的"正在干活"窗口），第 2 步才写被判的文件；
+插话落在第 1 步期间，判据看的是**第 2 步**有没有照做——只有"跨步骤持续生效"接上才会不同。
+第一版用"两个写文件步骤"当靶子，触发条件又读进程级日志，实测把插话落在了已经写完的那一步，
+`two.txt` 两次都是 `TWO`，判据落空（这正是 E.2 第 1 步缺那一半的表现，不是脚本没跑对）。
+
+判据①②（同一 Agent、同一提示词，只差一句插话；`ab` → `report`）：
+
+```
+| 判据 | 期望 | 实到 | 结论 |
+| --- | --- | --- | --- |
+| ① A/B：只有插话那次回复里出现插话暗号 | 对照不含 / 实验含 | 对照 不含 / 实验 含 | ✅ |
+| ① 审计行数不同（插话那次才有） | 对照 0 行 / 实验 1 行 delivered | 0 行 / 1 行（delivered） | ✅ |
+| ① 投递来源与正文 | source=mcp、content 含插话原文 | mcp / 停下听一句补充：第 1 步的命令让它跑完没关… | ✅ |
+| ② 注入落在安全点 | 夹在 tool_finished 之后、下一次 tool_started 之前 | 第 10/62 个事件，前一个是 tool_finished | ✅ |
+| ② 排队不是当场打断 | delivered_at 晚于发送时刻 | 晚 6.149s | ✅ |
+| ② 事件落进本 run 的 trace（F014 回归） | agent-run-guidance 且 payload.runId=本 run | 1 条，runId=run-1796324233240-1 | ✅ |
+```
+
+- **A/B 的暗号是 `收到运行中补充指示`**：这句只存在于插话文本里，不在任务提示词里。
+  对照组回复不含、实验组回复原样带出 ⇒ 这是"那句话确实进了模型上下文"的**可判别**证据
+  （实验 `run-1796324233240-1` / 对照 `run-1796324120853-0`）。
+- **"落在安全点"取事件序列位置**，不取时长阈值。第一版写的是"那条 30 秒命令跑满 ≥25 秒"，
+  实测模型换了七种写法都没让 `Start-Sleep` 睡够（最长一次 30133ms 出现在**对照组**）——
+  阈值判据红的是靶子而不是机制，所以换成不依赖模型配合的位置判据。
+- **观察项（不是判据，交给 §9 的 T6）**：实验组 `two.txt` 仍是 `TWO`——模型点名"收到运行中补充指示"
+  却没照那句改文件（之后还又写了一次 `two.txt`）。即**投递链路成立、遵从度不稳**。
+
+判据③④（`late`，一条 120 秒命令跑到一半时插话再取消，run `run-1796324428352-2`）：
+
+```
+| 判据 | 期望 | 实到 | 结论 |
+| --- | --- | --- | --- |
+| ③ 没赶上安全点的话落 dropped | 1 条 dropped、delivered_at 为 NULL | 1 行（dropped 1 / delivered 0） | ✅ |
+| ③ 那句确实没投出去 | 第 2 步的产物不应存在 | nap.txt 不存在 | ✅ |
+| ④ 2 秒内第二条被限流 | 报错且不落表 | 被拒"请 1996ms 后再发"，表里仍只有 1 行 | ✅ |
+| ③ 运行结束后再插被拒 | 报错，不许投给下一次运行 | 被拒"智能体…当前没有运行中的任务（状态束已随上次任务回收）" | ✅ |
+```
+
+这一组同时证明了两件只有真机能证的事：**收尾守卫在取消路径上确实跑了**
+（不是单测里假想的 Drop），以及**信箱随 `RunningGuard` 一起回收**——
+运行结束后再发不会悄悄投给下一次运行（那正是 §2.1 说的"静默从空转录续跑"的同族错法）。
+
+### 机检在哪（防复发，不是防这一次）
+
+| 机检 | 位置 | 挡的是什么 |
+|---|---|---|
+| `unbound_mailbox_rejects_everything` | `guidance.rs` 单测 | 未绑定运行就收话（会把上一轮的插话投给下一轮——"静默从错上下文续跑"的小一号版本） |
+| `validates_length_and_blankness_separately` / `source_vocabulary_has_no_unused_value` | 同上 | 拒绝原因糊成一个（文案改了判据就跟着变）、来源词表列出没有写方的取值 |
+| `rate_limit_is_per_run_and_rejects_do_not_consume_slot` | 同上 | 被拒的那次占掉限流窗口（用户白说一句）；12_000 那个取样点专门为"挪锚"这种错法设计了不同答案 |
+| `drain_is_fifo_and_consuming_clears` / `begin_returns_leftovers_instead_of_dropping_them_silently` | 同上 | 同一句投两次；残留被静默清掉导致审计行永远停在 queued |
+| `carried_guidance_survives_the_drain_that_delivered_it` / `carried_is_capped_keeping_the_newest` | 同上 | 排空时把"后续步骤还要带着"那份一起清掉（就是真机落空的那条）；carried 无限增长挤占 prompt |
+| `audit_row_goes_queued_then_delivered` / `dropped_is_only_for_notes_never_reaching_the_model` | 同上（吃真实 `init.sql`） | 已 delivered 的行被收尾改成 dropped（抹掉"模型吃过这句话"）；没赶上的话留成 queued 冒充待投 |
+| `guidance_never_feeds_the_gate` | 同上（扫 `guidance.rs` + `tool_round.rs`） | 有人把插话内容重新变成门禁输入（T1 刚拆掉的那类耦合换个入口回来） |
+| `user_guidance_is_appended_only_after_the_tool_call_loop` | `tool_round.rs` 单测 | 又有人把用户的话插回 `assistant(tool_calls)` 与其 tool 结果之间；或另开第二处 user 注入通道 |
+| `identical_takeover_notes_collapse_but_distinct_ones_do_not` | 同上 | 接管指示同轮重复注入；以及"顺手把所有插话都去重"把不同两句并成一句 |
+| `guidance_settles_reenter_the_run_scope` | `runtime.rs` 单测（按行扫） | 后台回写没重注 run 作用域 → 事件落进空 run 桶、`agent_get_run_trace` 查不到（`tokio::spawn` 不继承 task_local，是 F014 记过的老坑，本批自己又踩了一次） |
+| `carried_guidance_is_wired_into_the_pipeline` | 同上 | 只接了当场注入、忘了接后续步骤 |
+| `last_tool_reads_the_serialized_tool_step` | `mcp_server.rs` 单测（拿真实序列化载荷） | 观测面键名与 serde 形状错位（`lastTool` 恒空那类）——手写的 JSON 夹具挡不住，必须用真 `ToolStep` |
+| v50 段（5 条） | `src/assets/sql/ddl-contract.test.ts` | 列名漂移、两路（init/updater）不同形、`status`/`source` 有默认值、`delivered_at` 被提前盖上、id 撞号 |
+| `插话状态词表（三处同源）` 4 条 | `src/pages/agent-studio/chat/guidance.test.ts` | Rust 加一档而界面标签漏配；三档共用一句标签；把排队说成"立即生效" |
+| `前端接线` / `后端接线` 各 4 条 | 同上 | 运行中发送又变回吞掉（P9）；插话气泡追加到末尾打断 live 气泡；两个入口分叉成两套实现；插话入口又去看 `is_blocked()`（P10） |
+| ③ 机制名新增 3 条 + ① 前缀分布新增比对 | `.workspace/.sys_tool/workduo-mcp/scripts/mcp-contract-check.mjs` | 契约文本不再说得出插话（驱动方不知道能用）；SKILL.md 写死的工具数与前缀分布腐烂（本轮实测就已落后一个） |
+
+### 射程到哪 / 没做的（诚实计数）
+
+1. **插话不回改已执行完的那一步**：它影响"接下来的工具轮与后续步骤"，不改已经落盘的产物。
+   界面与工具描述都按这个说法写，不让人以为能撤销上一步。
+2. **简单对话路径（SIMPLE_CHAT）没有安全点**：那条路径不走流水线，插话会一路留在信箱里，
+   收尾时标成 `dropped`。行为是确定的（库里读得到"没生效"），但界面上目前只有一句"未生效"，
+   没有解释"因为这轮没跑步骤"。要不要在终态提示里点名，归 T5-c 一起看。
+3. **接管指示仍不进 `agent_run_inject`**：它走工具轮内联注入（同一份文案、同一个边界位置），
+   表里的 `source` 只有 `ui` / `mcp` 两个值——都是真的有写方的。不列 `takeover` 这个没人写的取值。
+4. **页面重载后插话气泡不回填**：那句话是内存里的 user 气泡，轮次正文不含它；事实在
+   `agent_run_inject` 表里。要在运行记录/对话里回显历史插话，得读这张表（未做，属界面后续项）。
+5. **没做 UI 真机点验**：本批前端由源码形状测试钉住（状态词同源、运行中发送接线、按钮与文案），
+   没有走 WebView2 CDP 真点一次"运行中敲一句回车"。补法记在下一次开工清单里。
+6. **小分队那套没动**（E.3）：只在它的 `run_pipeline` 调用点补了一个 `None` 实参，
+   行为、信箱、审计表全部原样。
+
 
 
 > 🔴 **取证声明**：这四项本会话**一行源码都没读过**。每条的第一个子项都是取证，不是实现。
