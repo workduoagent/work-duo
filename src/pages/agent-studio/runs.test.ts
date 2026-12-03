@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   CHANGE_OP_LABELS,
+  COST_CHECK_LABELS,
   ENDED_REASON_LABELS,
   PIN_KIND_LABELS,
   STATUS_META,
@@ -101,6 +102,7 @@ describe('运行记录的路由归属', () => {
  * 页面才显示出一个裸码——而那正是用户判断「这块能不能撤」要读的那两个字。
  */
 describe('逐块改动台账的展示口径', () => {
+  const hereDir = dirname(fileURLToPath(import.meta.url))
   it('每个文件变更类工具的 op 都有中文标签（清单取自 Rust 源，不靠手抄）', () => {
     const here = dirname(fileURLToPath(import.meta.url))
     const engineDir = join(here, '../../../src-tauri/src/agent/engine')
@@ -187,5 +189,27 @@ describe('逐块改动台账的展示口径', () => {
     expect(rustKeys('ChangePayload').sort(), 'Rust serde 输出的键与 TS ChangePayload 不一致').toEqual(
       tsKeys('ChangePayload').sort(),
     )
+  })
+
+  /**
+   * 对账判据不成立时，界面要说的是人话而不是 `usageWithinLedger` 这种字段名。
+   * 键集从 `run-cost.ts` 的 `checks` 声明里抠，不手抄：那边加一条判据、这边漏配标签，
+   * 失败信息就退化成用户读不懂的代号；反过来标签表留着已删的判据也一样是骗人
+   * （`tokenUpdateMatchesUsage` 就是这轮被删掉的那条——它会在正常被取消的运行上报假红）。
+   */
+  it('每条对账判据都有人读名字（键集取自 run-cost.ts，双向比对）', () => {
+    const src = readFileSync(
+      join(hereDir, '../../core/mapper/run-cost.ts'),
+      'utf8',
+    )
+    const block = /checks: \{([\s\S]*?)\n {2}\}/.exec(src)?.[1] ?? ''
+    const keys = [...block.matchAll(/^\s{4}(\w+)\??:/gm)].map((m) => m[1])
+    expect(keys.length, '没能从 run-cost.ts 抠出 checks 的键').toBeGreaterThanOrEqual(3)
+    for (const k of keys) {
+      expect(COST_CHECK_LABELS[k], `判据 ${k} 缺人读名字`).toBeTruthy()
+    }
+    for (const k of Object.keys(COST_CHECK_LABELS)) {
+      expect(keys, `标签表还挂着已不存在的判据 ${k}`).toContain(k)
+    }
   })
 })

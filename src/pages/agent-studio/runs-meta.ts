@@ -108,3 +108,19 @@ export function snapshotBytes(n: number | undefined): string {
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`
   return `${(n / 1024 / 1024).toFixed(1)} MB`
 }
+
+/**
+ * 成本归因三条对账判据的人读名字（`run-cost.ts` 的 `checks` 键）。
+ *
+ * 判据不成立时界面要说出**是哪一条**没过、以及它没过意味着什么——
+ * 直接甩 `usageWithinLedger` 这种字段名等于把排错成本推给用户。
+ * 键集与 Rust/TS 两侧的 checks 由 `runs.test.ts` 从源码抠出来对账，不靠手抄。
+ */
+export const COST_CHECK_LABELS: Record<string, string> = {
+  usageWithinLedger:
+    '逐次用量事件之和没有超过台账记账（超了就是把同一笔数了两遍，或台账根本没更新）',
+  ledgerMatchesTaskDone:
+    '台账记账与终态事件报的总数一致（两个独立写入点，不一致说明有一边在说谎）',
+  wallWithinRun:
+    '各步骤墙钟合计没有超过整轮耗时（超了说明步骤区间被算重了）',
+}

@@ -510,6 +510,77 @@
     min-width: 0;
   }
 
+  /* ---------- T3-c 成本与耗时归因 ---------- */
+
+  &__cost {
+    margin: 0 0 6px;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  &__cost-row {
+    display: grid;
+    grid-template-columns: 74px 1fr auto;
+    align-items: baseline;
+    gap: 10px;
+    padding: 4px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--color-background-subtle);
+    font-size: 11px;
+
+    /* 步骤之外的两桶不是"某一步"，视觉上退一档，别让人误读成最后一步很便宜 */
+    &.is-muted {
+      background: transparent;
+      border: 1px dashed var(--color-border);
+    }
+  }
+
+  &__cost-step {
+    color: var(--color-foreground-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  &__cost-title {
+    min-width: 0;
+    color: var(--color-foreground-intense);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  &__cost-nums {
+    flex-shrink: 0;
+    color: var(--color-foreground-muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  &__cost-sum {
+    margin: 0;
+    font-size: 11px;
+    line-height: 1.6;
+    color: var(--color-foreground-muted);
+
+    /* 对账不过是要挡在眼前的，不是灰字附注 */
+    &.is-failed {
+      padding: 6px 8px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--color-danger);
+      background: var(--color-danger-bg);
+      color: var(--color-foreground-intense);
+    }
+  }
+
+  &__cost-note {
+    margin: 4px 0 0;
+    font-size: 11px;
+    line-height: 1.6;
+    color: var(--color-foreground-muted);
+  }
+
   &__change-confirm {
     display: flex;
     flex-direction: column;

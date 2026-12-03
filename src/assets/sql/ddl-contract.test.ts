@@ -578,7 +578,9 @@ describe('mapper SQL 的列名必须存在于真实 DDL', () => {
   const staticSqlIn = (src: string): { sql: string; dynamic: boolean }[] =>
     [...src.matchAll(/`([\s\S]*?)`/g)]
       .map((m) => m[1])
-      .filter((b) => /\b(SELECT|INSERT|UPDATE|DELETE)\b/i.test(b))
+      // 必须**以**语句动词开头，而不是「包含」——第一版用「包含」，结果把另一个文件里的
+      // 事件名 'agent-token-update'（含 UPDATE）当成 SQL 拿去编译，机检自己造了个假红。
+      .filter((b) => /^\s*(SELECT|INSERT|UPDATE|DELETE|WITH)\b/i.test(b))
       .map((sql) => ({ sql, dynamic: sql.includes('${') }))
 
   it('全部静态 mapper SQL 能在 init.sql 建出的库上编译', () => {

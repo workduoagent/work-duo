@@ -16,7 +16,7 @@ import { useNavigate } from 'react-router-dom'
 import { listen } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
 import { useNotify } from '@/components/ui/notify'
-import { CircleStop, RefreshCw, Rows3, Sparkles, Wrench, FileText, Radio, ScrollText, Activity, RotateCcw, FileDiff } from 'lucide-react'
+import { CircleStop, RefreshCw, Rows3, Sparkles, Wrench, FileText, Radio, ScrollText, Activity, RotateCcw, FileDiff, Gauge } from 'lucide-react'
 import { Button, Tag, Drawer, Descriptions, ListState, Modal, Segmented, Select } from '@/components/ui'
 import { MarkdownRenderer } from '@/components/markdown/MarkdownRenderer'
 import {
@@ -28,6 +28,7 @@ import {
 } from '@/core/mapper/agent-run-trace-mapper'
 import { getDefinitionRevision, listAgents } from '@/core/mapper/agent-mapper'
 import { listRunHealth, type RunHealthCheck } from '@/core/mapper/agent-health-mapper'
+import { getRunCost, type RunCost } from '@/core/mapper/run-cost'
 import {
   groupChangesByFile,
   hunkLineText,
@@ -41,6 +42,7 @@ import { isTauri } from '@/core/config'
 import { formatDateTime, formatDuration, formatRelativeTime } from '@/utils/format'
 import {
   CHANGE_OP_LABELS,
+  COST_CHECK_LABELS,
   PIN_KIND_LABELS,
   STATUS_META,
   STATUS_ORDER,
@@ -85,6 +87,11 @@ export default function RunRecordsPage() {
    * zip 解压 / 下载存盘 / 沙箱脚本 / 插件写入都不落这张表（见下方覆盖面文案）。
    */
   const [changes, setChanges] = useState<RunChange[]>([])
+  /**
+   * T3-c 成本归因。`null` = 这次运行没有归档轨迹（卡住/被杀的运行压根没有 trace 行），
+   * 这时候要说"无法逐步归因"，不能显示一张全 0 的表——那会被读成"这次没花钱"。
+   */
+  const [cost, setCost] = useState<RunCost | null>(null)
   /**
    * 撤销一块 / 恢复整个文件的二次确认。
    * 被拒的原因要留在框里而不是闪一条 toast：拦住的是「这个文件后面还有 3 处改动」
@@ -170,6 +177,7 @@ export default function RunRecordsPage() {
     getRunAssetPins(run.runId).then(setPins).catch(() => setPins([]))
     listRunHealth(run.runId).then(setHealth).catch(() => setHealth([]))
     listRunChanges(run.runId).then(setChanges).catch(() => setChanges([]))
+    getRunCost(run.runId).then(setCost).catch(() => setCost(null))
     setChangeAction(null)
     setChangeError(null)
   }, [])
@@ -182,6 +190,7 @@ export default function RunRecordsPage() {
     setDetail(null)
     setHealth([])
     setChanges([])
+    setCost(null)
     setChangeAction(null)
     setChangeError(null)
     setDefinition(null)
@@ -607,6 +616,105 @@ export default function RunRecordsPage() {
               <p className="runs__changes-scope">
                 这次运行没有整盘快照，所以只能逐块撤销，做不到「把某个文件整个退回运行前」。
               </p>
+            )}
+
+            {/*
+              T3-c 成本与耗时归因：把"这轮 1.2 万 token 是谁花的"从猜变成读。
+              数据全在 agent_run_trace.events_json 里，只是没人算——这一区不加任何写路径。
+              没有归档轨迹的运行（卡住/被杀）压根没有 trace 行，所以这里说"无法逐步归因"，
+              而不是摆一张全 0 的表——那会被读成"这次运行没花钱"。
+            */}
+            <h4 className="runs__detail-sub">
+              <Gauge size={14} />
+              成本与耗时归因
+            </h4>
+            {cost === null ? (
+              <p className="runs__detail-empty">
+                {detail.tracePersisted
+                  ? '轨迹已归档但读不出事件，无法逐步归因。'
+                  : '这次运行没有归档轨迹（进程在终态前就没了），无法逐步归因；整轮总数仍见上面的 token 行。'}
+              </p>
+            ) : (
+              <>
+                <ul className="runs__cost">
+                  {cost.steps.map((s) => (
+                    <li key={s.step} className="runs__cost-row">
+                      <span className="runs__cost-step">
+                        步骤 {s.step}
+                        {s.total ? `/${s.total}` : ''}
+                      </span>
+                      <span className="runs__cost-title" title={s.title}>
+                        {s.title ?? '（事件里没带步骤名）'}
+                      </span>
+                      <span className="runs__cost-nums">
+                        输入 {s.promptTokens.toLocaleString()} / 输出 {s.completionTokens.toLocaleString()}
+                        {s.wallMs === undefined
+                          ? ' · 耗时未闭合'
+                          : ` · 墙钟 ${formatDuration(s.wallMs)}`}
+                        {s.toolMs > 0 ? ` · 工具 ${formatDuration(s.toolMs)}` : ''}
+                        {s.toolUnexecuted > 0 ? ` · ${s.toolUnexecuted} 次未执行` : ''}
+                      </span>
+                    </li>
+                  ))}
+                  {cost.outside.promptTokens > 0 && (
+                    <li className="runs__cost-row is-muted">
+                      <span className="runs__cost-step">—</span>
+                      <span className="runs__cost-title">步骤之外（间隙直答，或未走计划的会话）</span>
+                      <span className="runs__cost-nums">
+                        输入 {cost.outside.promptTokens.toLocaleString()} / 输出{' '}
+                        {cost.outside.completionTokens.toLocaleString()}
+                      </span>
+                    </li>
+                  )}
+                  {/*
+                    第三桶是"记账减去所有逐次用量事件"。它不是凑数：引擎的规划与意图分类
+                    调用**根本不发 agent-llm-usage 事件**，实测一笔 1 步任务里它占 ~2900 token
+                    （整轮的 23%）。把它藏进步骤里，"哪一步最贵"这个答案就整体跑偏。
+                  */}
+                  {cost.unrecordedPromptTokens !== 0 && (
+                    <li className="runs__cost-row is-muted">
+                      <span className="runs__cost-step">—</span>
+                      <span className="runs__cost-title">
+                        规划与意图（引擎不给这些调用发逐次用量事件）
+                      </span>
+                      <span className="runs__cost-nums">
+                        输入 {cost.unrecordedPromptTokens.toLocaleString()} / 输出{' '}
+                        {cost.unrecordedCompletionTokens.toLocaleString()}
+                      </span>
+                    </li>
+                  )}
+                  {cost.steps.length === 0 && cost.outside.llmCalls === 0 && (
+                    <li className="runs__cost-row is-muted">
+                      <span className="runs__cost-step">—</span>
+                      <span className="runs__cost-title">
+                        整轮只有一次调用，且它没发逐次用量事件（多半是规划阶段就停了）
+                      </span>
+                      <span className="runs__cost-nums">
+                        输入 {cost.totalPromptTokens.toLocaleString()}
+                      </span>
+                    </li>
+                  )}
+                </ul>
+                {/*
+                  对账行说的是三条**互相独立**的判据，不是一句恒等式。
+                  第一版这里写的是"三桶相加=记账"，可第三桶本来就是减法来的——
+                  那等式永远成立，写出来等于给自己发了个假通行证（已删）。
+                */}
+                <p className={`runs__cost-sum${cost.reconciles ? '' : ' is-failed'}`}>
+                  {cost.reconciles
+                    ? `对账三条全过：逐次用量合计 ≤ 记账 ✓；终态事件报的总数与记账一致${cost.checks.ledgerMatchesTaskDone === undefined ? '（这轮没走到终态事件，无从比对）' : ' ✓'}；步骤墙钟合计 ${formatDuration(cost.stepsWallMs)} 不超过整轮 ${formatDuration(detail.wallMs)} ✓`
+                    : `对账不成立：${Object.entries(cost.checks)
+                        .filter(([, v]) => v === false)
+                        .map(([k]) => COST_CHECK_LABELS[k] ?? k)
+                        .join('；')}——说明事件流里有这套口径没建模的东西，别把差额凑进某一步。`}
+                </p>
+                {cost.unrecordedPromptTokens > 0 && (
+                  <p className="runs__cost-note">
+                    记账比逐次用量事件多 {cost.unrecordedPromptTokens.toLocaleString()} token：
+                    那是规划与意图分类阶段的调用，引擎不给它们发逐次用量事件，只能由减法得出。
+                  </p>
+                )}
+              </>
             )}
 
             <div className="runs__detail-actions">
