@@ -229,6 +229,7 @@ pub(crate) async fn call_llm(
         body["tools"] = json!(tools);
         body["tool_choice"] = json!("auto");
     }
+    attach_cache_key(&mut body, cfg, messages, tools, "非流式");
 
     // 兼容多后端网关（如 gmi-serving）：部分网关的 OpenAI Chat 模型要求
     // `reasoning` 为字典而非布尔。用户在前端把 reasoning 配成 true/false 时，
@@ -435,6 +436,66 @@ pub(crate) struct StreamOutcome {
     pub(crate) cached_tokens: Option<u64>,
 }
 
+/// 给请求打上缓存键，并把各段体量记进日志（T4-b）。两处调用点共用，免得流式与非流式各写一遍漂移。
+///
+/// ## 缓存键的依据
+///
+/// T4-c 真实规模实测：命中率 51.4%，而**未命中的形态是"整段 0"而不是"命中一半"**；
+/// 同时逐字相同的规划调用跨运行能命中 95%。⇒ 失败更像"请求被分到不同上游 worker"，
+/// 不是我们的 prompt 有抖动。OpenAI 兼容协议里的 `prompt_cache_key` 正是给网关做亲和
+/// 分流的钩子；聚合网关不支持就是多一个被忽略的字段，代价是一个字段。
+///
+/// ## 键的粒度选 agent_id，而且刻意不含 session / workspace
+///
+/// 同一角色的 system 段与 tools 数组从 T4-a 起跨运行逐字相同，按角色聚组才能让复用发生在
+/// **运行之间**；带上 session 就把同一角色的多次运行拆成不同键，正好丢掉想要的那部分复用。
+///
+/// ## 体量日志是 T4-b 的对照组
+///
+/// 只看命中率涨没涨，分不清"缓存键生效"与"基线里本来就有每步都在变的段"。
+/// 把 system / tools / messages 各段字符数记下来，才有一条独立旁证——
+/// 这也是 T4-c 那轮唯一没做完的拆解（当时只能断定 A 的上限 4.9%，断不了基线由什么组成）。
+fn attach_cache_key(
+    body: &mut Value,
+    cfg: &AgentRuntimeConfig,
+    messages: &[Value],
+    tools: &[Value],
+    via: &str,
+) {
+    fn content_chars(m: &Value) -> usize {
+        // content 可能是字符串，也可能是多模态数组——数组按序列化长度算，
+        // 这里要的是体量占比，不是精确 token。
+        match m.get("content") {
+            Some(Value::String(s)) => s.chars().count(),
+            Some(v) => v.to_string().chars().count(),
+            None => 0,
+        }
+    }
+    body["prompt_cache_key"] = json!(format!("workduo:{}", cfg.agent_id));
+    let system_chars: usize = messages
+        .iter()
+        .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
+        .map(content_chars)
+        .sum();
+    let messages_chars: usize = messages.iter().map(content_chars).sum();
+    let tools_chars = serde_json::to_string(tools).map(|s| s.chars().count()).unwrap_or(0);
+    tracing::info!(
+        "[agent] llm 请求体量[{}] system={}字符 全部消息={}字符 tools={}字符({}个) 缓存键={}",
+        via,
+        system_chars,
+        messages_chars,
+        tools_chars,
+        tools.len(),
+        // 从 body 里读回来，而不是照 agent_id 现拼。
+        // 现拼的那版在缓存键被注释掉的对照期间照样打印 `缓存键=workduo:xxx`——
+        // 仪器报假状态时，靠它下的整条结论作废（这次真的差点把"没发出去"读成"发出去了"）。
+        body
+            .get("prompt_cache_key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("(未设置)")
+    );
+}
+
 /// 共享 HTTP 客户端（T4-a）。
 ///
 /// 旧实现在**每次** LLM 调用里 `Client::builder().build()` 一个新客户端，两处
@@ -594,6 +655,7 @@ async fn call_llm_stream_once(
         body["tools"] = json!(tools);
         body["tool_choice"] = json!("auto");
     }
+    attach_cache_key(&mut body, cfg, messages, tools, "流式");
 
     // reasoning 归一化（同 call_llm）
     if let Some(obj) = body.as_object_mut() {
@@ -1039,6 +1101,28 @@ pub(crate) fn extract_llm_content(resp: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// T4-b：缓存键必须是 agent 粒度，且**不能**含 session/workspace。
+    /// 带上 session 就把同一角色的多次运行拆成不同键，正好丢掉跨运行复用——
+    /// 而跨运行复用是 T4-c 唯一实测到的高命中场景（规划调用 95%）。
+    #[test]
+    fn cache_key_is_agent_scoped_and_carries_no_session() {
+        let mut cfg = AgentRuntimeConfig::default();
+        cfg.agent_id = "agt-42".into();
+        cfg.workspace = Some("E:/ws".into());
+        cfg.session_id = Some("sess-7".into());
+        let messages = vec![
+            json!({"role": "system", "content": "人设与规矩"}),
+            json!({"role": "user", "content": "任务"}),
+        ];
+        let tools = vec![json!({"type": "function"})];
+        let mut body = json!({"model": "m", "messages": messages, "stream": true});
+        attach_cache_key(&mut body, &cfg, &messages, &tools, "测试");
+        assert_eq!(body["prompt_cache_key"], json!("workduo:agt-42"));
+        let key = body["prompt_cache_key"].as_str().unwrap().to_string();
+        assert!(!key.contains("sess-7"), "键里混进 session 就没法跨运行复用：{key}");
+        assert!(!key.contains("E:/ws"), "键里混进 workspace 同理：{key}");
+    }
 
 
     /// P0-4 洞一：race_cancel 三态——None 直通 / Some 未取消放行 / Some 已取消短路。
