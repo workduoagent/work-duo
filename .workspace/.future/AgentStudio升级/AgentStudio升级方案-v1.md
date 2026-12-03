@@ -1691,3 +1691,110 @@ Rust 侧本小步未改动（`cargo test --lib` 338 零告警）。
 
 `cargo test --lib` **339**（+1：缓存键必须 agent 粒度且不含 session/workspace）零告警。
 本小步无前端改动。
+
+## 附录 E：T5「运行中追加引导 + 断点续跑」施工图（按实况重估；行号基准 = 提交 `f90cb64`）
+
+> **先读这三句**：
+> ① 续跑要的材料**大部分已经存在**，但分散在三个地方（图 JSONL / 轮次表 / 事件流），
+> 而且**没有任何入口把它们接起来**——所以 T5 是"接线"的活，不是"造机制"的活。
+> ② 小分队侧已经有一套**完整的跨进程续跑**（`squad_orchestrator.rs:2466 resume_squad_session`），
+> 单 Agent 没有对应物。**移植它，不要发明第三套方案。**
+> ③ 原估 2 人日**偏乐观**：真正的开销不在续跑本身，而在三个前置缺陷
+> （park 状态不可见、取消路径丢上下文、`run_id` 一名两义）。这三条不修，
+> 做出来的"续跑"会**静默地从空上下文接着跑**——那是比不能续跑更坏的结果。
+
+### E.0 已经存在、别重造的东西（逐条回源码核实过）
+
+| 已有 | 位置 | 现状 |
+|---|---|---|
+| 每步状态**增量**落盘 | `graph.rs:273 set_task_status` → `graph.rs:293 persist_node`（JSONL 追加，后写覆盖先写） | **在用**。节点上带 `status/step/taskId/dependsOn/successCriteria/guidance/retryCount/summary/failureReason/tokenInput/Output/startedAt/completedAt`（`graph.rs:924-941`） |
+| 单个节点 → `PlanSubTask` 的重建器 | `graph.rs:961 task_to_plan` | 存在且可用，但**没有**"把某会话的非 obsolete 节点收集成一个 PlanDAG"的函数 |
+| 运行中插话的安全点钩子 | `pipeline.rs:163 InjectHook` 类型 + `pipeline.rs:1338-1346` 消费点（注释明确"绝不撕裂工具调用"） | **机制完整、已实现**，但 `runtime.rs:584-585` 单 Agent 路径**硬写 `None`**，注释原话"单 Agent 路径无小分队插话信箱" |
+| 小分队插话信箱全套 | 注册 `squad_orchestrator.rs:2149`、校验限流 `:1168-1171`（≤2000 字、每目标 ≥2s）、审计落表 `:1366`→`agent_squad_inject`、渲染 `:1199`、消费即清 `:1152`、终态丢弃 `:631`/`:1246`、外部 HTTP 入口 `squad_api_server.rs:321`、MCP 工具 `squad_inject_to_task` | **完整系统，可直接照搬** |
+| 小分队跨进程续跑 | `squad_orchestrator.rs:2466`：拒绝重入活协程 `:2468-2474`、从 `contract_json` 恢复 `:2502-2513`、board 里 done 节点跳过 `:2520-2534`、重挂 cancel/pause/inject/budget `:2536-2547`、**重写 owner_pid 防再被收割** `:2556-2564`；配套 `sweep_stale_squad_sessions:2615` 故意收敛到 `failed` 让续跑合法 | **完整设计，就是 T5 该参照的样子** |
+| 接管时的补充指示 | `tool_round.rs:322` 声明、`:413/:547/:684` 三处捕获、`:864-869` 注入下一轮 user 消息 | 在用，但**只在有审批卡待决时**才拿得到 |
+| 步骤级引导通道 | `hitl/recovery.rs:32-34` 的 `Takeover/ChangeApproach` → 图节点 `guidance`（`pipeline.rs:613/774/801`）→ `TaskContext.guidance`（`graph.rs:661-664`）→ `run_subtask` 的 `guidance` 参数（`pipeline.rs:1096`） | 完整在用 |
+| 状态变化等待原语 | `commands.rs:725 wait_for_state_change`（签名比对 `:683`、终态判定 `:670`、reason 四态 `:738-770`）；MCP 侧 `agent_wait_for_state`（`mcp_server.rs:627`，注释明说故意复用同一函数避免第二套状态源） | **续跑驱动循环该用的就是它**，已存在 |
+| 中断识别 | `run.rs:479 sweep_orphan_runs_in`（按 `owner_pid` 判归属）+ `agent_run.status/ended_reason` 词表 | M0 已交付，"看得见"这半边是好的 |
+
+### E.1 必须说出来的洞（按"是否阻塞 T5"排序，全部核实过）
+
+**阻塞级——不修就不能声称"断点续跑"：**
+
+| # | 洞 | 证据 | 后果 |
+|---|---|---|---|
+| **P1** | **park 状态从不落库**：`status::AWAITING_DECISION` 声明了但**全仓没有产生方**（只有 `run.rs:63` 读它的 WHERE、`:546` 断言、`:940` 测试夹具） | 已核实 | "在等人点头 6 小时"和"第 3 步被杀"收敛成**同一个** `blocked/orphaned`，界面与续跑都无从区分该从哪儿接 |
+| **P2** | **取消路径丢消息上下文**：`runtime.rs:592-604` 的 `result.cancelled` 分支在回填 `raw_messages_json`（`:648-670`）**之前 `return`** | 已核实 | 被取消的运行没有上下文可恢复 ⇒ 续跑会**静默从空转录开始**，比不能续跑更坏 |
+| **P3** | **`run_id` 一名两义**：`ToolContext.run_id`（`tools.rs:91` 注释写"当前 run id"）在 `runtime.rs:299` 被赋成 `cfg.round_id`；`ApprovalRequest.run_id`（`tool_round.rs:509/642`）与 host 授权键（`:241`）同样替换。而 `agent_run` 台账和 `agent_run_change`（`change.rs:320` 用 `events::current_run_id()`）用的是**真 run_id** | 已核实 | 审批记录、授权键、改动台账**不共享 join key**。续跑若要"把当时那张审批卡重新显示出来"，现在拼不出来 |
+| **P4** | **没有任何服务端续跑入口**：MCP 工具清单里有 `squad_resume`，**没有 `agent_resume`**；`branch_from_step` 需要调用方手里已经有活计划（`commands.rs:1467/1470` 明说"后端不持运行期规划状态"），且它只**提议**不应用（`:1557`） | 已核实 | 关页面即不可达。"接着跑"目前只对 JS 内存里还留着计划的前端成立 |
+
+**非阻塞但会误导设计：**
+
+| # | 洞 | 说明 |
+|---|---|---|
+| P5 | `plan_to_graph` ** destructive**：`graph.rs:891-908` 第一件事是把同会话所有旧任务节点置 `obsolete` | 续跑若重新走一次规划，会把要恢复的那份计划本身销毁 |
+| P6 | `raw_messages_json` 名字过度承诺：复合路径存的是**合成的 3 条摘要**（`runtime.rs:651-666`：用户问题 + 伪造的"[任务规划…]" + 终答），不含任何 tool 调用/结果；而 `round_compactor.rs:6/:288` 的文档说它是"当前轮完整 ChatMessage 数组" | 照文档设计续跑的人，会建在空地上 |
+| P7 | `plan_steps`（`init.sql:475`）看着像计划正本，实际只有 `{step,title,status,summary}` 四字段，由浏览器收尾时写（`terminal-bridge.tsx:119-124`），**无 task_id / depends_on / description** | 反序列化成 `PlanDAG` 必然失败（`types.rs:312-315` 那四个字段没有 serde default） |
+| P8 | 待决卡片**结构上不可恢复**：`oneshot::Sender`（`approval.rs:40`）/ `Mutex<Option<…>>`（`recovery.rs:98-99`）都在内存；`ledger_status` 硬写 `pending: None`（`commands.rs:844-846`） | 重启后"当时那张卡"只能靠事件流反推，而事件流只在终态归档 |
+| P9 | UI 输入框在运行时**直接拒绝发送**：`useChatRun.ts:273` `if (!text || isRunning || !agent) return` | 即使钩子接上，也没有用户入口 |
+| P10 | MCP 侧的引导入口被 `is_blocked()` 早退挡死：`commands.rs:1176-1178`（恢复）、`:1218-1220`（计划）、`:1029+`（审批） | 不能靠复用 `resolve_subtask` 实现"现在插一句"，得新开命令 |
+| P11 | `sweep_orphan_rounds`（`round_compactor.rs:340`）**不看归属**，无条件给所有悬挂轮次盖 `end_time`；而同类的 `agent_run` 收割是看 `owner_pid` 的（`run.rs:485`） | 两套收割器纪律不一致 |
+| P12 | `run.rs:16` 注释指向不存在的 `src/core/mapper/run-mapper.ts`（真实读侧是 `agent-run-trace-mapper.ts`） | 文档漂移，顺手修 |
+
+### E.2 施工面（按提交切，每步独立过门禁）
+
+**T5-a park 状态可见 + 取消路径补上下文（≈1 人日，先做——它是"续跑"能不能被诚实说出口的前提）**
+1. `agent/run.rs` 加 `park(run_id)` / `unpark(run_id)`：只 UPDATE `status`，**不写 `finished_at`**（写了就成了终态）。
+   在三个 request 点调用：审批 `tool_round.rs`、计划门禁 `runtime.rs:428-517`、恢复 `pipeline.rs`；唤醒/超时处对称 unpark。
+2. 收割器**保持不动**：`blocked/orphaned` 仍是进程没了的收敛态。区别在于从此能问出"它死之前是在等人还是在干活"——
+   做法是收割时把原状态留在 `ended_reason` 的细分上（新增 `orphaned_awaiting`），而不是新增状态词。
+   **状态词表只有一处事实源**（见 `fb9a91c` 的教训），不许在别处再发明一套。
+3. `runtime.rs:592-604` 取消分支：在 `return` **之前**回填 `raw_messages_json`。
+   复合路径要回填的是**真转录**而非 P6 那个 3 条摘要——这就要 `run_subtask` 把每步的 `messages` 交回来，
+   或者在步级安全点做一次 spill。**先做能做的：取消时至少把已有的 plan + 每步 status/summary 落住**，
+   并在界面/文档上明说"取消的运行能续到哪一层"。
+4. 判据（必须给出不同答案）：
+   - 跑一个会弹审批卡的任务，**不点卡直接杀进程** → 重启后该行必须是 `blocked` + `orphaned_awaiting`，
+     而跑一个不弹卡的任务中途杀 → 必须是 `blocked` + `orphaned`。**两者不同**才算这条过了。
+   - 取消一条复合运行 → `plan_steps` 与消息列必须非空；续跑材料齐不齐要能由库里字段判断，不能靠猜。
+
+**T5-b 运行中追加引导（≈0.5 人日，机制已有，纯接线）**
+1. 把小分队的信箱搬到单 Agent：`AgentTaskState`（`runtime.rs:79-92`）加 `GuidanceMailbox: Mutex<VecDeque<String>>`，
+   `runtime.rs:584-585` 的 `None` 换成读该信箱的 `InjectHook` 闭包。**消费点已经写好了**（`pipeline.rs:1338-1346`）。
+2. 新命令 `submit_run_guidance`（不复用 `resolve_subtask`——P10 的 `is_blocked()` 早退会挡死）。
+3. 前端 `useChatRun.ts:273` 放开"运行中可发"，语义是**排队到安全点**，界面要写清"将在下一个工具轮边界生效"，
+   不能让人以为立刻打断。
+4. 照小分队加限流与审计（≤2000 字、≥2s 间隔、落一张 `agent_run_inject` 表）。
+5. 修 `tool_round.rs:864-869` 那个**未消费**的 `takeover_guidance`：同一轮多次工具调用会重复追加同一条指示。
+
+**T5-c 断点续跑（≈1 人日，移植 `resume_squad_session` 的形状）**
+1. `graph.rs` 加 `session_plan(session_id) -> Option<PlanDAG>`（过滤 `status != "obsolete"`），
+   复用已有的 `task_to_plan`（`graph.rs:961`）。**不新增表、不加 v50 列**——每步状态本来就在图里增量落盘。
+2. `commands.rs` 加 `resume_run(app, run_id)`：读 `agent_run` 拿 `session_id`/`workspace`/`agent_id`
+   → 开图 → `session_plan` → 已完成步骤组成 `pre_completed` → 走 `run_task_ex(plan_override=…)`。
+   **必须同时**：重写 `owner_pid`（照 `squad_orchestrator.rs:2556-2564`），否则下一次启动收割会把它再收一遍。
+3. **绕开 P5**：续跑不能再走一次 LLM 规划（`plan_override` 已经跳过规划，正好），
+   但也不能让任何代码路径再调 `plan_to_graph` 把恢复源销毁——续跑要用**只读的图快照**。
+4. 界面：运行记录抽屉里 `blocked` 行给「从断点继续」，并按库里实际有什么材料决定按钮给不给
+   （**没图 / 没 workspace / 取消且未回填 → 显示"这次中断续不了，原因是 X"**，不给灰按钮——
+   沿用 T3-a「无快照就写文字不写灰按钮」那条口径）。
+5. MCP 侧加 `agent_resume`（与 `squad_resume` 对称），否则外部编程工具只能看不能续。
+
+### E.3 明确不做
+
+- 不做"任意时刻精确恢复内存状态"（`oneshot` 结构上不可序列化，P8 只能做到"把该决的东西重新显示出来"）。
+- 不给 `agent_run` 加 `current_step`/`plan_json` 列做检查点——图 JSONL 已经是增量事实源，
+  加列就是第二份真相（本项目已因"状态词汇分裂"修过一次）。
+- 不做跨进程接管**正在跑**的运行（只接管已被收割为 `blocked` 的）。
+- 不动小分队那套（已可用），只把它的形状搬过来。
+
+### E.4 待拍（不阻塞开工，按默认做）
+
+1. **续跑算不算"新的一次运行"**？我倾向**新 run_id + `agent_run` 加一列 `resumed_from`**：
+   台账要能回答"这次是接着哪次跑的"，而把两次中断合并成一行会让 token/耗时/改动台账全部串台。
+   代价：运行记录页会出现"续跑"行，需要展示来源。
+2. 运行中插话要不要**允许打断当前这一步**（而不是排队到步边界）？我倾向不允许——
+   现有安全点设计（`pipeline.rs:1339-1340`"绝不撕裂工具调用"）是对的，打断在跑的工具调用会留下半截状态。
+3. P3 那个 `run_id` 一名两义要不要在 T5 里一并改名？我倾向**至少先把 `ToolContext.run_id` 改名为 `round_id`**
+   （纯改名、编译器会揪出所有用法），因为续跑要拼审批卡就必须跨这个 key；但它是独立于 T5 的既有缺陷，
+   改名会碰一批文件，需要你点头算不算入本期。
