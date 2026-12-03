@@ -150,7 +150,7 @@ M0 → M1 连着做完再交第一次点验，不在 M0 结束时就要求验收
 |---|---|---|---|
 | ✅ M0–M2 | 运行身份 / 四档与审批 / 定义层（含 MEMORY.md 进台账） | 27 | 已完成，是下面每一批的地基 |
 | **T1** ✅已完成（2026-12-03，1 人日内做完，多出第 ⑤ 项） | 拆安全耦合：剥夺意图分类器影响门禁的权力（`runtime.rs:351`），分类结果降级为调度提示；同族残留 `pipeline.rs` 的 `fail_sig` 由"失败摘要前 120 字符"换成**动作签名** | 1 | 改动面最小、消除的是"可被措辞绕过"这一类；且不依赖任何未取证项。**实现口径修正**：签名实际取的是失败工具的真实入参（`cmd:`）而非"工具名+退出码+路径"三元组——退出码没进 `SubTaskOutput`，补它要多打穿一层字段，已作为已知不足写在 `pipeline.rs::fail_sig` 注释里 |
-| **T2** | **活体回路**（审计新增 A）：工程声明"怎么算活着"（构建 / 测试 / lint 命令），步骤收口与 run 收尾各跑一次，失败**结构化**回灌（文件 / 行 / 断言），结果落台账（新 `ended_reason = health_failed`） | 5 | 这是 Codex / Qoder CN 敢让它改 20 个文件的第一原因。我们现在只有"存在性 + 退出码"的步内断言，证明不了整个工程还活着 |
+| **T2** ✅已完成（2026-12-03，见文末「T2 落地实况」） | **活体回路**（审计新增 A）：工程声明"怎么算活着"（构建 / 测试 / lint 命令），**v1 只做 run 收尾**（步级未做：`changed_files` 到不了 run 级，见附录 B.0#3；没留没人读的 `when` 字段），失败**结构化**回灌（文件 / 行 / 消息），结果落 `agent_run_health`（新 `ended_reason = health_failed`） | 5 | 这是 Codex / Qoder CN 敢让它改 20 个文件的第一原因。我们现在只有"存在性 + 退出码"的步内断言，证明不了整个工程还活着 |
 | **T3** | 敢碰多文件（原 M4 前两项）：逐块 diff 接受 / 拒绝 + 运行前快照 + 一键回退 | 6 | 支柱六。**没有回退就没有放权**，T2 之后必须紧跟 |
 | **T4** | 长跑可行性：prompt 缓存（网关侧 `cache_control` / 前缀缓存）、工具输出摘要化、上下文增长预算化 | 3 | 实测同角色同题两轮首个调用就差 3 tokens、四步任务 prompt 累计 2 万+；30 步任务现在既贵又不稳 |
 | **T5** | 运行中追加引导 + **断点续跑**（拿 M0 台账把 `blocked` / `awaiting_decision` 的运行接着跑下去） | 2 | Codex 有 `resume`，我们只有"看得见中断"，还不能"接着跑" |
@@ -426,6 +426,7 @@ M1 于 2026-12-03 收口（记账来源：提交 `3c2fbaf` 终态提交制/取�
 | 2026-12-03 | M1 模式与审批 | ✅ 完成（含补做三项） | 四档 + 词表清零 + 参数级升档 + 超时=拒绝 + 撤记住授权 + 终态提交制；详见「M1-3③ 落地实况」与本节下方 M2 段的台账补记 |
 | 2026-12-03 | M2 项目与规则 | ✅ 代码完成 + 真机四条判据过 | schema v46；定义层四件全部落地，详见文末「M2 落地实况」 |
 | 2026-12-03 | M2 收尾 + T1 拆安全耦合 | ✅ 完成（真机复验，含验出的新洞） | 提交 `241d0c9`（MEMORY.md 进台账钉）+ `d457450`/`6fa92a6`/`8477080`/`2c74abf`/`8eb809b`（T1①–⑤），详见「T1 落地实况」 |
+| 2026-12-03 | T2 活体回路 | ✅ 完成（四条真机判据全过，含真机抓出的两处自补缺口） | schema v47；`6701579`/`52f0652`/`386060f`/`8cb7264`/`d0443e2`，详见「T2 落地实况」 |
 
 ### T1 落地实况（2026-12-03，拆"文本 → 判定"的五条边）
 
@@ -1001,3 +1002,139 @@ eslint（改动文件）0 error｜`vitest run` 30 文件 **249 全绿**｜5 个�
   它们对应的四条判据结论已逐条写进上面的实测表，不依赖这两行还活着。
 - 角色数：删完这台之后库里实测 **12** 个（原 13 减去这台探针；我这次为验收建的 2 台临时角色
   各自建删相抵，不计入），`zz-` 前缀探针清零；他自己的 4 个工程与其余台账未动。
+
+---
+
+## 附录 B：T2「活体回路」施工图（设计已定，供冷接手；行号基准 = 提交 `d832eb5`）
+
+> 目标（用户 2026-12-03 指令的具体化）：**让它改完 20 个文件后能自己报"哪几个测试挂在第几行"**，
+> 而不是把"跑完了"当"干成了"。审计 §2.2 的原话是"缺项目级怎么算活着的声明"。
+> 动手前照例回读函数体——本附录只回答"要动哪几处、按什么口径"。
+
+### B.0 三条前置事实（已回源码核实，别按老直觉设计）
+
+1. **没有可复用的宿主命令执行器**。spawn 内联在 `ExecuteCommandTool::execute`
+   （`engine/native/exec.rs:537-631`）：边界靠字符串黑名单 `ensure_command_in_boundary`
+   （`:658-698`，拦 `..` / 盘符 / UNC / 13 个嵌套 shell），超时 `COMMAND_TIMEOUT_SECS=60`（`:46`），
+   `kill_on_drop(true)`，**无取消通道**。`run_python_in_sandbox` / `run_node_in_sandbox` 也只在工具里被调。
+   ⇒ 必须先**抽出共用 runner**，否则健康检查会变成第二条命令执行路径——两条路径的边界规则一漂移，
+   就会出现"工具拦得住、引擎自己放行"这种洞（本项目为此写过 `mcp-contract-check` 就是同一族病）。
+2. **run 收尾有现成插入点**：`engine/runtime.rs::run_task` 里 `forced_memory_settle`（`:618`）之后、
+   `stream_final_text`（`:623`）之前。那里是 async、拿得到 `app` / `cfg`（含 `workspace`、`project_id`）/
+   `graph`，池子走 `round_compactor::get_pool(app)`（范式见 `run.rs:291`），
+   且 `mark_run_degraded` 可用（run_id 的 task_local 作用域在 `commands.rs:259-266` 内）。
+3. **`changed_files` 到不了 run 级**：`SubTaskOutput.changed_files`（`types.rs:473`）只在步内消费
+   （写图 `pipeline.rs:461`、`.wd_mem` 采集 `:487`、恢复卡 `:661`），`PipelineResult`（`:166-187`）里没有它。
+   ⇒ 所以 **v1 只做 run 收尾跑**，不做"本步改过文件就跑"。真要做步级，得先把改动集上收到 `PipelineResult`——
+   那是另一个改动面，**不要顺手加一个没人读的 `when` 列**（死配置是本项目明令清过的东西）。
+
+### B.1 已拍板的设计决定（含可逆性）
+
+| # | 决定 | 是什么 | 为什么 | 可逆性 |
+|---|---|---|---|---|
+| 1 | 声明位放 `agent_project.health_checks` | 新增 TEXT 列存 JSON 数组 `[{kind,name,command,timeout_sec?}]`，`kind ∈ build\|test\|lint\|custom` | 工程已有表且已有 `root_path` 边界语义；命令的 cwd 就是工程根，不需要新实体 | 高（新列，删列可逆） |
+| 2 | **不加 `when` / `parser` 字段** | 时机固定"run 收尾"，解析固定"内置几套正则 + 兜底退出码" | 加了没人读就是死配置；等真需要步级/自定义解析时再加列不迟 | 高 |
+| 3 | 结果落新表 `agent_run_health` | `(run_id, seq, kind, name, command, exit_code, duration_ms, passed, failures_json)` | 一次 run 会跑多条检查，`agent_run` 一行装不下；且失败明细要能按 run 回读 | 高 |
+| 4 | 检查失败 ⇒ **`status=failed` / `ended_reason=health_failed`** | 插在 `decide_terminal` 的 `llm_error` 之后、`degraded` 之前；`error` 里带上失败明细与（如有）降级清单 | "跑完 ≠ 干成"是 M1-3 立下的判据；把坏构建记成 `partial`（打折成功）仍然会被读成"这次交付能用" | 中（改档位判定，回退就是把这条从优先级链里摘掉） |
+| 5 | 健康检查**不走审批** | 引擎直接执行用户声明过的命令 | 命令是用户在工程设置里**显式写下的**，等价于预授权白名单；若每次弹卡，无人值守就永远拿不到"项目活着"的信号 | 高 |
+| 6 | 复用同一条边界规则 | 抽出的 runner 内部仍调 `ensure_command_in_boundary`，cwd 锁工程根 | 不能让引擎路径比工具路径更宽 | 高 |
+| 7 | 超时独立于 `COMMAND_TIMEOUT_SECS=60` | 默认 600s、上限 1800s，可逐条覆盖（`timeout_sec`） | 真实构建/测试普遍超 60s，沿用会让所有检查"必然超时失败" | 高 |
+
+### B.2 施工面（按提交切，每步都要能独立编译过门禁）
+
+1. **抽 runner**（纯重构，行为零变化）：`exec.rs` 里把 spawn+capture+timeout 段抽成
+   `pub(crate) async fn run_host_command(command:&str, cwd:&Path, timeout:Duration) -> CmdOutcome{exit_code,stdout,stderr,elapsed_ms}`；
+   `native__execute_command` 改成调用它。锚：现有 `exec.rs` 的单测（`:710` 一带的边界用例）必须一条不改地全绿。
+2. **schema v47**：`init.sql` + `updater.sql` 追加（`agent_project.health_checks TEXT`、`agent_run_health` 建表）；
+   `database.d.ts` 补行实体；`ddl-contract.test.ts` 补两例（同形比对 + 写读闭环）。
+3. **mapper**：`agent-project-mapper.ts` 读写 `health_checks`（沿用 sibling 的 `safeParse`/`JSON.stringify` 范式，
+   注意 `updateProject` 是 `COALESCE` 语义 ⇒ **清空要写 `"[]"` 而不是 `null`**，写清注释）；
+   新增 `agent-health-mapper.ts` 读侧（`listRunHealth(runId)`）。
+4. **引擎健康模块** `src-tauri/src/agent/health.rs`：
+   - `load_checks(pool, project_id|workspace) -> Vec<Check>`（未配工程则跳过，**不报错**）；
+   - `run_checks(...) -> Vec<CheckResult>`：串行跑（并行会让 CPU 抢占把超时判成失败），逐条落 `agent_run_health`；
+   - `parse_failures(kind, stdout, stderr) -> Vec<{file,line,message}>`：
+     四组正则覆盖 `path:line:col`（cargo/tsc/vitest/eslint）、`File "x", line N`（pytest/python）、
+     `--- FAIL:` + `x_test.go:N:`（go）、兜底取退出码 + 末 40 行摘要；上限 40 条，超出写"另有 N 条"。
+5. **接进 run 收尾**（`runtime.rs:618` 之后）：跑检查 → 落表 → 任一失败则
+   `mark_run_degraded(...)` 并把失败摘要塞进 finalize 的 error；`run.rs::reason` 加 `HEALTH_FAILED`，
+   `decide_terminal` 加一档（含单测：**同一次运行，健康通过 ⇒ succeeded，健康失败 ⇒ failed/health_failed**——
+   这条要给得出不同答案）。
+6. **前端**：
+   - `SessionSidebar.tsx` 工程分组菜单加「工程设置」（`:281-298` 那一串里）；
+   - 新建 `components/ProjectHealthModal.tsx`：行式增删（抄 `SecurityPanel.tsx:229-272` 的行编辑 +
+     `SkillFormModal.tsx:553-559` 的 add/remove 形态），每行 kind 选择 / 名称 / 命令 / 可选超时；
+   - 运行记录抽屉加「活体检查」区：逐条命令、退出码、耗时、失败明细前 N 条；
+   - `runs-meta.ts` 的 `ENDED_REASON_LABELS` 加 `health_failed`（`runs.test.ts` 的键集断言会挡漏配）。
+7. **契约与文档**：SKILL.md 加一条——`agent_run.status/ended_reason` 多了一档取值
+   （外部驱动按 `done|failed|...` 判终态的脚本要跟着看这条；`is_terminal_status` 已覆盖 `failed`，无需改）。
+
+### B.3 验收判据（必须真机，不接受"单测绿了"）
+
+靶子用 **work-duo 自己**（它天然有 cargo/vitest/tsc 三套活体信号）：
+
+1. **能报出行**：配一条会失败的检查（例如 `npx vitest run src/pages/agent-studio`），
+   台账里 `agent_run_health.failures_json` 必须有真实 `file` + `line`，且运行记录抽屉里读得出来。
+2. **改坏项目必须说"没干成"**：让它改一个文件故意改坏 → 健康检查失败 →
+   `agent_run` 记 `failed/health_failed`，**不是** `succeeded`（这条是 T2 的全部意义）。
+3. **没配检查不改行为**：未声明 `health_checks` 的工程照旧 `succeeded/done`，零多余弹卡、零多余进程。
+4. **边界不放宽**：健康检查命令里写 `..` 或指到工程外的绝对路径，必须被同一条
+   `ensure_command_in_boundary` 拒掉（这条要真机打一次，因为它防的是 B.0#1 那个"第二条路径"风险）。
+
+### B.4 明确不做（防范围膨胀）
+
+- 不做步级触发（B.0#3：`changed_files` 到不了 run 级，先不假装有）。
+- 不做"自动修到绿"的重试环（那是 T2 之后的事，且和 `MAX_TASK_RECOVERY_ATTEMPTS` 搅在一起）。
+- 不做 CI 集成、不做检查结果的跨 run 趋势图。
+- 不给健康检查加沙箱（命令由用户自己声明，等价白名单）。
+- 不动小分队（已冻结）。
+
+---
+
+## T2 落地实况（2026-12-03，活体回路）
+
+提交：`386060f`（引擎侧 health.rs + 接线）· `8cb7264`（配置面与台账展示）·
+`d0443e2`（真机抓出的两处自补缺口）· `6701579`（前置：抽出唯一命令执行通道）· `52f0652`（v47 schema）。
+schema 46 → **47**。
+
+### 做了什么
+
+| 件 | 内容 |
+|---|---|
+| 声明位 | `agent_project.health_checks`（JSON 数组 `{kind,name,command,timeout_sec?}`），cwd 固定工程根 |
+| 台账位 | 新表 `agent_run_health`（run_id+seq 主键）；`exit_code=NULL` 专门表示"进程根本没跑成"，与非 0 是两种结论 |
+| 执行 | run 收尾由引擎跑，**不过审批**（命令是用户在工程设置里显式写下的），但走与 `native__execute_command` **同一条**边界规则与同一个执行器（`run_host_command`，本轮刚从内联代码里抽出来） |
+| 终态 | 任一不通过 ⇒ `agent_run.status=failed / ended_reason=health_failed`，明细进 `error`；优先级排在"有步骤被跳过"之前——项目坏了比步骤打折更不能被读成成功 |
+| 配置面 | 工程菜单「活体检查（怎么算活着）」→ `ProjectHealthModal`（行式增删） |
+| 展示 | 运行记录抽屉新增「活体检查」区：每条命令、状态（通过 / 退出码 / 超时 / 进程未跑成）、失败位置 `file:line` 前 8 条、被 40 条上限挤掉的报数 |
+
+### 真机验收（dev 实例，四条全过）
+
+| 判据 | 实测 |
+|---|---|
+| 改坏项目必须说"没干成" | 配 `python fail.py` 后：`succeeded` 变 **`failed / health_failed`**，error 原文带 `fail.py:4` |
+| 报得出文件与行 | `failures_json` = `[{file:.../fail.py,line:4,message:"main()"},{line:2,message:"raise ValueError(...)"}]` |
+| 未声明的工程零行为变化 | 对照组（同角色、未配检查）→ `succeeded / done`，`agent_run_health` 0 行 |
+| 边界不放宽 | 命令写 `python ..\t2-2\x.py` → `exit_code=NULL`、`passed=0`、summary=「命令越出工程边界，引擎拒跑（与 native__execute_command 同一条规则）」 |
+
+### 真机抓出的两处我自己的洞（已修，见 `d0443e2`）
+
+1. **钩子只挂在复合分支**：`SIMPLE_CHAT` 在 `runtime.rs:377` 就 return，那类运行完全跳过检查——
+   而配置面写的是"每次运行收尾都会执行"。复验日志已证明两条分支都跑。
+   回归锚：`health_gate_runs_on_both_exit_branches`（源码级，数两条分支的调用次数）。
+2. **`message` 字段填的是文件路径本身**（"fail.py:4 ｜ fail.py"），位置报两遍、原因零信息。
+   改成"同行余文 → 上一行错误标题 → 下一行出错语句"三级取法。
+
+### 已知残留（不当作已解决）
+
+- 中文 Windows 下 python 输出是 GBK，`from_utf8_lossy` 把报错中文变成替换字符
+  （复验里就看到了）。这是 `exec.rs` 既有解码问题、非 T2 引入；治法是在 `run_host_command`
+  里"UTF-8 失败再按 GBK 试一次"。
+- 步级触发未做（审计原话是"每步收口时跑"）：`changed_files` 到不了 run 级（`PipelineResult` 不带它），
+  做步级要先上收改动集。**v1 只做 run 收尾**，没有留一个没人读的 `when` 字段。
+- 不做"自动修到绿"的重试环（会与 `MAX_TASK_RECOVERY_ATTEMPTS` 纠缠）。
+
+### 下一步
+
+T3 逐块 diff 接受/拒绝 + 运行前快照 + 一键回退（6 人日）。T2 之后才做 T3 是有道理的：
+回退的目标状态得先能判定"回到之前是不是更好"，那正是活体检查给的。

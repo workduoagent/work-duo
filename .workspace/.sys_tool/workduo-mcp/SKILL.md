@@ -369,12 +369,21 @@ npm run squad:gate   # 同 gate
    但清单非空且本次工程不在其中时，对话页会提示一句、台账照实记。
 6. **上限 3 解除**：Rust 侧 `MAX_SKILLS` / `MAX_MCP_SERVERS` 已删（原先超出部分**静默截断**，
    挂 5 个技能运行时只用 3 个且无处可查）。MCP 工具总数 ≤10、插件 ≤10 两条不变。
-7. **模型参数这条链路修好了**（方案 §2 #10）：`agent_info.llm_config` 现在逐键覆盖
-   `models.config`（假值 `0`/`false` 算"显式设过"）；投递前按 OpenAI 线协议改名
+7. **模型参数这条链路修好了**（方案 §2 #10）：`agent_info.llm_config` 现在逐键覆盖   `models.config`（假值 `0`/`false` 算"显式设过"）；投递前按 OpenAI 线协议改名
    （`maxTokens→max_tokens`、`topP→top_p`、`frequencyPenalty→frequency_penalty`、
    `presencePenalty→presence_penalty`，`stop` 逗号串转数组），
    非请求字段（`contextLength`/`visionDetail`/`supportedInputs`/`maxImages`）**不再发给网关**。
    判据：日志 `call_llm: 请求体预览` 里出现的是 `max_tokens` 而不是 `maxTokens`。
+8. **T2 活体回路（v47）多了一个对外可见的终态原因**：`agent_run.ended_reason = health_failed`
+   （终态 `status = failed`）。它的意思是"步骤都跑完了，但工程自己声明的构建/测试/lint 不绿"——
+   **不是崩、不是取消、也不是"有步骤被跳过"**，驱动脚本按 `failed` 分类时要把这一档单独看。
+   明细两处可查：`agent_run.error`（人读一句，带 `文件:行`）与新表 `agent_run_health`
+   （逐条命令、退出码、超时、`failures_json` 里的 `{file,line,message}`，上限 40 条）。
+   触发条件：`agent_project.health_checks` 非空。为空或 NULL 的工程 **一条命令都不跑**，
+   终态与 T2 之前完全一致（`succeeded/done`），所以老脚本零影响。
+   命令是用户在工程设置里显式写下的，因此执行时**不弹审批**；但越出工程根的路径
+   （`..\` / 其它盘符 / UNC）会被与 `native__execute_command` 同一条边界规则拒跑并记为未通过
+   （`exit_code=NULL`，summary 写明"命令越出工程边界，引擎拒跑"）。
 
 ### 标准驱动循环（无人值守推荐形态）
 
@@ -388,7 +397,8 @@ agent_ui_create(payload: runMode='workspace_auto', planAutoApproveMode='never',
       reason=terminal      → 核对 agent_get_status 的 status / endedReason / error
       reason=gone          → 内存与台账都查不到，别再等
   → agent_get_run_trace(run_id) 取 reply/thinking → agent_round_update 回填正文
-  → 判成功：status=='succeeded' && endedReason=='done'；partial 不是成功。
+  → 判成功：status=='succeeded' && endedReason=='done'；partial 不是成功；
+     endedReason=='health_failed' 表示"跑完了但工程不活"（见上面 T2 第 8 条）。
 ```
 
 `agent_wait_task` 只认终态与审批挂起，覆盖不到"门禁之间切换"，新驱动一律用
