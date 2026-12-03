@@ -24,7 +24,6 @@ pub struct ServerBinding {
     pub sudo_mode: String,
     pub sudo_user: String,
     pub host_auto_mode: String,
-    pub allow_grant_memory: bool,
     pub l3_policy: String,
 }
 
@@ -67,7 +66,7 @@ pub async fn load_bindings(app: &AppHandle, agent_id: &str) -> Result<Vec<Server
     let rows = sqlx::query(
         "SELECT s.id, s.name, s.host, s.port, s.user, s.credential_id, \
          s.path_allow, s.path_deny, s.local_path_allow, s.default_cwd, s.sudo_mode, s.sudo_user, \
-         s.host_auto_mode, s.allow_grant_memory, s.l3_policy, r.role \
+         s.host_auto_mode, s.l3_policy, r.role \
          FROM agent_server_ref r JOIN server_host s ON s.id = r.server_id \
          WHERE r.agent_id = ? ORDER BY r.role DESC, s.name",
     )
@@ -95,7 +94,6 @@ pub async fn load_bindings(app: &AppHandle, agent_id: &str) -> Result<Vec<Server
             sudo_mode: r.get("sudo_mode"),
             sudo_user: r.get("sudo_user"),
             host_auto_mode: r.get("host_auto_mode"),
-            allow_grant_memory: r.get::<i64, _>("allow_grant_memory") == 1,
             l3_policy: r.get("l3_policy"),
         })
         .collect())

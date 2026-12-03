@@ -60,7 +60,6 @@ interface FormState {
   sudoMode: ServerHost['sudoMode']
   sudoUser: string
   hostAutoMode: ServerHost['hostAutoMode']
-  allowGrantMemory: boolean
   l3Policy: ServerHost['l3Policy']
   grantBindAsUser: boolean
   tagsText: string
@@ -86,7 +85,6 @@ function emptyForm(): FormState {
     sudoMode: 'none',
     sudoUser: 'root',
     hostAutoMode: 'strict',
-    allowGrantMemory: false,
     l3Policy: 'single_shot',
     grantBindAsUser: true,
     tagsText: '',
@@ -113,7 +111,6 @@ function formFromHost(h: ServerHost): FormState {
     sudoMode: h.sudoMode,
     sudoUser: h.sudoUser,
     hostAutoMode: h.hostAutoMode,
-    allowGrantMemory: h.allowGrantMemory,
     l3Policy: h.l3Policy,
     grantBindAsUser: h.grantBindAsUser,
     tagsText: h.tags.join(', '),
@@ -140,7 +137,6 @@ function formToInput(f: FormState): ServerHostInput {
     sudoMode: f.sudoMode,
     sudoUser: f.sudoUser.trim() || 'root',
     hostAutoMode: f.hostAutoMode,
-    allowGrantMemory: f.allowGrantMemory,
     l3Policy: f.l3Policy,
     grantBindAsUser: f.grantBindAsUser,
     tags: f.tagsText
@@ -515,10 +511,6 @@ export default function ServerHubPage() {
                     { value: 'reject', label: '直接拒绝' },
                   ]}
                 />
-              </label>
-              <label className="server-hub__form-switch">
-                本任务内记住（L1 免弹）
-                <Switch checked={form.allowGrantMemory} onChange={(v) => set('allowGrantMemory', v)} />
               </label>
               <label className="server-hub__form-switch">
                 grant 精确匹配 as_user

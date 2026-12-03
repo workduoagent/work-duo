@@ -550,7 +550,9 @@ export interface ServerHostRow {
   sudo_mode: string
   sudo_user: string
   host_auto_mode: string
-  allow_grant_memory: number
+  // server_host.allow_grant_memory 这一列还在表里（NOT NULL DEFAULT 0），但已无人读写：
+  // 它过去挂在服务器中心一个写着「L1 免弹」的开关上，而全链路没有任何分支读它。
+  // 列留着是为了不碰破坏性迁移；要清它得单开一条 SQL 脚本。
   l3_policy: string
   grant_bind_as_user: number
   tags: string | null

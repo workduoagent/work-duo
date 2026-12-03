@@ -42,7 +42,6 @@ pub struct HostApprovalMeta {
     pub grant_key: String,
     pub scope_digest: String,
     pub run_id: String,
-    pub allow_grant_memory: bool,
     pub l3: bool,
 }
 
@@ -146,7 +145,6 @@ pub async fn authorize(
         grant_key,
         scope_digest: scope_digest(input),
         run_id: input.run_id.to_string(),
-        allow_grant_memory: binding.allow_grant_memory,
         l3: level >= 3,
     };
     write_authz_log(app, input, &binding, level, &signals, "pending_approval", None).await;

@@ -98,7 +98,6 @@ export interface ApprovalRequest {
     grantKey: string
     scopeDigest: string
     runId: string
-    allowGrantMemory: boolean
     l3: boolean
   }
   /** 本轮 run id */

@@ -229,7 +229,6 @@ mod tests {
             sudo_mode: sudo_mode.into(),
             sudo_user: sudo_user.into(),
             host_auto_mode: "strict".into(),
-            allow_grant_memory: false,
             l3_policy: "single_shot".into(),
         }
     }

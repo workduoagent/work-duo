@@ -676,7 +676,6 @@ export interface ServerHost {
   sudoMode: 'none' | 'sudo_cmd' | 'sudo_full'
   sudoUser: string
   hostAutoMode: 'strict' | 'balanced' | 'auto'
-  allowGrantMemory: boolean
   l3Policy: 'reject' | 'single_shot'
   grantBindAsUser: boolean
   tags: string[]
@@ -706,7 +705,6 @@ export interface ServerHostInput {
   sudoMode?: ServerHost['sudoMode']
   sudoUser?: string
   hostAutoMode?: ServerHost['hostAutoMode']
-  allowGrantMemory?: boolean
   l3Policy?: ServerHost['l3Policy']
   grantBindAsUser?: boolean
   tags?: string[]

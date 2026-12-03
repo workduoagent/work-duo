@@ -33,7 +33,6 @@ pub struct ServerHostDto {
     pub sudo_mode: String,
     pub sudo_user: String,
     pub host_auto_mode: String,
-    pub allow_grant_memory: bool,
     pub l3_policy: String,
     pub grant_bind_as_user: bool,
     pub tags: Vec<String>,
@@ -80,8 +79,6 @@ pub struct ServerHostInput {
     /// 由用户在 UI 显式勾选；下次连接重新记录（台账 P0-1 重置入口）。
     #[serde(default)]
     pub reset_known_key: Option<bool>,
-    #[serde(default)]
-    pub allow_grant_memory: Option<bool>,
     #[serde(default)]
     pub l3_policy: Option<String>,
     #[serde(default)]
@@ -132,7 +129,6 @@ fn row_to_dto(row: &sqlx::sqlite::SqliteRow) -> ServerHostDto {
         sudo_mode: row.get("sudo_mode"),
         sudo_user: row.get("sudo_user"),
         host_auto_mode: row.get("host_auto_mode"),
-        allow_grant_memory: row.get::<i64, _>("allow_grant_memory") == 1,
         l3_policy: row.get("l3_policy"),
         grant_bind_as_user: row.get::<i64, _>("grant_bind_as_user") == 1,
         tags: json_arr(row.get::<Option<String>, _>("tags").as_ref()),
@@ -240,7 +236,7 @@ pub async fn server_host_save(app: AppHandle, input: ServerHostInput) -> Result<
         sqlx::query(
             "UPDATE server_host SET name=?, host=?, port=?, user=?, auth_type=?, credential_id=?, \
              path_allow=?, path_deny=?, local_path_allow=?, default_cwd=?, login_note=?, \
-             sudo_mode=?, sudo_user=?, host_auto_mode=?, allow_grant_memory=?, l3_policy=?, \
+             sudo_mode=?, sudo_user=?, host_auto_mode=?, l3_policy=?, \
              grant_bind_as_user=?, tags=?, note=?, updated_at=? WHERE id=?",
         )
         .bind(&input.name)
@@ -257,7 +253,6 @@ pub async fn server_host_save(app: AppHandle, input: ServerHostInput) -> Result<
         .bind(input.sudo_mode.as_deref().unwrap_or("none"))
         .bind(input.sudo_user.as_deref().unwrap_or("root"))
         .bind(input.host_auto_mode.as_deref().unwrap_or("strict"))
-        .bind(input.allow_grant_memory.unwrap_or(false) as i64)
         .bind(input.l3_policy.as_deref().unwrap_or("single_shot"))
         .bind(input.grant_bind_as_user.unwrap_or(true) as i64)
         .bind(json(&input.tags))
@@ -271,9 +266,9 @@ pub async fn server_host_save(app: AppHandle, input: ServerHostInput) -> Result<
         sqlx::query(
             "INSERT INTO server_host (id, name, host, port, user, auth_type, credential_id, \
              path_allow, path_deny, local_path_allow, default_cwd, login_note, sudo_mode, \
-             sudo_user, host_auto_mode, allow_grant_memory, l3_policy, grant_bind_as_user, \
+             sudo_user, host_auto_mode, l3_policy, grant_bind_as_user, \
              tags, note, last_used_at, created_at, updated_at) \
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         )
         .bind(&input.id)
         .bind(&input.name)
@@ -290,7 +285,6 @@ pub async fn server_host_save(app: AppHandle, input: ServerHostInput) -> Result<
         .bind(input.sudo_mode.as_deref().unwrap_or("none"))
         .bind(input.sudo_user.as_deref().unwrap_or("root"))
         .bind(input.host_auto_mode.as_deref().unwrap_or("strict"))
-        .bind(input.allow_grant_memory.unwrap_or(false) as i64)
         .bind(input.l3_policy.as_deref().unwrap_or("single_shot"))
         .bind(input.grant_bind_as_user.unwrap_or(true) as i64)
         .bind(json(&input.tags))
