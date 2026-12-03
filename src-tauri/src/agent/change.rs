@@ -872,12 +872,28 @@ mod tests {
         pool
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    /// 临时目录用完就删。`Deref` 到 `PathBuf` 是为了调用点不用改；`Drop` 是为了
+    /// 断言失败沿 unwind 退出时也照删——测试不该在用户的 `%TEMP%` 里留东西，
+    /// 而固定 tag 名只是把泄漏从"每次跑加一批"压成"永远这一批"，不算清干净。
+    struct Tmp(PathBuf);
+    impl std::ops::Deref for Tmp {
+        type Target = PathBuf;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(tag: &str) -> Tmp {
         let mut p = std::env::temp_dir();
         p.push(format!("workduo-t3b-{tag}"));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
-        p
+        Tmp(p)
     }
 
     /// 生产环境里 `abs` 来自 `PathGuard`（canonicalize 过），测试照同一形状归一化：
