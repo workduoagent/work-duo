@@ -43,6 +43,8 @@ src-tauri/.wd_mem/
 # 注意：docs/eval-results/ 是**已入库的测评证据**（发布门禁基线 scorecard
 # 在squad-20260929-final/gate.json），与本条无关，不要一起忽略。
 .workspace/.eval-results/
+# T6 能力评测的靶子与运行产物（整份丢弃重放的临时件，含 cargo 构建产物），不进 git
+.workspace/.tmp/
 
 # L2 测评工作区（运行时产物，可由 harness 重建，不进 git）
 eval-workspace*/
