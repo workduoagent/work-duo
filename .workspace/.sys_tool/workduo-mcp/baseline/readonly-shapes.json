@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-04T16:19:23.778Z",
+  "generated_at": "2026-12-04T17:26:37.180Z",
   "ctx": {
     "agentId": "e671a0a5-9f76-430d-8428-2d86fb6c2fd7",
     "runId": "run-1796221186569-1"
@@ -8,17 +8,17 @@
     {
       "tool": "agent_project_list",
       "state": "ok",
-      "detail": "{data,ok} 5ms "
+      "detail": "{data,ok} 6ms "
     },
     {
       "tool": "agent_list_scenarios",
       "state": "ok",
-      "detail": "{count,rows} 2ms "
+      "detail": "{count,rows} 3ms "
     },
     {
       "tool": "agent_list_models",
       "state": "ok",
-      "detail": "{count,rows} 4ms "
+      "detail": "{count,rows} 2ms "
     },
     {
       "tool": "agent_list_skills",
@@ -48,17 +48,17 @@
     {
       "tool": "agent_ui_list",
       "state": "ok",
-      "detail": "{data,ok} 13ms "
+      "detail": "{data,ok} 11ms "
     },
     {
       "tool": "agent_ui_get",
       "state": "ok",
-      "detail": "{data,ok} 7ms "
+      "detail": "{data,ok} 5ms "
     },
     {
       "tool": "agent_session_list",
       "state": "ok",
-      "detail": "{data,ok} 7ms "
+      "detail": "{data,ok} 6ms "
     },
     {
       "tool": "agent_session_get",
@@ -68,7 +68,7 @@
     {
       "tool": "agent_round_list",
       "state": "ok",
-      "detail": "{data,ok} 7ms "
+      "detail": "{data,ok} 6ms "
     },
     {
       "tool": "agent_snapshot_list",
@@ -93,17 +93,17 @@
     {
       "tool": "agent_get_run_logs",
       "state": "ok",
-      "detail": "{lines} 2ms "
+      "detail": "{lines} 6ms "
     },
     {
       "tool": "agent_get_run_progress",
       "state": "ok",
-      "detail": "{agentId,budgetSec,elapsedSec,lastTool,run_id,status,step,stepTitle,totalSteps} 2ms "
+      "detail": "{agentId,budgetSec,elapsedSec,lastTool,run_id,status,step,stepTitle,totalSteps} 3ms "
     },
     {
       "tool": "kb_list",
       "state": "ok",
-      "detail": "{data,ok} 10ms "
+      "detail": "{data,ok} 8ms "
     },
     {
       "tool": "kb_get",
@@ -133,7 +133,7 @@
     {
       "tool": "plugin_list_run_logs",
       "state": "ok",
-      "detail": "{data,ok} 7ms "
+      "detail": "{data,ok} 6ms "
     },
     {
       "tool": "server_host_list",
@@ -163,12 +163,12 @@
     {
       "tool": "memory_list_candidates",
       "state": "ok",
-      "detail": "{data,ok} 7ms "
+      "detail": "{data,ok} 5ms "
     },
     {
       "tool": "skill_list",
       "state": "ok",
-      "detail": "{data,ok} 8ms "
+      "detail": "{data,ok} 10ms "
     },
     {
       "tool": "skill_get",
@@ -178,12 +178,12 @@
     {
       "tool": "skill_list_files",
       "state": "ok",
-      "detail": "{data,ok} 37ms "
+      "detail": "{data,ok} 40ms "
     },
     {
       "tool": "skill_read_file",
       "state": "ok",
-      "detail": "{data,ok} 14ms "
+      "detail": "{data,ok} 16ms "
     }
   ]
 }
