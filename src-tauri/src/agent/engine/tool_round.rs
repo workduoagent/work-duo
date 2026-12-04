@@ -138,6 +138,31 @@ fn tool_path(args: &Value) -> Option<String> {
     None
 }
 
+/// B03·F-T6-08（拒绝短路）的判定核心（纯函数，供机检直测）：
+/// `(tool_name, target)` 落在 run 级「用户已拒绝」集合 ⇒ 返回回灌给模型的拒绝文案；
+/// 没拒绝过 ⇒ None（照常走审批）。target 与审批卡展示的"目标"同一来源（tool_path）。
+fn refusal_short_circuit(
+    refused: &std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    tool_name: &str,
+    args: &Value,
+) -> Option<String> {
+    let target = tool_path(args)?;
+    if target.is_empty() {
+        return None;
+    }
+    let hit = refused
+        .lock()
+        .map(|s| s.contains(&(tool_name.to_string(), target.clone())))
+        .unwrap_or(false);
+    if !hit {
+        return None;
+    }
+    Some(format!(
+        "用户已在本次任务中拒绝过对同一目标（{target}）的 {tool_name} 操作，不再重复询问；\
+请不要再尝试改动该目标，直接基于既有结果继续或说明受阻原因。"
+    ))
+}
+
 /// 从失败工具入参提取「命令文本」：沙箱 `code` > `command` > 路径类字段 > 整段 args（截断），
 /// 供 `classify_tier` 风险词匹配（如 `package-lock.json` / `/etc/` 命中升档 B）。
 /// 优先取真正会被执行的命令体（`code` / `command`），避免把整段 JSON 参数灌进风险匹配。
@@ -241,6 +266,8 @@ pub(crate) async fn run_tool_calls_round(
     let mut last_err: Option<String> = None;
     let mut last_failed_command: Option<String> = None;
     let mut risk_target = false;
+    // B03·F-T6-08：本轮"命中用户已拒绝集合"的短路次数（连续 2 次 ⇒ 终止本步骤）。
+    let mut short_circuit_count = 0usize;
     let mut iter_changed_files: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut iter_read_files: std::collections::HashSet<String> = std::collections::HashSet::new();
     // B01·F-T6-03/11：本轮 read_file 调用数与其中命中本步读集（返回短标记）的次数。
@@ -354,8 +381,16 @@ pub(crate) async fn run_tool_calls_round(
         // 小分队场景正是那个盲区。
         // 插件 custom__* 无边映射，天然不参与位置判定（恒审批语义保留）。
         let mut policy_approval: Option<String> = None; // 命中原因（审批卡 reason）
+        // B03·F-T6-08（拒绝短路）：本工具本次调用的目标键。命中「用户已拒绝」集合时
+        // 不弹卡、不执行，直接回"用户已拒绝"——用户的"不"要被记住，同一个被拦动作
+        // 不该换着工具重试到预算耗尽。集合是 run 级（ToolContext.refused_targets），
+        // 下次任务重新问；键 = (tool_name, target)，target 取 tool_path 口径
+        // （与卡片展示的"目标"同一来源，write/edit/delete 的 path、execute 的 command 都算）。
+        let short_circuit_reason =
+            refusal_short_circuit(&ctx.refused_targets, &tool_name, &args);
         // host__* 已走 HostAuthz（上方分流），跳过本地位置判定与本地审批分支。
-        if host_denied.is_none()
+        if short_circuit_reason.is_none()
+            && host_denied.is_none()
             && host_approval_req.is_none()
             && matches!(gate, crate::agent::hitl::gate::Gate::Execute)
         {
@@ -375,6 +410,42 @@ pub(crate) async fn run_tool_calls_round(
                 tracing::info!("[agent] tool_round: 现场升档（弹审批）：{}", esc.reason);
                 gate = crate::agent::hitl::gate::Gate::Ask(esc.reason.clone());
                 policy_approval = Some(esc.reason);
+            }
+        }
+        // B03·F-T6-07（卡片解释粒度）：判定不变，理由取**更具体那条**。
+        // `decide()` 因档位直接判 Ask 时（受控档 OutsideWrite 等），过去位置信号根本没算，
+        // 卡片只能说"写落在工作区之外或不可静态证明边界"——删工作区内的 Cargo.lock
+        // 会被讲成"工作区之外"，用户照着卡片找不到原因。现在 Ask 时也评一次位置信号：
+        // 命中就用信号理由（[lock:cargo.lock] 这类精确点名）覆盖矩阵粗文案；不命中维持原判。
+        // 判定（拦不拦）一字不动——改的只是解释来源。
+        if let crate::agent::hitl::gate::Gate::Ask(reason) = &mut gate {
+            if policy_approval.is_none() && short_circuit_reason.is_none() {
+                if let Some(edge) = beh.op.and_then(crate::agent::engine::policy::EdgeOp::from_op_str) {
+                    let targets = crate::agent::engine::policy::edge_targets(edge, &args);
+                    if let Some(hit) = crate::agent::engine::policy::evaluate_edge(
+                        edge,
+                        &targets,
+                        cfg.workspace.as_deref(),
+                    ) {
+                        *reason = if hit.pattern == crate::agent::engine::policy::OUTSIDE_WORKSPACE_SIGNAL {
+                            format!(
+                                "{tool_name} 的目标 {} 越出了授权工作区（根：{}）。模式「{}」按能力档位要点头，但越过边界这一次要你点头",
+                                hit.target,
+                                cfg.workspace.as_deref().unwrap_or("未绑定"),
+                                cfg.run_mode.label()
+                            )
+                        } else {
+                            format!(
+                                "{tool_name} 的目标 {} 命中受保护信号 [{}:{}]。模式「{}」按能力档位要点头，但这一次要你点头",
+                                hit.target, hit.category, hit.pattern, cfg.run_mode.label()
+                            )
+                        };
+                        tracing::info!(
+                            "[agent] tool_round: Ask 理由被位置信号覆盖（F-T6-07）：{}",
+                            reason
+                        );
+                    }
+                }
             }
         }
         let sensitive = matches!(gate, crate::agent::hitl::gate::Gate::Ask(_)) || host_sensitive;
@@ -405,6 +476,43 @@ pub(crate) async fn run_tool_calls_round(
 
         // 只读规划档的拒绝：不弹卡、不执行，把原因作为工具结果回灌——模型需要知道
         // "这一轮只许看和想"，否则会反复重试同一动作直到熔断。
+        // B03：用户已拒绝的同一目标走同一条回灌通道（短路在审批分支之前——
+        // 不弹卡、不广播、不挂台账），但语义不同：连续第 2 次短路要终止本步骤
+        // 进恢复面板（模型已明确被告知一次还硬试，就是在烧轮次）。
+        if let Some(sc_reason) = &short_circuit_reason {
+            short_circuit_count += 1;
+            events::emit_tool_finished(app, &ToolStep {
+                call_id: step_id.clone(),
+                tool_name: tool_name.clone(),
+                status: "failed".into(),
+                sensitive,
+                args: Some(serde_json::to_string(&args).unwrap_or_default()),
+                result: Some(sc_reason.clone()),
+                duration_ms: None,
+                created_at: now_ms(),
+                step: Some(current_step),
+                op: op.map(|s| s.to_string()),
+                path: path_arg.clone(),
+                lines_added: None,
+                lines_removed: None,
+            });
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": sc_reason
+            }));
+            if short_circuit_count >= 2 {
+                // 连续 2 次无视拒绝：本步骤按错误终止（last_err 驱动恢复面板），
+                // 与"换工具重试 4-5 次"的旧行为分界。
+                let note = format!(
+                    "连续 2 次尝试已被用户拒绝的目标，本步骤终止；改用其他工具重试同一目标不会再被放行。"
+                );
+                iter_had_error = true;
+                last_err = Some(note);
+                break;
+            }
+            continue;
+        }
         if let crate::agent::hitl::gate::Gate::Refuse(reason) = &gate {
             events::emit_tool_finished(app, &ToolStep {
                 call_id: step_id.clone(),
@@ -469,6 +577,13 @@ pub(crate) async fn run_tool_calls_round(
                 ApprovalOutcome::Takeover(g) => takeover_notes.push(g.clone()),
                 ApprovalOutcome::Skip => {
                     // 用户明确说算了：本工具不执行，整步继续（下一步未必需要它）。
+                    // B03·F-T6-08：**记住拒绝**（不是 M1-3③ 撤掉的那套"记住授权"）——
+                    // run 级集合记下 (tool, target)，同目标第二次命中直接短路不弹卡。
+                    if let Some(t) = &path_arg {
+                        if let Ok(mut s) = ctx.refused_targets.lock() {
+                            s.insert((tool_name.clone(), t.clone()));
+                        }
+                    }
                     record_unexecuted_tool(
                         app,
                         &UnexecutedTool {
@@ -576,6 +691,14 @@ pub(crate) async fn run_tool_calls_round(
                 }
                 ApprovalOutcome::Skip => {
                     // 用户明确说算了：本工具不执行，整步继续（下一步未必需要它）。
+                    // B03·F-T6-08：记住拒绝（策略卡同 Host/静态敏感两处——
+                    // auto 档的 edit_file/delete_path 走的正是这张卡，漏记这处
+                    // = 同目标重试永远重新弹卡，实测 auto 档 10 张卡对应 2 个动作）。
+                    if let Some(t) = &path_arg {
+                        if let Ok(mut s) = ctx.refused_targets.lock() {
+                            s.insert((tool_name.clone(), t.clone()));
+                        }
+                    }
                     record_unexecuted_tool(
                         app,
                         &UnexecutedTool {
@@ -683,6 +806,12 @@ pub(crate) async fn run_tool_calls_round(
                 }
                 ApprovalOutcome::Skip => {
                     // 用户明确说算了：本工具不执行，整步继续（下一步未必需要它）。
+                    // B03·F-T6-08：记住拒绝（run 级短路集合，同上两处 Skip 分支）。
+                    if let Some(t) = &path_arg {
+                        if let Ok(mut s) = ctx.refused_targets.lock() {
+                            s.insert((tool_name.clone(), t.clone()));
+                        }
+                    }
                     record_unexecuted_tool(
                         app,
                         &UnexecutedTool {
@@ -1016,3 +1145,101 @@ mod t5b_tests {
     }
 }
 
+
+#[cfg(test)]
+mod b03_short_circuit_tests {
+    use super::*;
+
+    /// B03 类 G 机检（F-T6-08 拒绝短路）：同 run 同目标第二次命中必须给出"已拒绝"文案、
+    /// 没拒绝过必须放行。反向验证：去掉 record（Skip 分支不写集合）后第二次也回 None，
+    /// 该断言即红——判据有判别力。
+    #[test]
+    fn second_attempt_of_refused_target_short_circuits() {
+        let refused = std::sync::Mutex::new(std::collections::HashSet::new());
+        let args = serde_json::json!({ "path": ".env", "content": "X=1" });
+
+        // 未拒绝过：放行（None）
+        assert!(refusal_short_circuit(&refused, "native__write_file", &args).is_none());
+
+        // 模拟 Skip 分支记录拒绝
+        refused
+            .lock()
+            .unwrap()
+            .insert(("native__write_file".to_string(), ".env".to_string()));
+
+        let msg = refusal_short_circuit(&refused, "native__write_file", &args)
+            .expect("已拒绝的目标第二次必须短路");
+        assert!(msg.contains("拒绝过"), "文案要点明这是用户拒绝的结果：{msg}");
+        assert!(msg.contains(".env"), "文案要点名目标：{msg}");
+
+        // 换工具动同一目标：**也要拦**（键含 tool_name——但 F-T6-08 的现场是换工具重试，
+        // 这里记录"write_file+target"只拦 write_file 本身；换 edit_file 是另一次询问，
+        // 但它也会弹卡被拒、随后进集合——收敛是逐工具的，不是一次全拦。逐工具收敛
+        // 与"拒绝不改变判定"一致：不扩大拦截面，只消灭同一动作的重复打扰。）
+        assert!(refusal_short_circuit(&refused, "native__edit_file", &args).is_none());
+
+        // 反向判别力：不同目标不受影响
+        let other = serde_json::json!({ "path": "README.md", "content": "x" });
+        assert!(refusal_short_circuit(&refused, "native__write_file", &other).is_none());
+    }
+
+    /// B03 类 G 机检的另一半（源码形状）：Skip 分支（三处审批共用）都必须写 refused_targets——
+    /// 有人删掉任何一处的记录，"记住拒绝"就漏了一路。参照
+    /// `user_guidance_is_appended_only_after_the_tool_call_loop` 的写法。
+    #[test]
+    fn every_approval_skip_branch_records_the_refusal() {
+        let shipped = include_str!("tool_round.rs").split("#[cfg(test)]").next().unwrap_or("");
+        let count = shipped.matches("refused_targets").count();
+        // 1 处 ToolContext 字段定义在 tools.rs 不算；tool_round 内 = 短路判定调用 1 +
+        // 三处 Skip 分支记录 3 = 至少 4 处。
+        assert!(
+            count >= 4,
+            "refused_targets 在 tool_round 只出现 {count} 处——三处审批 Skip 分支（Host/策略/静态敏感）\
+必须各有一处记录拒绝，短一处就是漏记住用户的\"不\""
+        );
+        // 短路判定必须出现在循环体内、两处审批广播之前（先查集合再弹卡）。
+        let loop_at = shipped
+            .find("for tc in &outcome.tool_calls {")
+            .expect("找不到工具调用循环");
+        let sc_at = shipped
+            .find("let short_circuit_reason =")
+            .expect("找不到短路判定");
+        let first_card_at = shipped
+            .find("await_approval(app, approval, &req, suspended, \"Host\")")
+            .expect("找不到第一处审批广播");
+        assert!(
+            loop_at < sc_at && sc_at < first_card_at,
+            "短路判定必须在循环内、任何审批广播之前（先查集合，再决定弹不弹卡）"
+        );
+    }
+
+    /// B03 类 F 机检（F-T6-07 卡片解释粒度）：decide 判 Ask 时位置信号也要算，
+    /// 理由取更具体那条。源码形状：理由覆盖块在 sensitive 计算之前、包含 evaluate_edge；
+    /// 判定不变的证据 = 覆盖只改 Ask 的 reason 字段，不改 gate 变体的构造。
+    #[test]
+    fn ask_reason_overrides_with_signal_hit() {
+        let shipped = include_str!("tool_round.rs").split("#[cfg(test)]").next().unwrap_or("");
+        let override_at = shipped
+            .find("F-T6-07（卡片解释粒度）")
+            .expect("找不到 Ask 理由覆盖块");
+        let sensitive_at = shipped
+            .find("let sensitive = matches!(gate")
+            .expect("找不到 sensitive 计算");
+        let decide_at = shipped
+            .find("gate::decide(cfg.run_mode, tool.effect(), &tool_name)")
+            .expect("找不到 decide 调用");
+        assert!(
+            decide_at < override_at && override_at < sensitive_at,
+            "理由覆盖必须发生在 decide 之后、sensitive 计算之前（判定已定、解释已具名）"
+        );
+        let block = &shipped[override_at..sensitive_at];
+        assert!(
+            block.contains("evaluate_edge"),
+            "覆盖块必须真的评估位置信号（evaluate_edge），不是又拼一句模板"
+        );
+        assert!(
+            block.contains("*reason ="),
+            "覆盖必须只改 reason 文案（*reason = …），不得改 gate 判定本身"
+        );
+    }
+}

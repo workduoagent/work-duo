@@ -311,6 +311,12 @@ pub async fn run_pipeline(
     let mut pipeline_ctx = ctx.clone();
     pipeline_ctx.read_cache =
         Some(std::sync::Arc::new(crate::agent::engine::native::ReadCache::new()));
+    // B03·F-T6-08：一次运行一份「用户已拒绝」集合（键 = (tool_name, target)）。
+    // run 级生命周期：用户拒绝只在这次任务里有效，下次任务重新问——
+    // 这不是 M1-3③ 撤掉的"记住授权"的回来（那是按信号放行，这是按目标拦住）。
+    pipeline_ctx.refused_targets = std::sync::Arc::new(std::sync::Mutex::new(
+        std::collections::HashSet::new(),
+    ));
     let ctx = &pipeline_ctx;
     // D' 产物回滚（2026-09-24）：run 前对工作空间业务文件做快照（尽力而为，失败仅告警）。
     // 回滚入口：MCP `agent:snapshot_list` / `agent:snapshot_rollback`；

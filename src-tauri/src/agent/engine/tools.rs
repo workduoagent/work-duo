@@ -124,6 +124,12 @@ pub struct ToolContext {
     /// 写类工具命中同一路径即失效。`run_pipeline` 创建并注入；简单聊天/小分队等
     /// 非 pipeline 路径保持 None，行为不变。
     pub read_cache: Option<std::sync::Arc<crate::agent::engine::native::ReadCache>>,
+    /// 一次运行一份的「用户已拒绝」集合（B03·F-T6-08）：键 = `(tool_name, target)`。
+    /// 同 run 同目标第二次命中审批 → 不弹卡，直接回"用户已拒绝"给模型；
+    /// 连续第二次短路后触发该步骤进恢复面板（由 tool_round 统计）。
+    /// `run_pipeline` 创建并注入（run 级生命周期 = 用户拒绝只在这次任务里有效，
+    /// 下次任务重新问——不是"记住授权"那套被撤销机制的回来）。
+    pub refused_targets: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>,
 }
 
 /// 步骤终态的取值（`submit_step_result` 的 `state` 参数，也是流水线唯一认的终态来源）。

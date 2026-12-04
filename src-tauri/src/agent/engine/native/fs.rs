@@ -1756,6 +1756,7 @@ mod b01_read_cache_tests {
             call_id: None,
             step_submit: Default::default(),
             read_cache: cache,
+            refused_targets: Default::default(),
             step_read_only: false,
             step_reads: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         }

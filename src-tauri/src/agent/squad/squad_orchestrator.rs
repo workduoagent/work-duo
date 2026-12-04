@@ -3552,6 +3552,7 @@ async fn run_member_subtask(
         step_submit: Default::default(),
         // B01：成员执行同样走 run_pipeline（read_cache 在那里注入），此处保持默认。
         read_cache: None,
+            refused_targets: Default::default(),
         step_read_only: false,
         step_reads: Default::default(),
     };

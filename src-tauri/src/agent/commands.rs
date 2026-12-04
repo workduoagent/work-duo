@@ -1809,6 +1809,7 @@ pub async fn read_artifact(
         call_id: None,
         step_submit: Default::default(),
         read_cache: None,
+            refused_targets: Default::default(),
         step_read_only: false,
         step_reads: Default::default(),
     };

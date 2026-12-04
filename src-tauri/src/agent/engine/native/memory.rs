@@ -633,6 +633,7 @@ mod b01_read_only_step_tests {
             call_id: None,
             step_submit: Arc::new(std::sync::Mutex::new(None)),
             read_cache: None,
+            refused_targets: Default::default(),
             step_read_only: read_only,
             step_reads: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         }
