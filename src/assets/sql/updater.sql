@@ -883,3 +883,27 @@ ALTER TABLE agent_conversation_round ADD COLUMN owner_pid INTEGER;
 
 -- v51 的续跑来源索引（与 init.sql 同形）。新库建表时已带，存量库靠这一条补齐。
 CREATE INDEX IF NOT EXISTS idx_agent_run_resumed ON agent_run (resumed_from, started_at DESC);
+
+-- ---------- v52：T8 移除小分队（用户 2026-12-04 明令直删："直接删除，我不要了，我确定"） ----------
+-- 代码侧 agent/squad/ 模块、MCP squad_* 14 工具、工作台入口已同步删除（同批提交）。
+-- 数据安全网：整库备份 workduo.db.bak-20261204-B04（含 WAL）+ 逐表导出
+-- %APPDATA%/com.workduo.dev/b04-squad-export.sql（9 表 585 行，删除前快照）。
+-- DROP 顺序按外键依赖：成员/配置/会话子表先于 squad 主表。
+DROP TABLE IF EXISTS agent_squad_member;
+DROP TABLE IF EXISTS agent_squad_chat_config;
+DROP TABLE IF EXISTS agent_squad_round;
+DROP TABLE IF EXISTS agent_squad_memory;
+DROP TABLE IF EXISTS agent_squad_handoff;
+DROP TABLE IF EXISTS agent_squad_decision;
+DROP TABLE IF EXISTS agent_squad_inject;
+DROP TABLE IF EXISTS agent_squad_session;
+DROP TABLE IF EXISTS agent_squad;
+DROP INDEX IF EXISTS idx_squad_mode;
+DROP INDEX IF EXISTS idx_squad_member_squad;
+DROP INDEX IF EXISTS idx_squad_session_squad;
+DROP INDEX IF EXISTS idx_squad_round_session;
+DROP INDEX IF EXISTS idx_squad_handoff_session;
+DROP INDEX IF EXISTS idx_squad_decision_session;
+DROP INDEX IF EXISTS idx_squad_inject_session;
+DROP INDEX IF EXISTS idx_squad_memories_squad;
+DROP INDEX IF EXISTS idx_squad_memories_ref;

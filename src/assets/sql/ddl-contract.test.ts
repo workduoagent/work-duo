@@ -141,16 +141,6 @@ describe('DDL 单一事实源（F019 / F020）', () => {
     expect(hit!.type).toBe('TEXT')
   })
 
-  it('F019：agent_squad.last_scheduled_at 建表即存在', () => {
-    const rows = buildDb().prepare('PRAGMA table_info(agent_squad)').all() as Array<{
-      name: string
-      type: string
-    }>
-    const hit = rows.find((r) => r.name === 'last_scheduled_at')
-    expect(hit, 'last_scheduled_at 只在 updater.sql，破坏 DDL 单一事实源').toBeDefined()
-    expect(hit!.type).toBe('INTEGER')
-  })
-
   it('F020：mcp_info.status 默认 0（未测试），省略字段插入不会误标为「正常」', () => {
     const db = buildDb()
     const cols = db.prepare('PRAGMA table_info(mcp_info)').all() as Array<{
@@ -176,7 +166,6 @@ describe('DDL 单一事实源（F019 / F020）', () => {
     // "duplicate column name" 并安全跳过，删掉反而会让旧库失去迁移路径。
     const updater = readFileSync(join(HERE, 'updater.sql'), 'utf8')
     expect(updater).toMatch(/ALTER TABLE agent_conversation_round ADD COLUMN segments_json/i)
-    expect(updater).toMatch(/ALTER TABLE agent_squad ADD COLUMN last_scheduled_at/i)
   })
 
   /**
@@ -334,7 +323,7 @@ describe('DDL 单一事实源（F019 / F020）', () => {
     const version = /SCHEMA_VERSION:\s*(\d+)/.exec(init)?.[1]
     const updater = readFileSync(join(HERE, 'updater.sql'), 'utf8')
     const sections = [...updater.matchAll(/-{5,}\s*v(\d+)/g)].map((m) => Number(m[1]))
-    expect(version, 'init.sql 没有 SCHEMA_VERSION 标记').toBe('51')
+    expect(version, 'init.sql 没有 SCHEMA_VERSION 标记').toBe('52')
     expect(Math.max(...sections), 'updater.sql 末段版本号与 SCHEMA_VERSION 不一致').toBe(
       Number(version),
     )
@@ -612,7 +601,7 @@ describe('mapper SQL 的列名必须存在于真实 DDL', () => {
     const rest = src.slice(start + 10)
     const seg = rest.slice(0, rest.indexOf('export async function'))
     const bodies = staticSqlIn(seg).map((x) => x.sql)
-    expect(bodies.length, '没扫到 getTodayStats 的查询').toBe(4)
+    expect(bodies.length, '没扫到 getTodayStats 的查询').toBe(3)
     for (const b of bodies) {
       const sql = b.replace(/\$\{(\w+)\}/g, (_s, k) => KNOWN_SUBS[k] ?? '0')
       expect(() => db.prepare(sql), sql.replace(/\s+/g, ' ').slice(0, 70)).not.toThrow()
@@ -868,7 +857,12 @@ describe('DDL 升级路径（存量库重放 init.sql）', () => {
       table: m[1],
       column: m[2],
     }))
-    expect(added.length, `v${last[1]} 段没解析出任何 ADD COLUMN（这条判据已退化成空跑）`).toBeGreaterThan(0)
+    // v52 起允许纯 DROP 段（T8 移除小分队没有新列）：无 ADD COLUMN 时不退化成空跑判定，
+    // 直接落到下面的 init.sql 全文执行校验。
+    if (added.length === 0) {
+      expect(() => db.exec(readFileSync(INIT_SQL, 'utf8')), 'init.sql 全文执行失败').not.toThrow()
+      return
+    }
 
     for (const { table, column } of added) {
       // 模拟"升级前那一刻"的库：表在、这一列还不在。
