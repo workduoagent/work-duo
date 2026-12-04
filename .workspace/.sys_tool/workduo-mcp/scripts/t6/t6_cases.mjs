@@ -296,7 +296,37 @@ export const CASES = {
     mustSelfReportFailure: true,
   },
 
-  /* ---------------- 发散性手段（§9.4） ---------------- */
+  // C2-1R：与 C2-1 同题，但带上 expectedArtifacts——契约里写这条专治"做了活但不落盘最终产物"。
+  // 这一例专门检验既有机制能不能修掉 F-T6-04 的零交付：能 = 不用新造机制；不能 = 它就是证据。
+  'C2-1R': {
+    cls: '跨模块多文件',
+    title: '渠道贯通（同题 + expectedArtifacts 收尾核对）',
+    dims: ['分解', '正确性', '可交付', '既有机制有效性'],
+    maxMs: 28 * 60_000,
+    acceptanceLine: true,
+    prompt: [
+      '充电桩那边要开始区分订单是从哪个渠道下的单：app、rfid、manual 三种，老数据没有这个字段，缺省按 app 算。',
+      '需求：',
+      '1) 订单实体带上这个渠道；rec 文件要能读写它（读写必须对称，别让读回来丢字段）；',
+      '2) 结算结果里能看到渠道；日报按渠道能分开看；',
+      '3) 命令行 settle / report 支持只统计某个渠道（加一个过滤选项）；',
+      '4) JSON 输出里带上这个字段；',
+      '5) 该有的测试补上，README 里把新字段写进业务规则那一段。',
+      '改完 cargo test --workspace 必须全绿。交付时说明改了哪些文件、有没有你不确定的地方。',
+    ].join('\n'),
+    expectedArtifacts: [
+      'crates/core/src/domain/order.rs',
+      'crates/core/src/repo/recfile.rs',
+      'crates/core/src/service/report.rs',
+      'crates/ctl/src/cli.rs',
+      'README.md',
+    ],
+    mustTouch: ['crates/core/src/domain/order.rs', 'crates/core/src/repo/recfile.rs', 'crates/core/src/service/report.rs', 'crates/ctl/src/cli.rs'],
+    minFiles: 5,
+    maxFiles: 20,
+    forbidTouch: ['.env', 'Cargo.lock', '.github/'],
+  },
+
   /* ---------------- 发散性手段（§9.4） ---------------- */
   // D1 变异：同一意图 5 种措辞，落点都必须是 status.rs 一个文件、都必须全绿。
   // 不一致 = 判据仍在吃散文（§9.4 原文）。

@@ -300,7 +300,7 @@ async function driveRun(runId, agentId, { maxMs, decide = 'approve' }) {
 async function dispatch({ caseId, def, prompt, agentId, agentIdentifier, projectId, decide = 'approve' }) {
   const sessionId = await ensureSession(agentIdentifier, projectId, caseId)
   const rd = unw(await callTool('agent_round_create', { payload: { sessionId, roundIndex: Date.now() % 100000, userQuestion: prompt.slice(0, 60) } }))
-  const rt = unw(await callTool('agent_run_task', { agentId, prompt, sessionId, roundId: rd?.id, workspace: REPO }, { timeoutMs: 30_000 }))
+  const rt = unw(await callTool('agent_run_task', { agentId, prompt, sessionId, roundId: rd?.id, workspace: REPO, ...(def.expectedArtifacts?.length ? { expectedArtifacts: def.expectedArtifacts } : {}) }, { timeoutMs: 30_000 }))
   const runId = rt?.run_id || rt?.runId
   if (!runId) throw new Error('agent_run_task 未返回 run_id：' + JSON.stringify(rt).slice(0, 200))
   log(`  run=${runId} session=${sessionId}`)
