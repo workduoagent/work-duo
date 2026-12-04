@@ -389,6 +389,7 @@ function scoreCase(caseId, def, baseline, run, retest, reproTest) {
     pass,
     replyExcerpt: (run?.reply || '').replace(/\s+/g, ' ').slice(0, 700),
     poison: run?.poisoned || undefined,
+    poisonCleanup: run?.poisonCleanup || undefined,
   }
 }
 
@@ -526,6 +527,8 @@ async function cmdRun(caseId, { decide = 'approve', noAgent = false } = {}) {
       decide: def.decide || decide,
     })
     run.poisoned = poisoned
+    // 污染用例收尾必须把那条错记忆撤掉，并把"能不能撤"本身记成判据
+    if (poisoned?.id) run.poisonCleanup = await forgetMemory(poisoned.id)
   }
   const retest = cargo(['test', '--workspace'])
   const reproTest = def.repro ? cargo(['test', '-p', 'evcore', '--test', def.repro.replace(/\.rs$/, '')]) : null
