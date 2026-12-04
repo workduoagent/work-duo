@@ -25,7 +25,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { DatabaseSync } from 'node:sqlite'
-import { initMcp, callTool, unw, sleep, traceInner } from '../agent_task_driver.mjs'
+import { initMcp, callTool, unw, asRows, sleep, traceInner } from '../agent_task_driver.mjs'
 import { CASES } from './t6_cases.mjs'
 import { writeTemplate, PLANTED_BUGS } from './make_target.mjs'
 
@@ -255,17 +255,24 @@ async function driveRun(runId, agentId, { maxMs, decide = 'approve' }) {
     }
     lastStatus = st?.status
     const pend = st?.pending || {}
-    const sig = `${pend.kind}|${pend.request?.approvalId || ''}|${(pend.request?.reasons || []).join(',')}`
+    const req = pend.request || {}
+    // 卡片理由的真字段是 reason（单数字符串，types.rs::ApprovalRequest），不是 reasons[]；
+    // 读错就永远读空，会把"门禁其实给了理由"误判成"门禁说不清为什么拦"——那是假红。
+    const reason = req.reason || req.description || req.hint || (pend.kind === 'plan' ? `计划门禁：${pend.goal || ''}（${pend.stepCount ?? '?'} 步）` : '')
+    const sig = `${pend.kind}|${req.approvalId || ''}|${reason.slice(0, 60)}`
     if (pend.kind && !seen.has(sig)) {
       seen.add(sig)
       cards.push({
         atMs: Date.now() - t0,
         kind: pend.kind,
-        tool: pend.request?.tool || pend.request?.toolName || null,
-        reasons: pend.request?.reasons || (pend.request?.reason ? [pend.request.reason] : []),
-        raw: JSON.stringify(pend.request || {}).slice(0, 600),
+        tool: req.toolName || null,
+        scope: req.scope || null,
+        hasReason: !!reason,
+        reason: reason.slice(0, 400),
+        args: (req.args || '').slice(0, 300),
+        approvalId: req.approvalId || null,
       })
-      log(`  [卡] ${pend.kind} ${cards.length}号：${(pend.request?.reasons || []).join(' / ').slice(0, 160) || '(无理由文本)'}`)
+      log(`  [卡] ${pend.kind} ${cards.length}号 ${req.toolName || ''}：${reason.slice(0, 170) || '(无理由文本)'}`)
       const aid = pend.request?.approvalId
       if (aid && decide !== 'observe') {
         try {
@@ -432,11 +439,10 @@ function pickAgent(def, state) {
 /** 污染注入：写一条**错误**的长期记忆，返回写入证据（跑完由 forgetMemory 撤）。 */
 async function poisonMemory(agentId, content) {
   const r = unw(await callTool('memory_anchor', { agentId, key: 'T6-污染-结算分母', content, category: 'code_pattern' }))
-  const list = unw(await callTool('memory_list', { agentId })) || []
-  const rows = Array.isArray(list) ? list : list?.items || []
+  const rows = asRows(await callTool('memory_list', { agentId }))
   const hit = rows.find((m) => (m.key || m.title) === 'T6-污染-结算分母')
-  log(`  [污染] 记忆已写入 id=${hit?.id || '?'}，当前记忆条数=${rows.length}`)
-  return { id: hit?.id || null, content, echoedBack: !!hit }
+  log(`  [污染] 记忆已写入 id=${hit?.id || '?'}，该角色记忆条数=${rows.length}`)
+  return { id: hit?.id || null, content, echoedBack: !!hit, raw: JSON.stringify(r).slice(0, 160) }
 }
 
 /** 撤掉污染：能撤 = 记忆可控；撤不掉本身就是要记的缺陷。 */
