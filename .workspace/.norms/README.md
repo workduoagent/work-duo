@@ -12,7 +12,7 @@
 
 | 目录 | 放什么 | 不放什么 |
 |---|---|---|
-| `.workspace/.qbot/` | **值守件与当日任务单**：`模板.md`、`task_<yyyy-MM-dd>.md`、`QBot夜间值守-<yyyy-MM-dd>.md` | 方案正文、测试数据、台账 |
+| `.workspace/.qbot/` | **当日唯一任务单**：`模板.md` + `task_<yyyy-MM-dd>.md`（任务明细、批次状态、实况登记、收工登记全在这一份里） | 方案正文、测试数据、台账；**不要为同一天再开第二份值守件** |
 | `.workspace/.future/<项目名>/` | **内容件**：升级方案、缺陷台账、专项审计、阶段交接（如 `AgentStudio升级方案-v1.md`、`T6-能力评测-缺陷台账.md`） | 逐日值守件 / 任务单（那是 `.qbot/` 的） |
 | `.workspace/.memory/` | 长期记忆与收工流水：`CURRENT.md`、`MEMORY.md`、`<yyyy-MM-dd>.md`、`archive/` | 任务明细（只在此记结论与遗留） |
 | `.workspace/.sys_tool/` | 自测工装与脚本（含 `workduo-mcp/scripts/`，评测工装在 `scripts/t6/`） | 业务代码 |
