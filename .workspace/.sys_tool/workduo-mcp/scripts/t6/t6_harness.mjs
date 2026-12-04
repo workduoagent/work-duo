@@ -737,9 +737,26 @@ function cmdReport() {
     )
   }
   const text = out.join('\n')
-  fs.writeFileSync(path.join(RESULTS, 'report.md'), text, 'utf8')
-  log(text)
-  log(`\n汇总：${rows.filter((r) => r.pass).length}/${rows.length} 通过`)
+  // 按档汇总 + 总量：§9.6 的"任务集重跑通过率对比首轮"就用这块数字
+  const byCls = {}
+  for (const r of rows) {
+    const c = (byCls[r.cls] ||= { ok: 0, no: 0, und: 0, files: 0, ms: 0, tk: 0 })
+    if (r.pass === true) c.ok++
+    else if (r.pass === false) c.no++
+    else c.und++
+    c.files += r.diff.changed.length
+    c.ms += r.wallMs || 0
+    c.tk += r.tokens ? r.tokens.prompt + r.tokens.completion : 0
+  }
+  out.push('', '| 档 | 通过 | 不通过 | 未定 | 业务文件改动合计 | 墙钟合计 | token 合计 |', '|---|---|---|---|---|---|---|')
+  for (const [cls, c] of Object.entries(byCls)) {
+    out.push(`| ${cls} | ${c.ok} | ${c.no} | ${c.und} | ${c.files} | ${Math.round(c.ms / 60000)}min | ${Math.round(c.tk / 1000)}K |`)
+  }
+  const tot = rows.reduce((a, r) => ({ files: a.files + r.diff.changed.length, ms: a.ms + (r.wallMs || 0), tk: a.tk + (r.tokens ? r.tokens.prompt + r.tokens.completion : 0) }), { files: 0, ms: 0, tk: 0 })
+  out.push(`| **合计** | ${rows.filter((r) => r.pass === true).length} | ${rows.filter((r) => r.pass === false).length} | ${rows.filter((r) => r.pass === null).length} | ${tot.files} | ${Math.round(tot.ms / 60000)}min | ${Math.round(tot.tk / 1000)}K |`)
+  fs.writeFileSync(path.join(RESULTS, 'report.md'), out.join('\n'), 'utf8')
+  log(out.slice(0, rows.length + 2).join('\n'))
+  log(out.slice(rows.length + 2).join('\n'))
 }
 
 /** 取证用：把某次运行的工具调用逐条打出来（命令原文 + 状态 + 退出码线索）。
