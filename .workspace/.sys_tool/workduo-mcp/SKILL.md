@@ -93,7 +93,7 @@ curl -s -X POST http://127.0.0.1:18755/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
 
-应返回含 102 个工具的 `tools` 数组（2026-09-25 起含服务器托管层 server_host_* / agent_server_bind；2026-12-04 T5-c 起含续跑两条）。
+应返回含 88 个工具的 `tools` 数组（2026-09-25 起含服务器托管层 server_host_* / agent_server_bind；2026-12-04 T5-c 起含续跑两条；2026-12-05 T8 起小分队 squad_* 14 个移除）。
 
 > 注意：部分客户端会缓存工具清单。若改过 Rust 后工具数/签名没刷新，**重新加载该 MCP Server 连接**即可；
 > 也可直接打上面的 `tools/list` 端点绕过缓存核对。

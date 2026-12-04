@@ -109,7 +109,8 @@ const MECHANISMS = [
   { term: 'planAutoApproveMode 只剩失败轴', probe: 'plan_auto_approve_mode', mustHaveCodeHit: true },
   { term: 'host_grant 分表（remember 仅 host 域）', probe: 'host_grant', mustHaveCodeHit: true },
   { term: '审批卡超时 300s（单 Agent）', probe: 'SINGLE_AGENT_APPROVAL_TIMEOUT_SECS', mustHaveCodeHit: true },
-  { term: '审批卡超时 900s（成员）', probe: 'MEMBER_APPROVAL_TIMEOUT_SECS', mustHaveCodeHit: true },
+  // T8（2026-12-05）移除小分队：成员审批机制（900s 成员档 / 成员审批只认 approve）随
+  // `agent/squad/` 与 approval.rs 成员分支整体删除——两条旧 probe 撤销，不是漏检。
   { term: '恢复卡超时 900s', probe: 'WAIT_TIMEOUT', mustHaveCodeHit: true , contractTerm: '恢复卡' },
   { term: 'status::partial（终态多一档）', probe: 'PARTIAL', mustHaveCodeHit: true, expectContractText: true , contractTerm: 'partial' },
   { term: 'reason::completed_with_skips', probe: 'COMPLETED_WITH_SKIPS', mustHaveCodeHit: true, expectContractText: true , contractTerm: 'completed_with_skips' },
@@ -129,7 +130,6 @@ const MECHANISMS = [
   { term: '提交槽是 per-step 的（并行步骤不得共用）', probe: 'step_submit', mustHaveCodeHit: true },
   { term: '该工具不挂给简单对话路径（无步骤收口方）', probe: 'STEP_PROTOCOL_TOOLS', mustHaveCodeHit: true },
   { term: '取消与跳过分家（Cancelled ≠ Skip）', probe: 'ApprovalOutcome::Cancelled', mustHaveCodeHit: true, expectContractText: true },
-  { term: '成员审批只认 approve（未知决策串按拒绝）', probe: 'eq_ignore_ascii_case("approve")', mustHaveCodeHit: true },
   { term: '自动跳过也记降级（never 档不再假报 succeeded）', probe: '已自动跳过，未真正完成', mustHaveCodeHit: true },
   { term: "agent_get_status 回读台账（source='ledger'）", probe: 'fn ledger_status', mustHaveCodeHit: true , contractTerm: 'source=' },
   // ── T5-a（2026-12-04）：挂起可见与提前收尾留材料，两条都是对外承诺过的行为 ──
