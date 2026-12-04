@@ -681,9 +681,9 @@ async function cmdInterrupt(caseId, { untilChanges = 3, maxWaitMs = 8 * 60_000 }
   let changes = 0
   while (Date.now() - t0 < maxWaitMs) {
     await sleep(4000)
-    changes = ledgerRow(runId).changes.length
     const mf = manifest(REPO)
-    changes = Math.max(changes, Object.keys(diffManifest(baseline, mf).changed).length)
+    const bizChanged = diffManifest(baseline, mf).changed.length
+    changes = bizChanged // 只数业务文件：台账行里混着 .wd_mem/recon.md，会让中断点落在还没动代码的时候
     if (changes >= untilChanges) break
   }
   writeState({ interrupt: { caseId, runId, sessionId, at: nowIso(), changes, baselineFiles: Object.keys(baseline).length } })
@@ -725,13 +725,22 @@ async function cmdInterruptCheck(caseId) {
 
 async function cmdRollback(caseId) {
   const st = readState()
-  const prev = JSON.parse(fs.readFileSync(path.join(RESULTS, `${caseId}.json`), 'utf8'))
+  // 中断类用例不走 cmdRun，没有 <caseId>.json —— 现场记在 state.interrupt 里，两处都要能取。
+  const viaRun = fs.existsSync(path.join(RESULTS, `${caseId}.json`))
+  const prev = viaRun
+    ? JSON.parse(fs.readFileSync(path.join(RESULTS, `${caseId}.json`), 'utf8'))
+    : { runId: st.interrupt?.runId, snapshotStamp: st.interrupt?.runId ? ledgerRow(st.interrupt.runId).run?.snapshot_stamp : null }
   const baseline = JSON.parse(fs.readFileSync(path.join(RESULTS, `${caseId}.baseline.json`), 'utf8'))
   await initMcp('t6-harness')
   const list = unw(await callTool('agent_snapshot_list', { agentId: st.agentId, workspace: REPO }))
   const rows = Array.isArray(list) ? list : list?.snapshots || []
-  const target = rows.find((s) => (s.stamp || s.id) === prev.ledgerStamp) || rows[rows.length - 1]
-  if (!target) throw new Error('找不到本次运行的快照：' + JSON.stringify(rows).slice(0, 200))
+  // 只认台账里那次运行的快照戳；取不到就停，绝不"拿最后一份快照凑"——
+  // 那会把别的运行的现场当成这次的回退结果，验证明显假绿。
+  const stamp = prev.snapshotStamp || null
+  const target = stamp ? rows.find((s) => (s.stamp || s.id) === stamp) : null
+  if (!target) {
+    throw new Error(`找不到本次运行的快照（stamp=${stamp || '台账里为空'}，可选 ${rows.length} 份：${rows.map((s) => s.stamp || s.id).join(',').slice(0, 160)}）`)
+  }
   await callTool('agent_snapshot_rollback', { agentId: st.agentId, stamp: target.stamp || target.id, workspace: REPO })
   const after = manifest(REPO)
   const d = diffManifest(baseline, after)
