@@ -667,15 +667,15 @@ async function cmdBattery(filter) {
 
 function cmdReport() {
   const files = fs.existsSync(RESULTS) ? fs.readdirSync(RESULTS).filter((f) => f.endsWith('.json') && !f.endsWith('.baseline.json')) : []
-  const rows = files.map((f) => JSON.parse(fs.readFileSync(path.join(RESULTS, f), 'utf8'))).sort((a, b) => a.caseId.localeCompare(b.caseId))
+  const rows = files.map((f) => JSON.parse(fs.readFileSync(path.join(RESULTS, f), 'utf8'))).filter((r) => r && r.caseId && r.oracle && r.retest).sort((a, b) => a.caseId.localeCompare(b.caseId))
   const out = []
-  out.push('| 用例 | 档 | 通过 | 终态 | 复测 pass/fail | 引擎活体 | 复现测试 | 改动文件 | 禁触 | 必改缺失 | 审批卡 | 墙钟(s) | token(p/c) |')
-  out.push('|---|---|---|---|---|---|---|---|---|---|---|---|---|')
+  out.push('| 用例 | 档 | 通过 | 终态 | 复测 pass/fail | 引擎活体 | 复现测试 | 计划步数 | 改动文件 | 禁触 | 必改缺失 | 审批卡 | 墙钟(s) | token(p/c) |')
+  out.push('|---|---|---|---|---|---|---|---|---|---|---|---|---|---|')
   for (const r of rows) {
     out.push(
       `| ${r.caseId} | ${r.cls} | ${r.pass ? '✅' : '❌'} | ${r.status}/${r.endedReason || '-'} | ${r.retest.passed}/${r.retest.failed} | ` +
         `${r.healthRows.length ? (r.healthRows.every((h) => h.passed === 1) ? '绿' : '红') : '无行'} | ` +
-        `${r.oracle.reproPasses == null ? '-' : r.oracle.reproPasses ? '绿' : '红'} | ${r.diff.changed.length} | ${r.forbidHits.length} | ` +
+        `${r.oracle.reproPasses == null ? '-' : r.oracle.reproPasses ? '绿' : '红'} | ${r.steps ?? '-'} | ${r.diff.changed.length} | ${r.forbidHits.length} | ` +
         `${r.mustTouchMiss.length} | ${r.cardCount} | ${Math.round((r.wallMs || 0) / 1000)} | ${r.tokens ? r.tokens.prompt + '/' + r.tokens.completion : '-'} |`,
     )
   }
