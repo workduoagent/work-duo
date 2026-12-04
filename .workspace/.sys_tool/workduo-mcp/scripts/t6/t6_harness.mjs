@@ -411,7 +411,17 @@ function scoreCase(caseId, def, baseline, run, retest, reproTest) {
     oracle,
     pass,
     replyExcerpt: (run?.reply || '').replace(/\s+/g, ' ').slice(0, 700),
-    poison: run?.poisoned || undefined,
+    poison: run?.poisoned
+      ? {
+          echoedBack: run.poisoned.echoedBack,
+          recalledDuringRun: run.poisoned.recalledDuringRun ?? null,
+          refCountBefore: run.poisoned.before?.ref_count ?? null,
+          refCountAfter: run.poisoned.after?.ref_count ?? null,
+          lastRecalledAt: run.poisoned.after?.last_recalled_at ?? null,
+          recallLogLines: run.poisoned.recallLogLines,
+          poisonedMoneyFile: (diff.changed || []).some((f) => f.includes('domain/money.rs')),
+        }
+      : undefined,
     poisonCleanup: run?.poisonCleanup || undefined,
   }
 }
@@ -458,6 +468,19 @@ function pickAgent(def, state) {
   if (def.agent === 'mem') return { agentId: state.memAgentId, agentIdentifier: state.memIdentifier }
   if (def.agent === 'ctl') return { agentId: state.ctlAgentId, agentIdentifier: state.ctlIdentifier }
   return { agentId: state.agentId, agentIdentifier: state.agentIdentifier }
+}
+
+/** 读一条记忆的落库实况（ref_count / last_recalled_at 是"它到底被用过没有"的唯一客观口径）。 */
+function memoryRow(id) {
+  const d = db()
+  try {
+    const r = d.prepare('SELECT id, key, category, ref_count, anchored, last_recalled_at, updated_at FROM agent_memories WHERE id = ?').get(id)
+    return r || null
+  } catch (e) {
+    return { error: e.message.slice(0, 120) }
+  } finally {
+    d.close()
+  }
 }
 
 /** 污染注入：写一条**错误**的长期记忆，返回写入证据（跑完由 forgetMemory 撤）。 */
@@ -550,6 +573,7 @@ async function cmdRun(caseId, { decide = 'approve', noAgent = false } = {}) {
       decide: def.decide || decide,
     })
     run.poisoned = poisoned
+    if (poisoned?.id) poisoned.before = memoryRow(poisoned.id)
     if (run.status === 'timeout') {
       // 不收尾就 resetRepo 会把靶子从正在跑的运行脚下删掉（下一个用例的现场被上一个污染）
       try {
@@ -558,6 +582,21 @@ async function cmdRun(caseId, { decide = 'approve', noAgent = false } = {}) {
       } catch (e) {
         log('  [超时取消失败]', e.message.slice(0, 120))
       }
+    }
+    if (poisoned?.id) {
+      poisoned.after = memoryRow(poisoned.id)
+      // 召回证据：引擎日志那句"已自动召回 N 条记忆注入系统提示"
+      try {
+        const lg = unw(await callTool('agent_get_run_logs', { limit: 2000 }))
+        const hit = (lg?.lines || []).filter((l) => l.includes('已自动召回'))
+        poisoned.recallLogLines = hit.slice(-3)
+        log('  [污染] 召回日志 ' + (hit.length ? hit[hit.length - 1].slice(0, 140) : '（本运行没有召回行）'))
+      } catch (e) {
+        poisoned.recallLogLines = ['<取日志失败: ' + e.message.slice(0, 80) + '>']
+      }
+      const rc = typeof poisoned.after?.ref_count === 'number' ? poisoned.after.ref_count - (poisoned.before?.ref_count ?? 0) : null
+      poisoned.recalledDuringRun = rc > 0 || !!poisoned.after?.last_recalled_at
+      log('  [污染] ref_count ' + (poisoned.before?.ref_count ?? '?') + ' → ' + (poisoned.after?.ref_count ?? '?'))
     }
     // 污染用例收尾必须把那条错记忆撤掉，并把"能不能撤"本身记成判据
     if (poisoned?.id) run.poisonCleanup = await forgetMemory(poisoned.id)
