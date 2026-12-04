@@ -170,6 +170,9 @@ ALTER TABLE models ADD COLUMN api_protocol TEXT NOT NULL DEFAULT 'openai';
 expect(version, 'init.sql 没有 SCHEMA_VERSION 标记').toBe('52')
 ```
 
+> **号数以开工时实测 `init.sql:5` 为准**（12-04 排期时追加）：上面的 52 是按当前库 `SCHEMA_VERSION: 51` 推的。
+> T8「移除小分队」同样要在 `updater.sql` 加一版 `DROP TABLE`，若它先落地就占掉 52 → 本改造取 53，①②③ 三处号数一起改，别照抄本文数字。
+
 并在该测试内补一条 v52 用例（本仓已验证有效的机检路子，见该文件 `:345-346` 注释原话："这类表引擎侧是 sqlx 直写、前端是 mapper 直读，两边列名靠人记，拼错就是'跑了但永远空'——tsc 与 cargo 都查不出来"）：
 
 - 断言 `init.sql` 与 `updater.sql` 两路建出的 `models` 表列集合一致（复用现成 `buildDb()` / `buildUpdaterDb()`）；
@@ -456,13 +459,18 @@ disabledWithThinking?: boolean              // 开深度推理时置灰
 ## 6. 实施步骤：三个阶段任务卡（给 Coding Agent）
 
 > 通用约束：先探索后修改，探索阶段只读；每阶段末跑 `cargo check` + `pnpm vitest run src/assets/sql/ddl-contract.test.ts` + 相关单测；**禁止改 `call_llm` / `call_llm_stream` 对外签名与错误文案**；禁止在 backend 之外出现协议判断；backend 禁止自己实现超时/取消/重试（红线 4）。
+>
+> **排期落点（12-04）**：阶段一 = 任务单 `.workspace/.qbot/task_2026-12-04.md` 的 **B07**，阶段二/三 = **B08**，两批标 `待排期`。
+> 前置两条硬约束 + 一条择优：① T8 移除小分队先落地（决定调用点基线，且与 `mcp_server.rs` 冲突，不能并行）；
+> ② 不在跑真任务的会话期间动 `src-tauri/**.rs`（重编译会打断运行）；
+> ③ 择优——T7-4 重放器若已落地，阶段一的"行为零变化"就用重放判据（零 token）；未落地则退回跑一次真任务比对事件流。
 
 ### 阶段一：纯搬家（OpenAI backend 提取，行为零变化）
 
 1. 建 `engine/llm/` 目录：`mod.rs` / `protocol.rs` / `openai.rs`，按 §4.1 切缝与 §4.2 映射表搬代码（先搬类型与通用件，再搬 backend 三函数）。
 2. `runtime.rs:38-39` re-export 路径不变；`llm/mod.rs` 须 re-export `call_llm` / `call_llm_stream` / `StreamOutcome` 三个符号（`simple_chat.rs:13`、`tool_round.rs:13` 是直连引用）。
 3. 原 `#[cfg(test)]` 单测（`:1101-1218`）随迁到对应新文件，全部保持通过；新增 §4.1b 的形状契约测试。
-4. **搬家自证（机检，不靠人眼看）**：阶段一提交前后各跑一次 §4.2 验收口径的调用点 grep，条数须为 15 且文件集合不变；`openai.rs` 里的 SSE 解析函数与 `absorb_stream_delta` 旧实现做逐字节 diff（搬家阶段应为纯移动，除函数签名外无内容差异）。
+4. **搬家自证（机检，不靠人眼看）**：阶段一提交前后各跑一次 §4.2 验收口径的调用点 grep，条数须为 15 且文件集合不变（**若 T8「移除小分队」已先落地，此数按收口后实测重钉：5 处在 `squad_orchestrator.rs`，删后为 10 处 / 6 文件**）；`openai.rs` 里的 SSE 解析函数与 `absorb_stream_delta` 旧实现做逐字节 diff（搬家阶段应为纯移动，除函数签名外无内容差异）。
 5. **验收**：`cargo check` 零错误零新 warning；单测全绿；§7.4 回归清单全绿。
 6. **禁止**：本阶段不新增任何 Anthropic 代码/字段/UI。做不完 Anthropic 可以永远停在阶段一，应用无损。
 
