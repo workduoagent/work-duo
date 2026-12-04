@@ -61,3 +61,11 @@ eval-workspace-p4proj/
 # 本地临时产物（MCP 工具清单 dump / Python 字节码）
 .mcp_tmp
 __pycache__/
+
+# Tauri updater 签名私钥 —— 任何情况下都不入库。
+# 公钥要写进 src-tauri/tauri.conf.json 的 plugins.updater.pubkey，仓库里不需要留 .pub。
+# src-tauri/~/ 是 Windows 下 `~` 没被 shell 展开时造出来的字面目录，密钥可能落在那儿。
+src-tauri/~/
+.tauri/
+*.key
+*.key.pub

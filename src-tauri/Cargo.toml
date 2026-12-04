@@ -39,6 +39,9 @@ reqwest = { version = "0.12", features = ["json", "stream"] }
 regex = "1"    # 原生工具 regex_replace（Rust regex 语法，线性时间无 ReDoS）
 futures-util = "0.3"
 tauri-plugin-shell = "2"
+# 自动更新：updater 负责拉 latest.json + 校验签名 + 下载安装，process 负责装完重启应用。
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
 async-trait = "0.1"
 tokio = { version = "1", features = ["sync", "rt", "time", "process"] }
 chrono = "0.4"

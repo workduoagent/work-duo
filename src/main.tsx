@@ -12,6 +12,8 @@ import type { ThemeMode } from '@/core/store/slices/themeSlice'
 import { loadSettings } from '@/core/file/settings-file'
 import { initScrollbarAutoHide } from '@/utils/scrollbar-autohide'
 import { connectMcpBridge } from '@/core/mcpBridge'
+import { isTauri } from '@/core/config'
+import { checkAppUpdate } from '@/core/store/slices/updateSlice'
 
 // 启动即把持久化的主题模式注入 Redux（旧值键名保持 work-duo-theme 不变）。
 try {
@@ -35,6 +37,10 @@ initScrollbarAutoHide()
 
 // 自测闭环：注册 mcp:intent 监听（WorkDuo 内建 MCP Server 驱动时生效，常驻零副作用）
 void connectMcpBridge()
+
+// 开机检查一次更新。silent：离线/内网取不到 latest.json 是常态，此时不进 error 态，
+// 免得用户什么都没点就看到「检查失败」；红点只在真有新版本时出现。
+if (isTauri) void store.dispatch(checkAppUpdate({ silent: true }))
 
 // fs scope 恢复已移至 InitContext（须在 initTables/updateTables 之后执行，fs_scope_grant 表才就绪）。
 

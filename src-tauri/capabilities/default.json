@@ -50,6 +50,8 @@
         }
       ]
     },
+    "updater:default",
+    "process:allow-restart",
     "sql:default",
     {
       "identifier": "sql:default",

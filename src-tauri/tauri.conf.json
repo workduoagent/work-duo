@@ -32,6 +32,14 @@
       "devCsp": "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost ws://localhost:1420 http://localhost:1420; worker-src 'self' blob:; object-src 'none'"
     }
   },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDJDNDJBQjM0RUEyNUNGQUIKUldTcnp5WHFOS3RDTENiamlUbkgvVDdxdnAwRDJmRHBjM3Q1cnYyaWtPZGtHb3htRDFsQ0RzR1EK",
+      "endpoints": [
+        "https://github.com/workduoagent/work-duo/releases/latest/download/latest.json"
+      ]
+    }
+  },
   "bundle": {
     "active": true,
     "targets": "all",

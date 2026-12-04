@@ -95,6 +95,20 @@
   letter-spacing: 0.2px;
 }
 
+/* 有新版本待装：胶囊可点 + 右侧强调红点（沿用 --color-danger 语义色，不引新 token） */
+.app-version-tag.is-updatable {
+  cursor: pointer;
+  border-color: var(--color-danger);
+}
+
+.app-version-tag__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: var(--color-danger);
+  box-shadow: 0 0 0 2px var(--color-danger-bg);
+}
+
 .app-topbar__nav {
   display: flex;
   flex: 1;

@@ -22,12 +22,20 @@
 #     https://v2.tauri.app/distribute/pipelines/github/
 #   · Linux 系统依赖：https://v2.tauri.app/start/prerequisites/
 #
+# 自动更新（updater）相关：
+#   · 需要两个仓库 Secrets：TAURI_SIGNING_PRIVATE_KEY（私钥文件全文）、
+#     TAURI_SIGNING_PRIVATE_KEY_PASSWORD（生成密钥时设的口令）。缺任何一个，
+#     `createUpdaterArtifacts` 会让打包在签名步骤失败。
+#   · `createUpdaterArtifacts: true` 放在 src-tauri/tauri.release.conf.json，由这里的
+#     `--config` 注入；基础配置不带它，本地 `pnpm tauri build` 才不会因为没私钥而打不动。
+#   · 客户端只读**已 Publish** 的 Release：Draft 状态下 /releases/latest/download/latest.json
+#     取不到（404），所以发完必须手动 Publish，用户才会收到更新提示。
+#   · 版本号必须递增（src-tauri/tauri.conf.json 的 version），否则客户端判不出有新版。
+#
 # 未做（有意留白，不是漏）：
 #   · 无 Apple 证书 → macOS 产物未签名。Apple Silicon 用户下载后若被判定 damaged，
 #     按 https://v2.tauri.app/distribute/sign/macos/#ad-hoc-signing 配 ad-hoc 签名身份。
 #   · Linux arm64 未进矩阵：`binaries/bun-aarch64-unknown-linux-gnu` 不存在，加档前先补 bun。
-#   · 未接 updater：`plugins.updater` 与 `TAURI_SIGNING_PRIVATE_KEY` 都还没配，
-#     接了才能自动发布更新包。
 
 name: release
 
@@ -105,6 +113,8 @@ jobs:
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           # __VERSION__ 取 src-tauri/tauri.conf.json 的 version：同一版本号重复发布会命中
           # 同一个 tag，发布前先把 version 递增。
@@ -113,7 +123,7 @@ jobs:
           releaseBody: '三平台安装包由 CI 构建。sidecar（micromamba / bun）已随包打入，无需预装 Python 或 Node。'
           releaseDraft: true
           prerelease: false
-          args: --target ${{ matrix.target }}
+          args: --target ${{ matrix.target }} --config src-tauri/tauri.release.conf.json
 
       # tauri-action 已经把产物传进 draft release；这里再存一份，方便只看 Actions 的人下载
       - name: upload bundles
@@ -123,3 +133,51 @@ jobs:
           path: |
             src-tauri/target/${{ matrix.target }}/release/bundle/**
           if-no-files-found: error
+
+  # 四个矩阵任务往同一个 Release 写 latest.json，存在「后一个盖掉前一个」的风险：
+  # 真被覆盖时 CI 全绿，但只有最后完成那档的用户能收到更新——这种失败没人会当场发现。
+  # 所以这里读回 draft release 上的 latest.json，按客户端的取表规则逐档核对。
+  # 取表规则出处：tauri-plugin-updater src/updater.rs::get_urls
+  #   先看 `{os}-{arch}-{installer}`，再回退 `{os}-{arch}`（os ∈ darwin|linux|windows，arch ∈ x86_64|aarch64）。
+  updater-manifest:
+    name: 校验 latest.json 覆盖四档
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            src-tauri/tauri.conf.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: assert platforms in manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VER=$(node -e "console.log(require('./src-tauri/tauri.conf.json').version)")
+          TAG="v$VER"
+          echo "release tag: $TAG"
+          URL=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+            --jq '.assets[] | select(.name=="latest.json") | .url')
+          if [ -z "$URL" ]; then
+            echo "❌ Release $TAG 上没有 latest.json —— createUpdaterArtifacts 或签名没生效"
+            exit 1
+          fi
+          gh api "$URL" -H "Accept: application/vnd.github.raw" > /tmp/latest.json
+          node -e '
+          const j = require("/tmp/latest.json")
+          const need = ["windows-x86_64", "darwin-aarch64", "darwin-x86_64", "linux-x86_64"]
+          const got = Object.keys(j.platforms ?? {})
+          const miss = need.filter((k) => !got.includes(k) && !got.some((g) => g.startsWith(k + "-")))
+          const noSig = got.filter((k) => !j.platforms[k].signature || !j.platforms[k].url)
+          console.log("manifest version:", j.version, "| platforms:", got.join(", ") || "(空)")
+          if (miss.length || noSig.length) {
+            console.error("❌ 缺平台:", miss.join(",") || "-", "| 缺签名/地址:", noSig.join(",") || "-")
+            console.error("   多半是四个任务各写一份 latest.json 互相覆盖，需要改成合并或单任务串行构建")
+            process.exit(1)
+          }
+          console.log("结论：四档全部可被客户端取到")
+          '

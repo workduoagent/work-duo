@@ -41,7 +41,9 @@
     "test": "vitest run",
     "lint": "eslint src",
     "check:hygiene": "node scripts/check_root_hygiene.mjs",
-    "check:sidecars": "node scripts/check_sidecars.mjs --probe"
+    "check:sidecars": "node scripts/check_sidecars.mjs --probe",
+    "check:updater": "node scripts/check_updater.mjs",
+    "build:release": "tauri build --config src-tauri/tauri.release.conf.json"
   },
   "dependencies": {
     "@monaco-editor/react": "^4.7.0",
@@ -54,9 +56,11 @@
     "@tauri-apps/plugin-http": "^2.7.0",
     "@tauri-apps/plugin-notification": "^2.5.0",
     "@tauri-apps/plugin-opener": "^2.6.0",
+    "@tauri-apps/plugin-process": "^2.4.0",
     "@tauri-apps/plugin-shell": "^2.4.0",
     "@tauri-apps/plugin-sql": "^2.5.0",
     "@tauri-apps/plugin-store": "^2.5.0",
+    "@tauri-apps/plugin-updater": "^2.14.1",
     "@xyflow/react": "^12.11.6",
     "ag-grid-community": "^36.1.0",
     "ag-grid-react": "^36.1.0",

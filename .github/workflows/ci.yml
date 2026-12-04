@@ -1,4 +1,4 @@
-# CI：typecheck + lint + vitest → sidecar 对账 → cargo test → release gate（离线静态层）
+# CI：typecheck + lint + vitest → 配置一致性（sidecar + updater）→ cargo test → release gate（离线静态层）
 #
 # 触发：push 到 master/main，或任意 PR
 #
@@ -79,26 +79,32 @@ jobs:
       - run: pnpm lint
       - run: pnpm test
 
-  sidecar-consistency:
-    name: sidecar 对账（配置一致性）
+  config-consistency:
+    name: 配置一致性（sidecar + updater）
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          # ⑥ 只查三处配置是否自洽（externalBin / capabilities / 依赖注册 / 矩阵映射），
-          #    所以沿用 ② 的 sidecar 排除策略；实体文件与可执行位由 release.yml 每档 build 前验。
+          # ⑥ 只查跨文件配置是否自洽（externalBin / capabilities / 插件注册 / updater 五处落点 /
+          #    工作流矩阵映射），所以沿用 ② 的 sidecar 排除策略；
+          #    实体文件与可执行位由 release.yml 每档 build 前验。
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             src-tauri/tauri.conf.json
             src-tauri/Cargo.toml
             src-tauri/capabilities
             src-tauri/src/lib.rs
+            src-tauri/tauri.release.conf.json
+            src/core/config
             scripts/check_sidecars.mjs
+            scripts/check_updater.mjs
+            package.json
             .github/workflows/release.yml
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - run: node scripts/check_sidecars.mjs --config-only
+      - run: node scripts/check_updater.mjs
 
   rust-test:
     name: cargo test (windows, msvc)

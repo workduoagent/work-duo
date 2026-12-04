@@ -18,6 +18,9 @@ import {WindowControls} from './WindowControls'
 import {ThemeToggle} from './ThemeToggle'
 import {isTauri} from '@/core/config'
 import {ROUTES} from '@/core/router/paths'
+import {useAppSelector} from '@/core/store'
+import {selectUpdateDot} from '@/core/store/slices/updateSlice'
+import {UpdateDialog} from '@/components/update/UpdateDialog'
 
 interface MenuNode {
     key: string
@@ -123,6 +126,10 @@ export function TopBar() {
     /** 当前展开的下拉分组 key（仅百宝箱）；null 表示无下拉。 */
     const [openKey, setOpenKey] = useState<string | null>(null)
     const [ready, setReady] = useState(false)
+    /** 有新版本待装：红点挂在版本胶囊上，点击开更新弹窗（判据见 updateSlice） */
+    const updateDot = useAppSelector(selectUpdateDot)
+    const availableVersion = useAppSelector((s) => s.update.available?.version)
+    const [updateOpen, setUpdateOpen] = useState(false)
 
     const listRef = useRef<HTMLDivElement>(null)
     const thumbRef = useRef<HTMLSpanElement>(null)
@@ -246,9 +253,15 @@ export function TopBar() {
             <div className="app-topbar__brand no-drag-region">
                 <img src="/app.png" alt="Work Duo" className="app-brand-logo"/>
                 <span className="app-topbar__brand-name">Work Duo</span>
-                <div className="app-version-tag" title="当前版本">
+                <div
+                    className={`app-version-tag${updateDot ? ' is-updatable' : ''}`}
+                    title={updateDot ? `发现新版本 v${availableVersion}，点击查看` : '当前版本'}
+                    onClick={updateDot ? () => setUpdateOpen(true) : undefined}
+                >
                     <span className="app-version-tag__text">v{version}</span>
+                    {updateDot && <span className="app-version-tag__dot" aria-hidden="true" />}
                 </div>
+                <UpdateDialog open={updateOpen} onOpenChange={setUpdateOpen} />
             </div>
 
             {/* 中部：稳定一级标签栏（纯 HTML，无第三方组件依赖） */}

@@ -141,6 +141,8 @@ pnpm run tauri        # 启动开发模式（前端 + Rust 联调），数据目
 | `pnpm test` | 前端单元测试 |
 | `pnpm lint` | ESLint 检查 |
 | `pnpm check:sidecars` | Sidecar 对账：`externalBin` / `binaries/` 实体 / `capabilities` 授权 / CI 矩阵四处是否自洽 |
+| `pnpm check:updater` | 自动更新对账：pubkey 结构 / endpoints / 插件注册 / 权限 / 发布配置 / 版本号是否自洽 |
+| `pnpm build:release` | 本地出**带签名**的安装包（需先设 `TAURI_SIGNING_PRIVATE_KEY_PATH` + `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`） |
 | `cargo test --manifest-path src-tauri/Cargo.toml` | 后端测试 |
 
 ## 构建
@@ -171,6 +173,33 @@ Sidecar（`micromamba` / `bun`）随仓库入库，`tauri build` 按 `-<target-t
 - 带 `--target` 构建时产物在 `src-tauri/target/<triple>/release/bundle/`，不是上面的本地路径。
 
 > 未接 Apple 证书与 updater 签名，macOS 产物未签名；Linux arm64 未进矩阵（缺 `binaries/bun-aarch64-unknown-linux-gnu`）。
+
+### 自动更新
+
+客户端启动后拉一次 `latest.json`：有新版就在顶栏版本胶囊上挂红点，点击看更新说明并安装（带进度条），装完自动重启；「设置 - 关于我们 - 版本更新」是同一条链路的主动入口。
+
+| 落点 | 位置 |
+|---|---|
+| 公钥与更新地址 | `src-tauri/tauri.conf.json` 的 `plugins.updater`（公钥是公开信息，随仓库入库） |
+| 私钥 | `%USERPROFILE%/.tauri/workduoagent.key`（**仓库外**，`.gitignore` 已挡 `*.key`，任何情况下不入库） |
+| 生成签名产物 | `src-tauri/tauri.release.conf.json` 的 `createUpdaterArtifacts`，由 CI 用 `--config` 注入；基础配置不带它，本地 `pnpm tauri build` 才不会因缺私钥而打不动 |
+| CI 签名输入 | 仓库 Secrets：`TAURI_SIGNING_PRIVATE_KEY`（私钥全文）、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD` |
+
+发版次序（顺序错了用户收不到更新）：
+
+1. 递增 `src-tauri/tauri.conf.json` 的 `version`（客户端靠它判新旧，不递增就永远「已是最新」）；
+2. 打 `v<版本>` tag 或在 Actions 手动 run `release`，产出 **draft** Release；
+3. **必须点 Publish**：`latest.json` 走的是 `/releases/latest/download/`，draft 与 prerelease 都取不到（404）。
+
+换密钥或首次配好后，验一次「配置里的公钥」和「Secrets 里那把私钥」是不是成对——私钥带口令，只能由持钥人签一次再比公开的 keyid：
+
+```bash
+echo probe > %TEMP%\upd_probe.txt
+npx tauri signer sign -f %USERPROFILE%\.tauri\workduoagent.key %TEMP%\upd_probe.txt
+node scripts/check_updater.mjs --verify-sig %TEMP%\upd_probe.txt.sig
+```
+
+不成对时所有客户端都会报签名校验失败，所以这一步在首跑 CI 之前做完。
 
 ## 项目结构
 
