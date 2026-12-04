@@ -140,6 +140,7 @@ pnpm run tauri        # 启动开发模式（前端 + Rust 联调），数据目
 | `pnpm typecheck` | 前端类型检查 |
 | `pnpm test` | 前端单元测试 |
 | `pnpm lint` | ESLint 检查 |
+| `pnpm check:sidecars` | Sidecar 对账：`externalBin` / `binaries/` 实体 / `capabilities` 授权 / CI 矩阵四处是否自洽 |
 | `cargo test --manifest-path src-tauri/Cargo.toml` | 后端测试 |
 
 ## 构建
@@ -157,6 +158,19 @@ pnpm tauri build
 | Linux | `src-tauri/target/release/bundle/deb/`、`rpm/`、`AppImage/` |
 
 > 跨平台打包需在对应系统上执行：macOS 的 `.app` / `.dmg` 只能在 macOS 构建。
+
+### CI 跨平台构建
+
+`.github/workflows/release.yml` 在 Windows x64 / macOS arm64 / macOS x64 / Linux x64 四档上跑 `tauri build`，产物进 **draft** Release（不自动公开，点 Publish 由人决定）。
+
+Sidecar（`micromamba` / `bun`）随仓库入库，`tauri build` 按 `-<target-triple>` 后缀取文件，所以：
+
+- 每档 build 前先跑 `node scripts/check_sidecars.mjs --require-target <triple> --probe`，缺文件、少可执行位、版本对不上都在几十秒内报红，不用等 Rust 编完；
+- 换或加二进制后必须重新记账：`node scripts/check_sidecars.mjs --record`（基线见 `scripts/sidecars.lock.json`）；
+- 非 Windows 档的二进制必须以 `100755` 入库（`git update-index --chmod=+x`），否则 Linux/macOS 检出后不可执行；
+- 带 `--target` 构建时产物在 `src-tauri/target/<triple>/release/bundle/`，不是上面的本地路径。
+
+> 未接 Apple 证书与 updater 签名，macOS 产物未签名；Linux arm64 未进矩阵（缺 `binaries/bun-aarch64-unknown-linux-gnu`）。
 
 ## 项目结构
 

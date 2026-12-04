@@ -1,0 +1,67 @@
+{
+  "_note": "scripts/check_sidecars.mjs --record 生成。blob 变了必须重新记账，并在 PR 里说明换了哪个上游版本。",
+  "sidecars": {
+    "micromamba": {
+      "version": "2.8.1",
+      "versionMeasuredBy": "x86_64-pc-windows-msvc 档实测 --version；其余五档为内嵌版本串比对",
+      "files": {
+        "micromamba-aarch64-apple-darwin": {
+          "bytes": 14529888,
+          "blob": "a57d7f071d0096709a3165e48aad04c50e199344",
+          "mode": "100755"
+        },
+        "micromamba-aarch64-pc-windows-msvc.exe": {
+          "bytes": 10709504,
+          "blob": "f442ba9554db558b428b3ee7a6c3b74469d30b17",
+          "mode": "100644"
+        },
+        "micromamba-aarch64-unknown-linux-gnu": {
+          "bytes": 21888776,
+          "blob": "d852d5db66c27fb7983fa49c6815b6bf9769e926",
+          "mode": "100755"
+        },
+        "micromamba-x86_64-apple-darwin": {
+          "bytes": 16255480,
+          "blob": "8623b4f216d3af7d9c65d95b0550f09070373af6",
+          "mode": "100755"
+        },
+        "micromamba-x86_64-pc-windows-msvc.exe": {
+          "bytes": 11405824,
+          "blob": "ab265b72f056f94d8cfad1a926a36cc77ef17214",
+          "mode": "100644"
+        },
+        "micromamba-x86_64-unknown-linux-gnu": {
+          "bytes": 18177704,
+          "blob": "e1d5e63216dffef6638529bf0dba43c74894a88e",
+          "mode": "100755"
+        }
+      }
+    },
+    "bun": {
+      "version": "1.4.1",
+      "versionMeasuredBy": "x86_64-pc-windows-msvc 档实测 --version；其余三档为内嵌版本串比对",
+      "files": {
+        "bun-aarch64-apple-darwin": {
+          "bytes": 61966528,
+          "blob": "0338d9e389e5aa4bdfb7a17756a7ec67f329ade1",
+          "mode": "100755"
+        },
+        "bun-x86_64-apple-darwin": {
+          "bytes": 69333216,
+          "blob": "30527f032ef01c911d41cc2b4ee331842bc89c2a",
+          "mode": "100755"
+        },
+        "bun-x86_64-pc-windows-msvc.exe": {
+          "bytes": 86169176,
+          "blob": "df045f193f3116da55f30196052a32c4393754ca",
+          "mode": "100644"
+        },
+        "bun-x86_64-unknown-linux-gnu": {
+          "bytes": 79553888,
+          "blob": "f737adadf5de6b70f1564af2e2ae4180e10fcb31",
+          "mode": "100755"
+        }
+      }
+    }
+  }
+}

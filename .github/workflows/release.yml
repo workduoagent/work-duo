@@ -1,0 +1,125 @@
+# 三平台安装包构建：Windows x64 / macOS arm64 / macOS x64 / Linux x64
+#
+# 触发：打 `v*` tag，或 Actions 页面手动 Run workflow（产物进 **draft** release，
+#       不自动公开发布 —— 点 Publish 的按钮始终留给人）。
+#
+# 🔴 与 sidecar 相关的三条硬约束（改这个文件前先读）：
+#
+#  ① 本 workflow **不做全量 sparse-checkout**：`src-tauri/binaries/`（约 386MB）随仓库入库，
+#     tauri build 在打包期就要读到带 triple 后缀的实体文件，缺档直接失败。
+#     所以这里刻意用完整检出（与 ci.yml 的排除策略相反，别照搬）。
+#
+#  ② `--target` 三档全部显式传给 tauri build，且 `check_sidecars.mjs --require-target`
+#     在 build **之前**跑。理由：缺 sidecar 时报错埋在 tauri 打包末尾，一轮要等 Rust 全编完
+#     （单档 20 分钟量级）才看得见；机检放在依赖安装之前，几秒就红。
+#
+#  ③ 非 .exe 档必须带可执行位。仓库里这批二进制曾长期以 100644 入库（Windows 本机看不出来），
+#     Linux/macOS 检出后装进包里就是 EACCES。机检读 git index 模式位，本地 `pnpm check:sidecars` 即可拦。
+#
+# 配置依据（2026-12 官方文档核对）：
+#   · sidecar 命名与权限：https://v2.tauri.app/develop/sidecar/
+#   · GitHub 发布流水线范例（tauri-action@v1 / ubuntu 依赖清单 / macOS 未签名注意）：
+#     https://v2.tauri.app/distribute/pipelines/github/
+#   · Linux 系统依赖：https://v2.tauri.app/start/prerequisites/
+#
+# 未做（有意留白，不是漏）：
+#   · 无 Apple 证书 → macOS 产物未签名。Apple Silicon 用户下载后若被判定 damaged，
+#     按 https://v2.tauri.app/distribute/sign/macos/#ad-hoc-signing 配 ad-hoc 签名身份。
+#   · Linux arm64 未进矩阵：`binaries/bun-aarch64-unknown-linux-gnu` 不存在，加档前先补 bun。
+#   · 未接 updater：`plugins.updater` 与 `TAURI_SIGNING_PRIVATE_KEY` 都还没配，
+#     接了才能自动发布更新包。
+
+name: release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x64
+            platform: 'windows-latest'
+            target: x86_64-pc-windows-msvc
+          - label: macos-arm64
+            platform: 'macos-latest'
+            target: aarch64-apple-darwin
+          - label: macos-x64
+            platform: 'macos-latest'
+            target: x86_64-apple-darwin
+          - label: linux-x64
+            platform: 'ubuntu-22.04'
+            target: x86_64-unknown-linux-gnu
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: install dependencies (ubuntu only)
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: setup rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      # ② 先验 sidecar 再装依赖：缺档要在几十秒内报出来，不要等 Rust 编完。
+      #    --probe 会真的执行本档二进制取 --version，与台账版本比对（每档各验自己那份）。
+      - name: check sidecars
+        run: node scripts/check_sidecars.mjs --require-target ${{ matrix.target }} --probe
+
+      - name: install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: tauri build + draft release
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          # __VERSION__ 取 src-tauri/tauri.conf.json 的 version：同一版本号重复发布会命中
+          # 同一个 tag，发布前先把 version 递增。
+          tagName: v__VERSION__
+          releaseName: 'WorkDuo v__VERSION__'
+          releaseBody: '三平台安装包由 CI 构建。sidecar（micromamba / bun）已随包打入，无需预装 Python 或 Node。'
+          releaseDraft: true
+          prerelease: false
+          args: --target ${{ matrix.target }}
+
+      # tauri-action 已经把产物传进 draft release；这里再存一份，方便只看 Actions 的人下载
+      - name: upload bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundles-${{ matrix.label }}
+          path: |
+            src-tauri/target/${{ matrix.target }}/release/bundle/**
+          if-no-files-found: error
