@@ -509,7 +509,7 @@ function pickAgent(def, state) {
 function memoryRow(id) {
   const d = db()
   try {
-    const r = d.prepare('SELECT id, key, category, ref_count, anchored, last_recalled_at, updated_at FROM agent_memories WHERE id = ?').get(id)
+    const r = d.prepare('SELECT id, key, category, ref_count, anchored, last_recalled AS last_recalled_at, updated_at FROM agent_memories WHERE id = ?').get(id)
     return r || null
   } catch (e) {
     return { error: e.message.slice(0, 120) }
