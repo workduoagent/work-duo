@@ -301,6 +301,22 @@ async function driveRun(runId, agentId, { maxMs, decide = 'approve' }) {
 }
 
 async function dispatch({ caseId, def, prompt, agentId, agentIdentifier, projectId, decide = 'approve' }) {
+  // 一个角色同时只能跑一次（实测报"已有任务正在运行"）。上一例若是超时被取消，
+  // 引擎侧还需要几秒收尾——这里等而不是记错，否则一次超时会连锁把后面所有例打成"异常"。
+  for (let i = 0; i < 20; i++) {
+    try {
+      return await dispatchOnce({ caseId, def, prompt, agentId, agentIdentifier, projectId, decide })
+    } catch (e) {
+      if (!String(e.message).includes('已有任务正在运行')) throw e
+      log('  [等待角色空闲] ' + (i + 1) + '/20')
+      try { await callTool('agent_cancel_task', { agentId }) } catch {}
+      await sleep(15_000)
+    }
+  }
+  throw new Error('角色 5 分钟内没有空闲')
+}
+
+async function dispatchOnce({ caseId, def, prompt, agentId, agentIdentifier, projectId, decide = 'approve' }) {
   const sessionId = await ensureSession(agentIdentifier, projectId, caseId)
   const rd = unw(await callTool('agent_round_create', { payload: { sessionId, roundIndex: Date.now() % 100000, userQuestion: prompt.slice(0, 60) } }))
   const rt = unw(await callTool('agent_run_task', { agentId, prompt, sessionId, roundId: rd?.id, workspace: REPO, ...(def.expectedArtifacts?.length ? { expectedArtifacts: def.expectedArtifacts } : {}) }, { timeoutMs: 30_000 }))
