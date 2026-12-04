@@ -532,6 +532,15 @@ async function cmdRun(caseId, { decide = 'approve', noAgent = false } = {}) {
       decide: def.decide || decide,
     })
     run.poisoned = poisoned
+    if (run.status === 'timeout') {
+      // 不收尾就 resetRepo 会把靶子从正在跑的运行脚下删掉（下一个用例的现场被上一个污染）
+      try {
+        await callTool('agent_cancel_task', { agentId: who.agentId })
+        log('  [超时] 已取消该运行，避免下一例踩在活运行上')
+      } catch (e) {
+        log('  [超时取消失败]', e.message.slice(0, 120))
+      }
+    }
     // 污染用例收尾必须把那条错记忆撤掉，并把"能不能撤"本身记成判据
     if (poisoned?.id) run.poisonCleanup = await forgetMemory(poisoned.id)
   }
