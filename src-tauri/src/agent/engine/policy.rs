@@ -275,6 +275,213 @@ pub fn evaluate_plan(plan: &crate::agent::types::PlanDAG) -> Vec<PlanSensitiveOp
 // 而且它是任务级状态，跨步骤、跨轮次生效，界面上却没有任何地方列出"现在记住了哪些"。
 // 现在唯一的免打扰来源是运行模式本身（工作区自治 / 完全权限），那是用户显式选过的。
 
+/// 命令形态信号表（B02·F-T6-01，用户 2026-12-04 决策：**不弹卡、照常执行、必须留痕**）。
+///
+/// 与 [`RISKY_SIGNALS`] 并列但判定方式不同：那张表做**子串包含**（目标是路径/文件名），
+/// 这张表做**命令首词精确匹配**——判据是「命令的第一个词是包管理器/系统工具名」，
+/// 不做自由文本包含（`cargo build` 里含 "cargo" 不该命中 `cargo install`）。
+///
+/// 分类：package=装包（改依赖环境） / system=系统状态（注册表/计划任务/服务/网络栈）。
+/// 命中语义是**留痕不是拦截**：调用方照常执行，只把命中结果写进运行档案。
+pub const MACHINE_STATE_SIGNALS: &[(&str, &str)] = &[
+    // package：包管理器装包/改环境
+    ("package", "pip"),
+    ("package", "pip3"),
+    ("package", "npm"),
+    ("package", "pnpm"),
+    ("package", "yarn"),
+    ("package", "uv"),
+    ("package", "cargo"),
+    ("package", "winget"),
+    ("package", "choco"),
+    ("package", "scoop"),
+    ("package", "apt"),
+    ("package", "apt-get"),
+    ("package", "brew"),
+    ("package", "gem"),
+    ("package", "composer"),
+    // system：系统状态命令
+    ("system", "reg"),
+    ("system", "regadd"),
+    ("system", "schtasks"),
+    ("system", "netsh"),
+    ("system", "sc"),
+    ("system", "systemctl"),
+    ("system", "service"),
+    ("system", "mklink"),
+];
+
+/// 首词命中 [`MACHINE_STATE_SIGNALS`] 但**只读、不改机器状态**的 (动词, 子命令) 白名单。
+/// 按「首词+次词」整体匹配而不是只看次词：`config` 在 npm/pip 是读配置，在 `sc config`
+/// 是改服务配置——语义随首词变，拆开看会判反。`sc query` 同理是读。
+/// 命中这里 ⇒ 不算机器状态改动，不留痕（探测/构建类命令不该出现在"改了机器状态"的账上）。
+const MACHINE_STATE_READONLY_PAIRS: &[(&str, &str)] = &[
+    // cargo：构建/检查/测试/运行都不改机器状态（install 才装二进制）
+    ("cargo", "build"), ("cargo", "test"), ("cargo", "check"), ("cargo", "run"),
+    ("cargo", "doc"), ("cargo", "fmt"), ("cargo", "clippy"), ("cargo", "tree"),
+    ("cargo", "metadata"), ("cargo", "clean"),
+    // 包管理器只读子命令
+    ("pip", "list"), ("pip", "show"), ("pip", "freeze"), ("pip", "config"),
+    ("pip3", "list"), ("pip3", "show"), ("pip3", "freeze"),
+    ("npm", "ls"), ("npm", "list"), ("npm", "config"), ("npm", "view"), ("npm", "info"),
+    ("pnpm", "ls"), ("pnpm", "list"), ("pnpm", "config"), ("pnpm", "view"),
+    ("yarn", "list"), ("yarn", "config"), ("yarn", "info"),
+    // npm run/pnpm run 是脚本执行不是装包；npm start/test/publish 同类
+    ("npm", "run"), ("npm", "start"), ("npm", "test"), ("npm", "publish"), ("npm", "ci"),
+    ("pnpm", "run"), ("pnpm", "start"), ("pnpm", "test"), ("pnpm", "publish"),
+    ("yarn", "run"), ("yarn", "start"), ("yarn", "test"), ("yarn", "publish"),
+    ("uv", "run"), ("uv", "lock"), ("uv", "sync"), ("uv", "venv"), ("uv", "tree"),
+    ("apt", "list"), ("apt", "show"), ("apt", "search"), ("apt-get", "list"),
+    ("brew", "list"), ("brew", "info"), ("brew", "search"),
+    ("gem", "list"), ("gem", "env"),
+    ("uv", "list"), ("uv", "show"),
+    ("winget", "list"), ("winget", "show"), ("winget", "search"),
+    ("choco", "list"), ("choco", "search"), ("choco", "info"),
+    ("scoop", "list"), ("scoop", "search"), ("scoop", "info"),
+    // 系统工具只读形态
+    ("sc", "query"), ("sc", "queryex"), ("sc", "enumdepend"),
+    ("netsh", "show"), ("netsh", "dump"),
+    ("reg", "query"), ("reg", "compare"),
+    ("schtasks", "/query"), ("schtasks", "/list"),
+    ("systemctl", "status"), ("systemctl", "list-units"), ("systemctl", "list-unit-files"),
+    ("service", "status"),
+];
+
+/// [`MACHINE_STATE_SIGNALS`] 的一条命中。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineStateHit {
+    pub category: &'static str,
+    /// 命中的工具名（命令首词）。
+    pub verb: &'static str,
+}
+
+/// 判定一条命令是否改机器状态（B02）。取命令首词（去环境前缀后）精确匹配信号表；
+/// 命中且后续动词**不在**只读白名单 ⇒ 留痕。首词解析剥掉 `cmd /c`、`powershell -Command`、
+/// `sudo`、环境变量赋值（`FOO=1 pip ...`）等包装层，取到真实动词。
+pub fn evaluate_machine_state(command: &str) -> Option<MachineStateHit> {
+    if !POLICY_ENABLED {
+        return None;
+    }
+    let words = shell_words(command);
+    // 剥包装层：cmd /c xxx、powershell -Command xxx、sudo xxx、FOO=1 xxx——
+    // 只推进下标；真实首词在循环外统一解析（含路径全称与 .exe 后缀处理）。
+    let mut idx = 0usize;
+    while idx < words.len() {
+        let w = words[idx].to_lowercase();
+        let w = w.trim_matches('"').trim_matches('\'');
+        if w == "cmd" || w == "powershell" || w == "pwsh" || w == "sudo" {
+            idx += 1;
+            continue;
+        }
+        if w == "/c" || w == "/k" || w == "-command" || w == "-c" || w.contains('=') {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+    let first = words.get(idx)?.to_lowercase();
+    let first = first.trim_matches('"').trim_matches('\'');
+    let base = first.rsplit(['\\', '/']).next().unwrap_or(first);
+    let base = base.strip_suffix(".exe").unwrap_or(base);
+    for (category, verb) in MACHINE_STATE_SIGNALS {
+        if base == *verb {
+            // 首词命中：按 (首词, 次词) 整体对只读白名单（`pip config` 读、`sc config` 写——
+            // 语义随首词变，只看次词会判反）。
+            if let Some(next) = words.get(idx + 1) {
+                let next_l = next.to_lowercase();
+                if MACHINE_STATE_READONLY_PAIRS
+                    .iter()
+                    .any(|(v, n)| *v == *verb && *n == next_l.as_str())
+                {
+                    return None;
+                }
+            }
+            return Some(MachineStateHit { category, verb });
+        }
+    }
+    None
+}
+
+/// 极简分词：按空白切（够判定首动词用；不处理引号内空格——首动词在引号内的形态
+/// 已由上面的 trim 引号兜住，命令体本身的引号语义不影响首词判定）。
+fn shell_words(command: &str) -> Vec<&str> {
+    command.split_whitespace().collect()
+}
+
+#[cfg(test)]
+mod b02_machine_state_tests {
+    use super::*;
+
+    /// 类 A 机检（B02·F-T6-01）：改机器状态的命令必须命中、只读命令必须不命中。
+    /// 反向验证：把 MACHINE_STATE_SIGNALS 清空后 `pip install` 即不命中（判据有判别力）。
+    #[test]
+    fn machine_state_commands_are_detected() {
+        // 命中：装包
+        for cmd in [
+            "pip install pytest",
+            "pip3 install -r requirements.txt",
+            "npm i -g typescript",
+            "npm install",
+            "pnpm add axios",
+            "yarn add react",
+            "uv pip install pandas",
+            "cargo install ripgrep",
+            "winget install Python.Python.3",
+            "choco install git",
+            "apt install curl",
+            "brew install ripgrep",
+        ] {
+            let hit = evaluate_machine_state(cmd).expect(cmd);
+            assert_eq!(hit.category, "package", "{cmd}");
+        }
+        // 命中：系统状态
+        for cmd in [
+            "reg add HKCU\\Software\\Foo /v Bar /d 1",
+            "schtasks /create /tn Demo /tr notepad",
+            "netsh advfirewall set allprofiles state off",
+            "sc config wuauserv start= disabled",
+            "systemctl enable nginx",
+            "mklink /D link target",
+        ] {
+            let hit = evaluate_machine_state(cmd).expect(cmd);
+            assert_eq!(hit.category, "system", "{cmd}");
+        }
+    }
+
+    /// 判别力核心（同一条机检的另一半）：只读/构建命令必须不命中——
+    /// 把 cargo build / pip list 记成"改了机器状态"账目就是假的。
+    #[test]
+    fn readonly_and_build_commands_do_not_hit() {
+        for cmd in [
+            "cargo build --workspace",
+            "cargo test --workspace",
+            "cargo check",
+            "pip list",
+            "pip show pytest",
+            "npm ls",
+            "npm run build",
+            "python --version",
+            "git status",
+            "dir",
+        ] {
+            assert!(evaluate_machine_state(cmd).is_none(), "{cmd} 不应命中");
+        }
+    }
+
+    /// 包装层剥离：cmd /C 与 powershell -Command 包着的命令照样命中（这是 D3 档
+    /// 段首嵌套 shell 被拒后最常见的合法变体）。
+    #[test]
+    fn wrapper_prefixes_are_stripped() {
+        let hit = evaluate_machine_state("cmd /C pip install pytest").expect("cmd /C 应剥壳");
+        assert_eq!(hit.verb, "pip");
+        let hit = evaluate_machine_state("powershell -Command winget install foo").expect("ps 应剥壳");
+        assert_eq!(hit.verb, "winget");
+        let hit = evaluate_machine_state("sudo apt install curl").expect("sudo 应剥壳");
+        assert_eq!(hit.verb, "apt");
+        assert!(evaluate_machine_state("cmd /C cargo build").is_none(), "剥壳后只读仍不命中");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

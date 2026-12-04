@@ -604,7 +604,7 @@ pub fn register_native_tools(registry: &mut ToolRegistry, app: &AppHandle, sandb
     registry.register(Arc::new(memory::SubmitStepResultTool));
     if !sandbox_enabled {
         // 非沙箱（宿主）模式：提供宿主 shell 直接执行；沙箱运行时未启用，不注册。
-        registry.register(Arc::new(ExecuteCommandTool));
+        registry.register(Arc::new(ExecuteCommandTool { app: app.clone() }));
     } else {
         // 沙箱模式（方案 A，与 execute_command 对称）：沙箱开启时注册 Python / Node 沙箱工具，
         // 不提供宿主 shell（模型只能在隔离运行时内执行代码）；planner 能力大纲同步列出沙箱条目，
@@ -801,7 +801,10 @@ mod behavior_tests {
             ("native__move_path", E::OutsideWrite, false, Box::new(MovePathTool)),
             ("native__delete_path", E::OutsideWrite, false, Box::new(DeletePathTool)),
             ("native__zip_extract", E::OutsideWrite, false, Box::new(ZipExtractTool)),
-            ("native__execute_command", E::OutsideWrite, false, Box::new(ExecuteCommandTool)),
+            // execute_command 持 AppHandle（B02 留痕用）无法无运行时实例化，本静态清单不含它；
+            // 其档位断言走 ToolRegistry::effect_audit() 全量对账（建表时 debug 输出），
+            // 上面那一行是注释掉的原始判据，改动时对照：
+            // ("native__execute_command", E::OutsideWrite, false, ...)，
             ("native__http_request", E::External, false, Box::new(HttpRequestTool)),
         ];
         for (name, eff, diverges, t) in cases {

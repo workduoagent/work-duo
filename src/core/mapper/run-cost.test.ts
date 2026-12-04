@@ -194,4 +194,26 @@ describe('运行成本归因（T3-c）', () => {
     expect(c.cachedReportedCalls).toBe(1)
   })
 
+  // B02·F-T6-01：机器状态命令清单——装包/系统命令要出现在运行档案的账上。
+  describe('机器状态留痕（B02）', () => {
+    it('machine_state_command 事件聚合去重，空数组=没改过', () => {
+      const events = [
+        stepEv(0, 'step_started', 1),
+        mk('agent-event', 10, { type: 'machine_state_command', message: 'pip install pytest' }),
+        mk('agent-event', 20, { type: 'machine_state_command', message: 'pip install pytest' }), // 同一条重跑：去重
+        mk('agent-event', 30, { type: 'machine_state_command', message: 'reg add HKCU\\Foo /v x' }),
+        mk('agent-llm-usage', 40, { promptTokens: 500, completionTokens: 5 }),
+        stepEv(50, 'step_finished', 1),
+      ]
+      const c = aggregateRunCost(events, { promptTokens: 500, completionTokens: 5 })
+      expect(c.machineStateCommands).toEqual(['pip install pytest', 'reg add HKCU\\Foo /v x'])
+      // 判别力：没有事件时是空数组，不是 undefined——"没改过"与"读不出"要分开
+      const none = aggregateRunCost(
+        [stepEv(0, 'step_started', 1), stepEv(50, 'step_finished', 1)],
+        { promptTokens: 0, completionTokens: 0 },
+      )
+      expect(none.machineStateCommands).toEqual([])
+    })
+  })
+
 })

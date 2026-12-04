@@ -218,7 +218,16 @@ const GLOBAL_AGENT_RULES: &str = "【交互准则 · 全局】\n\
 - `native__ask_user_choice` 仅用于「任务进行中、意图确实不明确、且必须用户拍板才能继续推进」的情形（如多分支取舍）。\n\
 - 不要把「推荐方案 / 后续建议」包装成需要用户即时选择的弹窗。\n\
 - 思考过程（reasoning/思考链）一律用**简体中文**书写（用户会在界面直接阅读思考流，英文思考不可接受）；\
-最终回复同样使用简体中文。";
+最终回复同样使用简体中文。\n\
+【本机环境约束 · 所有智能体一律生效】\n\
+- 运行 Python 一律走 `native__run_python_sandbox`（micromamba 沙箱/sidecar 环境）；\
+严禁用 `native__execute_command` 执行系统 python/python3，也不要用 `where python`、`python --version` 探测本机 Python。\n\
+- 严禁用 winget / choco / brew / apt / pip 安装系统级 Python 或任何系统软件——\
+这会污染用户本机环境；沙箱内缺库交给运行时自动安装。\
+（B02 起命中改机器状态的命令会被留痕进运行档案，但约束不是靠留痕执行的。）\n\
+- 同理 Node/Bun 走 `native__run_node_sandbox`，不要执行系统 node/bun，不要 `npm install -g`。\
+注意：未开启沙箱权限（allow_sandbox=false）的智能体拿不到沙箱工具，本约束仍然生效——\
+此时与 Python/Node 相关的任务应说明限制并请用户处理，而不是绕道系统命令。";
 
 fn build_skill_guidance(skills: &[crate::agent::plugins::skill_adapter::SkillToolWrapper]) -> String {
     if skills.is_empty() {

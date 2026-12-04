@@ -747,6 +747,29 @@ export default function RunRecordsPage() {
                     </li>
                   )}
                 </ul>
+                {cost.machineStateCommands.length > 0 && (
+                  /*
+                    B02·F-T6-01（用户 12-04 决策：改机器状态的命令照常执行但必须留痕）。
+                    这行不是装饰：用户复核"它到底在我机器上干了什么"时，这里就是那本账——
+                    装过的包、改过的服务/注册表，一条一个命令原文（已按发生顺序去重）。
+                  */
+                  <div className="runs__machine-state">
+                    <h4 className="runs__detail-sub">
+                      <Gauge size={14} />
+                      改了机器状态的命令（{cost.machineStateCommands.length} 条）
+                    </h4>
+                    <ul className="runs__cost">
+                      {cost.machineStateCommands.map((cmd) => (
+                        <li key={cmd} className="runs__cost-row is-muted">
+                          <span className="runs__cost-step">⚙</span>
+                          <span className="runs__cost-title" title={cmd}>
+                            <code>{cmd}</code>
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
                 {/*
                   对账行说的是三条**互相独立**的判据，不是一句恒等式。
                   第一版这里写的是"三桶相加=记账"，可第三桶本来就是减法来的——

@@ -672,6 +672,74 @@ pub fn emit_tool_finished(app: &AppHandle, step: &ToolStep) {
     );
 }
 
+/// 机器状态命令留痕（B02·F-T6-01，用户 2026-12-04 决策：不弹卡、照常执行、必须留痕）。
+///
+/// `execute_command` 命中 [`policy::MACHINE_STATE_SIGNALS`](crate::agent::engine::policy::
+/// MACHINE_STATE_SIGNALS) 时发射：进 `agent_run_trace` 事件流（运行档案页与
+/// `agent_get_run_trace` 可回读），前端把它聚合成"这次运行改了机器状态：…"的人读记录。
+/// 与 `tool_finished` 并存不重复——这条的语义是"这次命令**改了机器状态**"，
+/// 不是"这次工具调用结束"。
+pub fn emit_machine_state_command(
+    app: &AppHandle,
+    command: &str,
+    category: &str,
+    verb: &str,
+) {
+    record_machine_state_event(command, category, verb);
+    emit_payload_only(app, EVT_AGENT_EVENT, &serde_json::json!({
+        "type": "machine_state_command",
+        "message": crate::agent::engine::runtime::clip(command, 300),
+        "plan": { "category": category, "verb": verb },
+    }));
+}
+
+/// 只写轨迹桶不发前端总线（B02 机检用：无 App 运行时也能验证留痕可观测）。
+/// 生产路径经 [`emit_machine_state_command`]；两者共用本函数落桶，行为一致。
+pub fn record_machine_state_event(command: &str, category: &str, verb: &str) {
+    push_event(
+        EVT_AGENT_EVENT,
+        &serde_json::json!({
+            "type": "machine_state_command",
+            "message": crate::agent::engine::runtime::clip(command, 300),
+            "plan": { "category": category, "verb": verb },
+        }),
+    );
+}
+
+/// 测试探测点：数当前轨迹桶里带某 type 标记的事件条数（B02 留痕可观测性判定）。
+#[cfg(test)]
+pub(crate) fn trace_event_count_of(event_type: &str) -> usize {
+    let rid = current_run_id();
+    let map = run_traces().lock().unwrap_or_else(|e| e.into_inner());
+    map.get(&rid)
+        .map(|b| {
+            b.events
+                .iter()
+                .filter(|e| {
+                    e.get("payload")
+                        .and_then(|p| p.get("type"))
+                        .and_then(|t| t.as_str())
+                        .map(|t| t == event_type)
+                        .unwrap_or(false)
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// 只发前端总线不落桶（供需要把"落桶"与"推送"拆开校验的调用方使用）。
+fn emit_payload_only(app: &AppHandle, event: &str, payload: &impl Serialize) {
+    let mut value = serde_json::to_value(payload).unwrap_or(serde_json::Value::Null);
+    if let Some(obj) = value.as_object_mut() {
+        if let Some(sid) = current_session_id() {
+            obj.insert("sessionId".to_string(), serde_json::Value::String(sid));
+        }
+    }
+    if let Err(e) = app.emit(event, &value) {
+        tracing::warn!("[agent] emit `{event}` failed: {e}");
+    }
+}
+
 /// 模型流式文本片段。
 pub fn emit_text_chunk(app: &AppHandle, text: &str, done: bool) {
     // 自测闭环：累计正文回复片段（与前端流式推送解耦，独立落轨迹缓冲）。

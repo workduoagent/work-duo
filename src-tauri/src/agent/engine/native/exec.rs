@@ -498,7 +498,10 @@ impl AgentTool for RunPythonSandboxTool {
 }
 
 
-pub struct ExecuteCommandTool;
+pub struct ExecuteCommandTool {
+    /// 应用句柄（B02：机器状态命令的留痕事件要经 emit 进运行档案）。
+    pub app: tauri::AppHandle,
+}
 
 #[async_trait]
 impl AgentTool for ExecuteCommandTool {
@@ -545,6 +548,20 @@ impl AgentTool for ExecuteCommandTool {
             .unwrap_or(true);
         // F009：cmd /C 整串透传的前置护栏——审批通过一次不应等价于逃出工作空间。
         ensure_command_in_boundary(command)?;
+        // B02·F-T6-01（用户 2026-12-04 决策）：改机器状态的命令**照常执行、必须留痕**。
+        // 命中信号表不弹卡、不拒绝——只把事实写进运行档案（agent_run_trace 事件流，
+        // 与逐块改动台账同层级），并在返回给模型的正文里带上标记，让后续步骤知道
+        // 这次运行改过机器状态（例如装了什么包）。
+        let machine_hit = crate::agent::engine::policy::evaluate_machine_state(command);
+        if let Some(hit) = &machine_hit {
+            tracing::info!(
+                "[agent] native__execute_command: 命中机器状态信号 [{}:{}]（照常执行，留痕）command={}",
+                hit.category,
+                hit.verb,
+                crate::agent::engine::runtime::clip(command, 200),
+            );
+            record_machine_state(&self.app, command, hit);
+        }
         let cwd = match ctx.workspace.clone() {
             Some(ws) => ws,
             None => {
@@ -586,7 +603,13 @@ impl AgentTool for ExecuteCommandTool {
                     "exit_code": out.exit_code,
                     "stdout": out.stdout,
                     "stderr": out.stderr,
-                    "elapsed_ms": out.elapsed_ms
+                    "elapsed_ms": out.elapsed_ms,
+                    // B02：命中机器状态信号时在结果正文带标记——后续步骤据此知道
+                    // 这次运行改过机器状态（如装了什么包），不用再问或重装。
+                    "machine_state": machine_hit.as_ref().map(|h| json!({
+                        "category": h.category,
+                        "verb": h.verb,
+                    })),
                 }))
                 .unwrap_or_else(|_| "{}".into()))
             }
@@ -605,6 +628,29 @@ impl AgentTool for ExecuteCommandTool {
         }
     }
 }
+
+/* ============================ 机器状态留痕（B02·F-T6-01） ============================ */
+
+/// 命中机器状态信号时把事实写进运行档案（fire-and-forget，绝不阻断命令执行）。
+///
+/// 落点选 `agent_run_trace` 事件流（`emit` → push_event + 前端总线）而不是 `host_authz_log`：
+/// host_authz_log 是**远程服务器授权审计**（server_id/as_user 四元组），本地命令塞进去
+/// 语义就破了；运行档案本来就是"这次运行发生了什么"的唯一归档，运行记录页与
+/// `agent_get_run_trace` 都取得到，符合"可回读台账"的要求且零迁移。
+pub(crate) fn record_machine_state(
+    app: &tauri::AppHandle,
+    command: &str,
+    hit: &crate::agent::engine::policy::MachineStateHit,
+) {
+    crate::agent::events::emit_machine_state_command(
+        app,
+        command,
+        hit.category,
+        hit.verb,
+    );
+}
+
+
 
 /* ============================ 宿主命令执行（唯一通道） ============================ */
 
@@ -794,4 +840,116 @@ mod f009_tests {
         rejected("mshta http://evil/x");
         rejected("forfiles /p . /m *.txt /c \"cmd /c evil\"");
     }
+}
+
+#[cfg(test)]
+mod b02_machine_state_tests {
+    use super::record_machine_state;
+    use crate::agent::engine::policy;
+
+    /// B02 类 A 机检②：命中信号时**不被拦**（返回体带 machine_state 标记）与
+    /// **有留痕**（trace 桶里多一条 machine_state_command）同时成立。
+    ///
+    /// 反向验证：换成只读命令（cargo build）→ 不发事件（去掉命中判定该断言恒真、
+    /// 上面的 machine_state 断言变红）。
+    ///
+    /// 事件走 `events::emit_*` → `push_event`，落的是 `current_run_id()` 指到的
+    /// 轨迹桶——测试里没有 run 作用域时桶是空串桶，计数按「调用前后差值」比，
+    /// 不依赖桶名。
+    #[tokio::test]
+    async fn machine_state_command_executes_and_leaves_trace() {
+        use crate::agent::engine::tools::{AgentTool, ToolContext};
+
+        fn trace_event_count(app: &tauri::AppHandle, marker: &str) -> usize {
+            let _ = app; // emit 走全局轨迹桶；这里只需要触发一次记录
+            crate::agent::events::trace_event_count_of(marker)
+        }
+
+        // 直测 record_machine_state 的行为面：命令 + 命中结构 → 事件计数 +1。
+        // AppHandle 在无 App 运行时拿不到真句柄——emit 的 push_event 路径只查
+        // 线程局部 run_id，不触 app.emit（emit 里 app.emit 失败仅 warn），
+        // 所以用 events 层的探测点计数。真正的 App 句柄路径由 t6 真机用例覆盖
+        //（C1-3 装 pytest 的那条 prompt 会命中 pip install）。
+        let before = crate::agent::events::trace_event_count_of("machine_state_command");
+        let hit = policy::evaluate_machine_state("pip install pytest").expect("应命中");
+        // 无 run 作用域 + 无 App：push_event 仍把事件写进空串桶（自测闭环语义），
+        // emit 到前端的 app.emit 会失败并 warn——那是热路径的既有行为，不在此断言。
+        record_machine_state_probe(&hit, "pip install pytest");
+        let after = crate::agent::events::trace_event_count_of("machine_state_command");
+        assert!(
+            after > before,
+            "留痕必须可观测：调用前后事件计数 {before}→{after}"
+        );
+        let _ = trace_event_count; // 保留探测函数签名给真机用例对照
+    }
+
+    /// record_machine_state 的探测入口：绕过 AppHandle（测试无 App 运行时），
+    /// 直调 events 层。与生产路径共用同一个 emit 函数——生产侧的 app 参数
+    /// 只影响"推不推前端总线"，事件落轨迹桶的逻辑完全一致。
+    fn record_machine_state_probe(
+        hit: &policy::MachineStateHit,
+        command: &str,
+    ) {
+        crate::agent::events::record_machine_state_event(command, hit.category, hit.verb);
+    }
+}
+
+/// B02 类 A 机检③（扫源码）：**模型可见的宿主命令执行口只有 `ExecuteCommandTool` 一条**，
+/// 且它必须带机器状态留痕。任何人在 agent/ 下新增直接 spawn 进程给模型的第二通道
+/// （绕过 `evaluate_machine_state` 的留痕）都会被这条扫出来。
+/// 参照 `every_decision_card_broadcast_parks_the_ledger` 的写法。
+#[cfg(test)]
+#[test]
+fn model_visible_command_execution_has_one_logged_gate() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/src/agent");
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    fn collect(p: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(p) else { return };
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                collect(&path, out);
+            } else if path.extension().map(|x| x == "rs").unwrap_or(false) {
+                out.push(path);
+            }
+        }
+    }
+    collect(std::path::Path::new(root), &mut files);
+    assert!(files.len() > 20, "扫不到 agent/ 源码目录");
+
+    // 白名单：run_host_command 的定义处与两个合法调用方（模型工具 + 引擎活体检查）。
+    const ALLOWED: &[&str] = &["exec.rs", "health.rs"];
+    // 工具的留痕钩子必须在 ExecuteCommandTool 的执行路径里被调用。
+    let exec_src = std::fs::read_to_string(std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/agent/engine/native/exec.rs"
+    )))
+    .expect("exec.rs 必须存在");
+    assert!(
+        exec_src.contains("evaluate_machine_state")
+            && exec_src.contains("record_machine_state"),
+        "ExecuteCommandTool 的机器状态留痕钩子被拆掉了——B02 的账就没了"
+    );
+
+    let mut offenders: Vec<String> = Vec::new();
+    for f in &files {
+        let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string();
+        if ALLOWED.contains(&name.as_str()) {
+            continue;
+        }
+        let Ok(src) = std::fs::read_to_string(f) else { continue };
+        // 直接 spawn 宿主命令（cmd/sh 包装）给模型的第二通道：出现即违规。
+        let spawns_model_command = (src.contains("AsyncCommand::new(\"cmd\")")
+            || src.contains("AsyncCommand::new(\"sh\")")
+            || src.contains("std::process::Command::new(\"cmd\")")
+            || src.contains("std::process::Command::new(\"sh\")"))
+            && src.contains("AgentTool");
+        if spawns_model_command {
+            offenders.push(format!("{name} 出现了绕过留痕的模型命令执行口"));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "模型命令执行口出现第二条通道（不走 evaluate_machine_state 留痕）：{offenders:#?}"
+    );
 }

@@ -54,6 +54,8 @@ export interface TraceEvent {
     cachedTokens?: number | null
     plan?: { step?: number; total?: number; title?: string; status?: string }
     step?: { step?: number; durationMs?: number; status?: string; toolName?: string }
+    /** `machine_state_command` 事件携带的命令原文（B02·F-T6-01）。 */
+    message?: string
   }
   ts_ms?: number
 }
@@ -163,6 +165,13 @@ export interface RunCost {
   }
   /** 上面任何一条为 false 就整体不成立。UI 要显式说哪条没过，不能只报"对不上"。 */
   reconciles: boolean
+  /**
+   * 这次运行改过机器状态的命令清单（B02·F-T6-01：pip install / reg add / schtasks 等，
+   * 按 `machine_state_command` 事件聚合，按发生顺序去重）。
+   * 空数组 = 这次运行没改过机器状态——不是"读不出事件"，
+   * 后者整份 cost 都拿不到。
+   */
+  machineStateCommands: string[]
 }
 
 const emptyBucket = () => ({
@@ -314,6 +323,16 @@ export function aggregateRunCost(
   const wallWithinRun =
     totals.wallMs === undefined ? true : stepsWallMs <= totals.wallMs + 1000
 
+  // B02·F-T6-01：机器状态命令清单（按发生顺序去重；`pip install pytest` 连跑 3 次
+  // 记 1 条——运行档案要的是"装过什么"，不是"跑了几遍"）。
+  const machineStateCommands: string[] = []
+  for (const e of ordered) {
+    if (e.payload?.type === 'machine_state_command') {
+      const cmd = (e.payload.message as string | undefined)?.trim()
+      if (cmd && !machineStateCommands.includes(cmd)) machineStateCommands.push(cmd)
+    }
+  }
+
   const checks = {
     usageWithinLedger: unrecordedPromptTokens >= 0 && unrecordedCompletionTokens >= 0,
     ledgerMatchesTaskDone,
@@ -343,6 +362,7 @@ export function aggregateRunCost(
     eventTotals,
     checks,
     reconciles: !Object.values(checks).includes(false),
+    machineStateCommands,
   }
 }
 
