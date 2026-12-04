@@ -1,6 +1,6 @@
 ---
 name: workduo-mcp
-description: WorkDuo 桌面应用（Tauri2 + React19）内建 MCP Server 的集成指南。面向外部编程工具（AI IDE / Agent 框架等任意支持 MCP 的客户端），说明如何将 127.0.0.1:18755/mcp（Streamable HTTP）注册为标准 MCP Server，并以 UI 级真实链路驱动 WorkDuo 全模块（Agent 对话 / 本地插件 / 知识库 / 记忆宫殿 / 技能中心）。覆盖：102 个工具分层（S3 起含小分队 squad_* 14 个；T5-c 起含续跑 agent_check_resume / agent_resume）、UI 级各模块流程、插件脚本范式（scripts/）、已知坑与根因修复。
+description: WorkDuo 桌面应用（Tauri2 + React19）内建 MCP Server 的集成指南。面向外部编程工具（AI IDE / Agent 框架等任意支持 MCP 的客户端），说明如何将 127.0.0.1:18755/mcp（Streamable HTTP）注册为标准 MCP Server，并以 UI 级真实链路驱动 WorkDuo 全模块（Agent 对话 / 本地插件 / 知识库 / 记忆宫殿 / 技能中心）。覆盖：88 个工具分层（T8 起小分队 squad_* 14 个已随协作功能移除；T5-c 起含续跑 agent_check_resume / agent_resume）、UI 级各模块流程、插件脚本范式（scripts/）、已知坑与根因修复。
 agent_created: true
 ---
 
@@ -36,7 +36,7 @@ MCP 客户端 **UI 级**驱动 WorkDuo 全模块。
 - 启动位置：`src-tauri/src/mcp_server.rs::start_mcp_server`，在 app setup 中以独立 std 线程监听。
 - 工具分层，共 **102** 个（前缀按工具名的第一段算，与 `mcp-contract-check.mjs` ① 的口径同一份算法：
   `agent_*` 41（含 `agent_server_bind`、T5-c 的 `agent_check_resume`/`agent_resume`）= 引擎层 + 模块发现层 + Agent/会话 UI 意图层，
-  `kb_*` 15、`squad_*` 14、`skill_*` 10、`memory_*` 9、`plugin_*` 8、`server_*` 5）。
+  `kb_*` 15、`skill_*` 10、`memory_*` 9、`plugin_*` 8、`server_*` 5。T8（2026-12-05）移除小分队：squad_* 14 个已删。
   引擎层含 `agent_get_run_progress`、`agent_sweep_orphan_rounds`、`agent_session_compact_status`、
   `agent_project_ensure`/`agent_project_list`、`agent_snapshot_list`/`agent_snapshot_rollback`。
   **别在文档或描述里写死工具计数之外的分层数字**——改一次工具就要漏改一处（2026-12-03 对账实锤：
@@ -65,8 +65,8 @@ WorkDuo 内建 MCP Server 是标准 Streamable HTTP 端点，可注册到**任�
   与每条的代价说明，跑 `node mcp-contract-check.mjs --static` 看「⑤ 写路径明细」。
 - 鉴权（F001 信任协议，2026-10-02 起）：本机回环且「本机信任」开启时免凭证；跨设备/关闭本机信任须配对获取设备令牌，以 `headers: { Authorization: "Bearer <token>" }` 携带。本机令牌文件 `%APPDATA%/com.workduo.dev/mcp-token.txt`（开发实例）或 `%APPDATA%/com.workduo/mcp-token.txt`（安装版），驱动脚本按此顺序自动取存在的那个（驱动脚本自动读取）。配对入口：WorkDuo 设置→安全中心。
 - 响应信封不统一（实测 2026-12-03，40 个只读工具）：`{data, ok}` 21 个（UI 意图层经
-  `mcp:intent` 回传的原样包装）、`{count, rows}` 10 个（发现层/小分队列举）、其余为工具自带形状
-  （`{count, items}`、`{run_id, trace}`、`{lines}`、裸数组、`{members, squad}`…）。
+  `mcp:intent` 回传的原样包装）、`{count, rows}` 10 个（发现层列举）、其余为工具自带形状
+  （`{count, items}`、`{run_id, trace}`、`{lines}`、裸数组…）。
   **没有任何工具描述写过自己返回哪种信封**，所以驱动侧一律先用 `unw()` 剥 `{data,ok}`、
   再用 `asRows()` 兼容 `rows|items|数组`；`agent_get_run_trace` 还要先 `traceInner()` 剥 `trace`。
   形状改动已被 `mcp-contract-check.mjs` ② 锁成基线漂移检测（改信封会直接报违例）。
@@ -238,37 +238,11 @@ curl -s -X POST http://127.0.0.1:18755/mcp \
 
 ---
 
-### I. 小分队工具族（Rust 直调 squad_orchestrator，S3 批次3 落地）
-| 工具 | 作用 | 关键入参 |
-|---|---|---|
-| `squad_list` / `squad_get` | 列编队（含 member_count）/ 查编队（成员/工具面/策略） | `squadId`（内部 id 或 unique_id） |
-| `squad_run` | 触发协作：contract 直达波次（跳过主管规划与 L1）；wait=false 预生成 sessionId 立即返回 | `squadId` / `prompt?`(覆盖 schedule_prompt) / `contract?`=[{title,assignee,instruction?,dependsOn?,expectedArtifacts?}] / `wait?` |
-| `squad_get_session` / `squad_list_rounds` | 查会话（status/board_json/contract_json/pack_json）/ 列轮次（kind=plan/subtask/handoff/checkpoint/system/inject/summary/metrics/delivery） | `sessionId` 或 `squadId`(取最新)，`limit?` |
-| `squad_submit_decision` | 三门禁决议：plan(approve/reject) / checkpoint(continue/rework) / delivery(approve/reject) | `gate` / `decision` / `sessionId` |
-| `squad_cancel` / `squad_pause` / `squad_resume` | 取消（穿线+注册表）/ 暂停（波次边界挂起）/ 续跑（带 sessionId=跨进程重入恢复） | `squadId` / `sessionId?`(resume 显式重入) |
-| `squad_talk_to_task` / `squad_inject_to_task` | 等待中预嘱(pre_talk) / 运行中打断(soft/hard)；无人值守（schedule/api）会话三路统一拒绝 | `taskId` / `content` / `mode?` / `sessionId` |
-| `squad_broadcast_note` | 团队广播（board 决策卡+广播轮；同样受无人值守拒绝约束） | `note` / `sessionId` |
-| `squad_export_pack` / `squad_anchor_memory` | 导出交付包（pack JSON+Markdown）/ 锚定小分队记忆（专属表 agent_squad_memory，协作时经 load_squad_memory_block 注入） | `sessionId` / `squadId`+`key`+`content`+`category?` |
+### I. 小分队工具族（T8 已移除）
 
-> ⚠️ 契约要点：board_json.tasks 键=任务 id（t1/t2…），title/assignee/status 是字段值；squad_run 默认
-> wait=true 会阻塞至终态——无人值守驱动一律 `wait:false` + `squad_get_session` 轮询。checkpoint 挂起
-> **不改 status**（恒 running），观测信号=最新轮 kind='checkpoint'。
-
-## 小分队验收回归与发布门禁（squad_eval_harness，§10）
-
-`scripts/squad_eval_harness.mjs`——17 用例回归（编排并行/DAG/群聊/门禁/失败/取消/交付包/记忆/交接/打断/预嘱/像素/预算/锁/无人值守/信封/续跑幂等），夹具=正式生态 4 套编队（可临时改成员 Agent 配置，自动还原）：
-
-```bash
-node --experimental-sqlite .workspace/.sys_tool/workduo-mcp/scripts/squad_eval_harness.mjs env          # 环境自检
-node --experimental-sqlite .workspace/.sys_tool/workduo-mcp/scripts/squad_eval_harness.mjs run [--cases S-ORCH-1,S-PIPE-1]
-node --experimental-sqlite .workspace/.sys_tool/workduo-mcp/scripts/squad_eval_harness.mjs gate --out .workspace/.eval-results/squad-20260929-final
-npm run squad:eval   # 同 run
-npm run squad:gate   # 同 gate
-```
-
-证据落 `.workspace/.eval-results/squad-<stamp>/`（每用例一 JSON：caseId/status/autoPass/asserts）；`release_gate.mjs`
-第②b 步读 squad 证据目录的 gate.json（--squad-dir 指定，缺目录 SKIP 不阻断，版本归档含 squad_gate.json）。
-断言纪律：扫 board_json/rounds.kind/inject.status/handoff 表/盘面产物等结构化证据，不 grep 转录全文。
+T8（2026-12-04 用户明令）移除小分队协作：`squad_*` 14 个 MCP 工具、`agent/squad/` 模块、
+工作台入口与 9 张 `agent_squad*` 表全部删除。数据备份 `%APPDATA%/com.workduo.dev/workduo.db.bak-20261204-B04`
++ `b04-squad-export.sql`。外部驱动不要再调任何 squad_* 工具。
 
 ## 各模块 UI 级流程
 
@@ -305,7 +279,7 @@ npm run squad:gate   # 同 gate
    不要再用 `planAutoApproveMode:'never'` 当免审批开关**——它已经不管这件事了。
    `full_access` 恒不升档（连 `.env` 也不弹卡），代价是那档真的全放行。
 2. **两道挂起都有上限了**，`interrupted=true` 不再必然意味着"必须有人应答才能继续"：
-   审批卡 300s（单 Agent）/ 900s（成员）到点**按拒绝处理并终止本步骤**（不重试同一工具）；
+   审批卡 300s 到点**按拒绝处理并终止本步骤**（不重试同一工具；T8 后单 Agent 一种档位）；
    恢复卡 900s 到点**按跳过处理**。两条都会在降级清单里写各自专属的原因。
 3. **终态多一档**：`status='partial'` + `ended_reason='completed_with_skips'`。
    `agent_run.error` 是降级原因**清单**，可能同时含"未获人工决策（等待人工决策超时）"
@@ -680,7 +654,7 @@ node scripts/kb_driver.mjs
 7. **记忆 category 默认不一致**：SQL 默认 `'general'`，枚举是 `'other'`；`memory_anchor` 必须显式传 `category`。
 8. **`kb_chunks.id` 真实格式** = `{asset_id}#{chunk_index}`（`knowledge.rs` 构造），与设计文档
    `kb_id/...` 描述不符；引用知识库内容时以此为准。
-9. ~~squad_orchestrator envelope bug~~ **已修**（2026-09-27，4 处取文统一 `extract_llm_content`，由 squad_eval_harness S-ENV-1 回归钉住）。
+9. ~~squad_orchestrator envelope bug~~ **已修**（2026-09-27，4 处取文统一 `extract_llm_content`；T8 后 squad 模块已移除，此教训由统一函数本身保留）。
 10. **UI 级工具回包统一 `{ok,data}` 信封**：`kb_*` / `plugin_*` / `memory_*` / `agent_ui_*` 经 `dispatch_ui` 返回
    `{ok,data}`，驱动须 `unwrap .data`；引擎层工具（agent_run_task 等）直返原始结构，不套信封。
 11. **前端日志已透传到后端**：`kbFs`/`kb-index`/`knowledge-mapper`/`mcpBridge(kb:*)` 的关键操作会经 `log_frontend`
@@ -690,7 +664,7 @@ node scripts/kb_driver.mjs
 
 ## 集成核对清单
 
-- [ ] `tools/list` 返回 102 个工具（前缀分布 agent 41 / kb 15 / squad 14 / skill 10 / memory 9 / plugin 8 / server 5，与正文分层一致；由 mcp-contract-check.mjs ① 自动比对源码注册数与前缀分布）。
+- [ ] `tools/list` 返回 88 个工具（前缀分布 agent 41 / kb 15 / skill 10 / memory 9 / plugin 8 / server 5；T8 后 squad 前缀应为 0，与正文分层一致；由 mcp-contract-check.mjs ① 自动比对源码注册数与前缀分布）。
 - [ ] 端口 18755 有监听；外部编程工具已成功连上该 MCP Server。
 - [ ] 绑定 KB 的 Agent 跑「kb_chunks 的 id 字段格式是什么？」→ trace events 出现 `native__kb_search`，reply 引用 KB。
 - [ ] `plugin_upsert` 编写插件后 `plugin_test` 返回 `ok:true`；前端插件列表可见。
