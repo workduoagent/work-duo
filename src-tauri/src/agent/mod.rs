@@ -11,7 +11,6 @@
 //!  - `artifact/`  产物：artifacts（登记与展示）/ artifact_index（索引检索）；
 //!  - `plugins/`   扩展生态：plugin_runner / plugin_commands / plugin_adapter
 //!                / mcp_adapter / skill_adapter；
-//!  - `squad/`     小分队（多智能体）：squad_orchestrator / squad_scheduler / squad_api_server；
 //!  - `host/`（与 agent 平级）服务器托管：host__* 工具 + HostAuthz 独立授权域。
 //!
 //! 横切共享（保持在本层直下，不进子域）：
@@ -41,5 +40,4 @@ pub mod hitl;
 pub mod knowledge;
 pub mod plugins;
 pub mod run;
-pub mod squad;
 pub mod types;

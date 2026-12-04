@@ -523,7 +523,6 @@ pub fn trace_tool_calls_summary_json(run_id: &str) -> String {
 }
 
 use crate::agent::knowledge::memory::MemoryItem;
-use crate::agent::knowledge::memory::SquadMemoryItem;
 use crate::agent::hitl::plan_approval::PlanApprovalRequest;
 use crate::agent::hitl::recovery::RecoveryRequest;
 use crate::agent::types::ApprovalRequest;
@@ -848,27 +847,6 @@ pub fn emit_thinking_chunk(app: &AppHandle, text: &str, done: bool, layer: &str)
 /// 高危操作挂起（等待前端审批）。
 pub fn emit_awaiting_approval(app: &AppHandle, req: &ApprovalRequest) {
     emit(app, EVT_APPROVAL, req);
-}
-
-/// 小分队成员高危操作挂起（2026-10-01 复盘 P3）：与单 Agent 通道分流成独立事件名，
-/// agent-studio 的全局事件桥（只订阅 `agent-awaiting-approval`）不会再把成员审批
-/// 误路由进正在运行的单 Agent 会话——此前会污染会话状态、代发系统通知，且 studio
-/// 的批准按钮对成员审批是查不到挂起项的死路。
-pub const EVT_SQUAD_APPROVAL: &str = "squad-awaiting-approval";
-
-/// 成员审批事件负载：ApprovalRequest 打平 + squadId。前端工作台按 squadId 过滤，
-/// 防止后台其他编队的审批串进当前工作台的卡片列表。
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MemberApprovalEvent<'a> {
-    #[serde(flatten)]
-    pub request: &'a ApprovalRequest,
-    pub squad_id: &'a str,
-}
-
-/// 成员高危操作挂起：携带所属小分队 id 推给前端工作台。
-pub fn emit_member_awaiting_approval(app: &AppHandle, req: &ApprovalRequest, squad_id: &str) {
-    emit(app, EVT_SQUAD_APPROVAL, &MemberApprovalEvent { request: req, squad_id });
 }
 
 /// 方案推荐挂起（Agent 主动询问用户，等待前端选择）。
@@ -1412,114 +1390,6 @@ pub struct MemoryAnchoredPayload {
 /// `memory::anchor_memory`，故在此统一发射，前端据此 upsert 卡片网格实现实时刷新。
 pub fn emit_memory_anchored(app: &AppHandle, item: &MemoryItem) {
     emit(app, EVT_MEMORY_ANCHORED, &MemoryAnchoredPayload { item: item.clone() })
-}
-
-// ============================ 小分队协作（Squad）事件 ============================
-
-/// 小分队协作会话开始（编排式 / 流水线 / 群聊 共用）。
-pub const EVT_SQUAD_SESSION_STARTED: &str = "agent-squad-session-started";
-/// 协作轮次产出（某成员发言 / 子任务交付 / 最终汇总）。
-pub const EVT_SQUAD_ROUND: &str = "agent-squad-round";
-/// 小分队协作会话结束（带最终汇总）。
-pub const EVT_SQUAD_SESSION_DONE: &str = "agent-squad-session-done";
-/// 小分队记忆被锚定后推送：手动锚定（记忆面板 UI）与（未来）智能体自动沉淀都走
-/// `memory::anchor_squad_memory`，故在此统一发射，前端记忆面板据此 upsert 卡片实现实时刷新。
-pub const EVT_SQUAD_MEMORY_ANCHORED: &str = "agent-squad-memory-anchored";
-
-/// 小分队会话开始载荷（camelCase）。
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SquadSessionStartedPayload {
-    pub squad_id: String,
-    pub session_id: String,
-    /// 协作模式：orchestrator / pipeline / chat。
-    pub mode: String,
-}
-
-/// 协作轮次载荷（camelCase）。
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SquadRoundPayload {
-    pub squad_id: String,
-    pub session_id: String,
-    /// 发言成员智能体 id（汇总轮次为 None）。
-    pub speaker_agent_id: Option<String>,
-    /// 该成员承担的角色，如「后端开发」。
-    pub role: String,
-    /// 轮次类型：delegation（主管委派规划）/ subtask（成员子任务交付）/ summary（最终汇总）。
-    pub kind: String,
-    pub content: String,
-}
-
-/// 小分队会话结束载荷（camelCase）。
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SquadSessionDonePayload {
-    pub squad_id: String,
-    pub session_id: String,
-    pub summary: String,
-}
-
-pub fn emit_squad_session_started(app: &AppHandle, payload: &SquadSessionStartedPayload) {
-    emit(app, EVT_SQUAD_SESSION_STARTED, payload);
-}
-
-pub fn emit_squad_round(app: &AppHandle, payload: &SquadRoundPayload) {
-    emit(app, EVT_SQUAD_ROUND, payload);
-}
-
-pub fn emit_squad_session_done(app: &AppHandle, payload: &SquadSessionDonePayload) {
-    emit(app, EVT_SQUAD_SESSION_DONE, payload);
-}
-
-/// 小分队记忆锚定载荷（camelCase）。
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SquadMemoryAnchoredPayload {
-    pub item: SquadMemoryItem,
-}
-
-pub fn emit_squad_memory_anchored(app: &AppHandle, item: &SquadMemoryItem) {
-    emit(
-        app,
-        EVT_SQUAD_MEMORY_ANCHORED,
-        &SquadMemoryAnchoredPayload { item: item.clone() },
-    );
-}
-
-// ---- S2（§4.11）打断说话生命周期事件：queued（入队）/ delivered（已注入成员下一轮）/ dropped（节点已终态） ----
-
-pub const EVT_SQUAD_INJECT_QUEUED: &str = "agent-squad-inject-queued";
-pub const EVT_SQUAD_INJECT_DELIVERED: &str = "agent-squad-inject-delivered";
-pub const EVT_SQUAD_INJECT_DROPPED: &str = "agent-squad-inject-dropped";
-
-/// 插话生命周期载荷（camelCase）。
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SquadInjectEventPayload {
-    pub inject_id: String,
-    pub squad_id: String,
-    pub session_id: String,
-    /// 目标键：编排式任务 id / 流水线节点 id / 群聊成员 agent_id。
-    pub task_id: String,
-    /// soft | hard | pre_talk。
-    pub mode: String,
-}
-
-fn emit_squad_inject_event(app: &AppHandle, event: &str, payload: &SquadInjectEventPayload) {
-    emit(app, event, payload);
-}
-
-pub fn emit_squad_inject_queued(app: &AppHandle, payload: &SquadInjectEventPayload) {
-    emit_squad_inject_event(app, EVT_SQUAD_INJECT_QUEUED, payload);
-}
-
-pub fn emit_squad_inject_delivered(app: &AppHandle, payload: &SquadInjectEventPayload) {
-    emit_squad_inject_event(app, EVT_SQUAD_INJECT_DELIVERED, payload);
-}
-
-pub fn emit_squad_inject_dropped(app: &AppHandle, payload: &SquadInjectEventPayload) {
-    emit_squad_inject_event(app, EVT_SQUAD_INJECT_DROPPED, payload);
 }
 
 /// 记忆向量回填进度载荷（#20260918004）。

@@ -541,69 +541,6 @@ impl SubTaskOutput {
     }
 }
 
-/* ================= 小分队（Squad）协作引擎类型 ================= */
-
-/// 小分队运行策略（三模式通用；JSON 存于 agent_squad.run_strategy）。
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SquadRunStrategy {
-    /// 执行方式：manual（UI 点启动）/ schedule（定时）/ api（外部调用）。
-    #[serde(default = "default_execution_mode", alias = "execution_mode")]
-    pub execution_mode: String,
-    /// 定时表达式（execution_mode=schedule 时使用）。
-    #[serde(default)]
-    pub schedule_cron: Option<String>,
-    /// 节点失败重试次数（包裹每次成员 run_task 调用，默认 3）。
-    #[serde(default = "default_retry_count", alias = "retry_count")]
-    pub retry_count: u32,
-    /// 定时 / API 模式触发时使用的默认任务指令（执行模式非 manual 时由调度器 / API 服务读取，
-    /// UI 点启动 manual 运行时仍用用户即时输入）。
-    /// alias 兼容 snake_case 写法（2026-09-28 真机实证：rename_all=camelCase 下写入
-    /// schedule_prompt 会静默丢字段 → API 触发的任务内容为空，成员全部在「澄清目标」空转）。
-    #[serde(default, alias = "schedule_prompt")]
-    pub schedule_prompt: Option<String>,
-    /// S2：本次协作的 token 总预算（prompt+completion；0=不限）。
-    /// 累计用量 ≥80% 发告警轮，≥100% 软熔断（不再启动新子任务，当前跑完即收尾）。
-    #[serde(default, alias = "budget_tokens")]
-    pub budget_tokens: u64,
-}
-
-/// 群聊协商专属配置（agent_squad_chat_config）。
-#[derive(Debug, Clone, Default)]
-pub struct SquadChatConfig {
-    /// 发言轮次上限（默认 8）。
-    pub max_rounds: usize,
-    /// 汇总主笔（最终产物结论负责人）；可为 leader_agent_id 或单独指定。
-    pub summarizer_agent_id: Option<String>,
-    /// S3 批次2（§7.1 chat_then_execute）：汇总产出行动项后自动转 Wave 续跑（0=关，默认）。
-    pub execute_actions: bool,
-}
-
-/// S2（§4.2）成员角色工具面：能力层裁剪配置（非 prompt 空谈）。
-/// 存于 agent_squad_member.tool_profile_json；裁剪发生在成员规划之前，
-/// planner_digest 从裁剪后 registry 派生（S6）——能力大纲与实际工具自动同源。
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct SquadToolProfile {
-    /// inherit（跟随智能体默认，不裁剪）| allowlist（仅允许列出工具）| denylist（禁用列出工具）。
-    /// 空列表的 allowlist 视为 inherit（防「白名单没配=零工具」误伤）。
-    pub mode: String,
-    /// 原生工具名全名清单（native__read_file / native__write_file / ...）。
-    #[serde(default, alias = "native_tools", skip_serializing_if = "Vec::is_empty")]
-    pub native_tools: Vec<String>,
-    /// MCP 工具名全名清单（mcp__{server}__{tool}）。
-    #[serde(default, alias = "mcp_tools", skip_serializing_if = "Vec::is_empty")]
-    pub mcp_tools: Vec<String>,
-    /// S3：工具族预设（write/execute/network/destructive）——按能力组合裁剪，
-    /// 免逐个列工具名。09-29 真机实证：只禁 write_file 会被 run_node_sandbox 绕过，
-    /// 「禁写」必须用 write 族（含沙箱代码执行的全部写路径）。
-    #[serde(default, alias = "families", skip_serializing_if = "Vec::is_empty")]
-    pub families: Vec<String>,
-    /// Skill 过滤（Skill 经 prompt 注入无独立能力层，本批仅落库透传，过滤归 S3）。
-    #[serde(default, alias = "skill_ids", skip_serializing_if = "Vec::is_empty")]
-    pub skill_ids: Vec<String>,
-}
-
 /// 工具族 → 工具全名清单（原生工具静态映射；MCP 工具不进族，按全名单列）。
 pub fn tool_family_members(family: &str) -> &'static [&'static str] {
     match family {
@@ -628,7 +565,7 @@ pub fn tool_family_members(family: &str) -> &'static [&'static str] {
         "network" => &["native__http_request"],
         // 破坏族：删除/移动（可覆盖既有产物）
         "destructive" => &["native__delete_path", "native__move_path"],
-        // 只读族（S3 批次2 角色包用）：检索/浏览类，MODERATOR 白名单=只读+网络
+        // 只读族：检索/浏览类
         "read" => &[
             "native__read_file",
             "native__list_directory",
@@ -639,67 +576,4 @@ pub fn tool_family_members(family: &str) -> &'static [&'static str] {
         ],
         _ => &[],
     }
-}
-
-impl SquadToolProfile {
-    /// 是否不裁剪（inherit，或空列表的 allowlist 降级防「白名单没配=零工具」误伤）。
-    pub fn is_inherit(&self) -> bool {
-        match self.mode.as_str() {
-            "allowlist" => {
-                self.native_tools.is_empty() && self.mcp_tools.is_empty() && self.families.is_empty()
-            }
-            "denylist" => false,
-            _ => true,
-        }
-    }
-}
-
-/// 小分队单个成员的运行配置：在 base agent 的 AgentRuntimeConfig 之上叠加 Squad 定制。
-///
-/// `agent` 已由 `load_squad` 经 `load_config` 组装（含 LLM / MCP / Skill / 记忆 / 沙箱），
-/// `persona_override` 已追加到其 `system_prompt` 末尾（人设注入，不污染 base agent 库）。
-#[derive(Debug, Clone)]
-pub struct SquadMemberConfig {
-    pub agent: AgentRuntimeConfig,
-    /// 承担角色，如「后端开发」「UI 设计」。
-    pub role: String,
-    /// 人设定制（已注入 system_prompt 末尾）。
-    #[allow(dead_code)]
-    pub persona_override: String,
-    /// 流水线工序序号（pipeline 模式用，其余模式为 None）。
-    pub pipeline_order: Option<usize>,
-    /// 流水线 DAG 依赖：上游成员 agent_id 列表（空 = 按 pipeline_order 线性串流）。
-    pub depends_on: Vec<String>,
-    /// 是否为主管智能体（编排式 leader）。
-    pub is_leader: bool,
-    /// S2（§4.2）角色工具面（能力层裁剪配置）。
-    pub tool_profile: SquadToolProfile,
-}
-
-/// 小分队运行配置：`load_squad` 的产物，供 orchestrator / pipeline / chat 三种协作引擎消费。
-#[derive(Debug, Clone)]
-pub struct SquadRuntimeConfig {
-    pub squad_id: String,
-    pub name: String,
-    /// 协作模式：orchestrator / pipeline / chat。
-    pub mode: String,
-    /// 编排式主管智能体 id（群聊可复用为 moderator 默认）。
-    pub leader_agent_id: Option<String>,
-    /// 全局挂载的 MCP 服务 id（成员运行时强制并入工具集）。
-    #[allow(dead_code)]
-    pub global_mcp_ids: Vec<String>,
-    pub run_strategy: SquadRunStrategy,
-    pub members: Vec<SquadMemberConfig>,
-    pub chat_config: SquadChatConfig,
-    /// 小分队工作区（可选；用户自选产物输出根目录）。
-    /// 运行期据此派生成员私有 workspace：有值则为 `{workspace}/{agent_id}`，否则回退 `.wd_mem/squads/{squad_id}/{agent_id}`。
-    pub workspace: Option<String>,
-}
-
-fn default_execution_mode() -> String {
-    "manual".to_string()
-}
-
-fn default_retry_count() -> u32 {
-    3
 }

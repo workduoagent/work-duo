@@ -113,19 +113,9 @@ pub fn run() {
                     Ok(_) => {}
                     Err(e) => tracing::warn!("[startup] 孤儿轮次清扫失败：{e}"),
                 }
-                // S3 批次3（§4.10-3）：小分队启动清扫——上一进程遗留的半终态会话（running/门禁挂起/
-                // paused）已无存活协程，收敛为 failed 才允许 Resume 重入。（复查修复 #7：从 api server
-                // 启动点解耦到此处，避免与 squad_api_enabled 开关/服务存废耦合。）
-                let swept = agent::squad::squad_orchestrator::sweep_stale_squad_sessions(&handle).await;
-                if swept > 0 {
-                    tracing::info!("[startup] 小分队半终态清扫：{swept} 个会话收敛为 failed");
-                }
                 // M0 运行身份（AgentStudio 升级）：上一进程遗留的 running 收敛为 blocked。
                 // 没有这一步，库里会永远留着一堆"假装还在跑"的行，运行列表的「中断」状态也就无从显示。
                 agent::run::sweep_orphan_runs(&handle).await;
-                // 拉起小分队定时调度器与 API 触发服务（二者均依赖数据库就绪）。
-                agent::squad::squad_scheduler::start_scheduler(handle.clone());
-                agent::squad::squad_api_server::start_api_server(handle.clone());
                 mcp_server::start_mcp_server(handle.clone());
                 if let Err(e) = mamba_manager::ensure_default_env(&handle).await {
                     tracing::error!("[mamba] 默认环境初始化失败：{e}");
@@ -176,25 +166,6 @@ pub fn run() {
             agent::commands::workbench_overview,
             agent::commands::get_status,
             agent::commands::wait_task,
-            agent::commands::run_squad_task,
-            agent::commands::cancel_squad_task,
-            agent::commands::squad_watch_heartbeat,
-            agent::commands::squad_member_approval_resolve,
-            agent::commands::squad_pending_approvals,
-            agent::commands::squad_watch_off,
-            agent::commands::squad_set_unattended,
-            agent::commands::squad_pause,
-            agent::commands::squad_resume,
-            agent::commands::squad_plan_approve,
-            agent::commands::squad_inject_send,
-            agent::commands::squad_checkpoint_resolve,
-            agent::commands::squad_delivery_resolve,
-            agent::commands::list_squad_tool_catalog,
-            agent::commands::anchor_squad_memory,
-            agent::commands::list_squad_memories,
-            agent::commands::delete_squad_memory,
-            agent::commands::get_squad_api_config,
-            agent::commands::set_squad_api_config,
             agent::commands::submit_approval_decision,
             agent::commands::submit_choice_decision,
             agent::commands::submit_plan_decision,

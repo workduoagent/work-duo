@@ -23,12 +23,8 @@ const MAX_TOOL_OUTPUT_LENGTH: usize = 15000;
 /// 审批 Skip 回灌给 LLM 的文案。成员上下文更强硬地阻止重试——2026-10-01 复盘：
 /// 审批超时 Skip 后模型常原样重发同一工具，每次重试都是新 approvalId、新系统通知，
 /// 形成「通知连发而界面无卡」的循环。
-fn approval_skip_note(member: bool) -> &'static str {
-    if member {
-        "用户未授权该操作（已跳过）。不要再次请求同一工具；请改用其他方案或继续执行后续步骤"
-    } else {
-        "用户跳过执行（未授权），按原计划继续后续步骤"
-    }
+fn approval_skip_note() -> &'static str {
+    "用户跳过执行（未授权），按原计划继续后续步骤"
 }
 
 /// 等一张审批卡的决策：**广播 → 台账置「等待决策」→ 挂起 → 复原**（T5-a 修 P1 的落点之一）。
@@ -60,11 +56,7 @@ async fn await_approval(
             }
         };
     }
-    if let Some(sid) = approval.member_squad_id() {
-        events::emit_member_awaiting_approval(app, req, sid);
-    } else {
-        events::emit_awaiting_approval(app, req);
-    }
+    events::emit_awaiting_approval(app, req);
     let outcome: ApprovalOutcome = match crate::agent::run::awaiting_decision(
         app,
         crate::agent::run::AwaitingInfo::new("tool", format!("{label}：{}", req.tool_name)),
@@ -570,7 +562,7 @@ pub(crate) async fn run_tool_calls_round(
             // 先注册后广播（2026-10-01 复盘 P4）、成员事件分流、台账置挂起态，
             // 全部收在 `await_approval` 里（三处审批共用一条）。
             let suspended = approval.suspend(req.clone()).await;
-            let skip_note = approval_skip_note(approval.is_member());
+            let skip_note = approval_skip_note();
             let host_outcome = await_approval(app, approval, &req, suspended, "Host").await;
             match &host_outcome {
                 ApprovalOutcome::Approve => {}
@@ -681,7 +673,7 @@ pub(crate) async fn run_tool_calls_round(
             };
             // 先注册后广播 + 成员事件分流 + 台账挂起态，语义同上方 Host 挂起点（走同一条 helper）。
             let suspended = approval.suspend(req.clone()).await;
-            let skip_note = approval_skip_note(approval.is_member());
+            let skip_note = approval_skip_note();
             // 超时/停止与既有语义一致：走 Skip 分支（详见静态敏感块注释）。
             let approval_outcome = await_approval(app, approval, &req, suspended, "策略").await;
             match &approval_outcome {
@@ -796,7 +788,7 @@ pub(crate) async fn run_tool_calls_round(
             // 审批挂起设独立超时，避免用户不点弹窗导致任务永久挂起。
             // 超时与「停止」(`cancel_all` drop Sender) 都走拒绝分支，不新增状态通路。
             let suspended = approval.suspend(req.clone()).await;
-            let skip_note = approval_skip_note(approval.is_member());
+            let skip_note = approval_skip_note();
             let approval_outcome = await_approval(app, approval, &req, suspended, "敏感操作").await;
             // 审批决策分流：批准/接管→继续执行；跳过→记 skipped 并继续后续步骤。
             match &approval_outcome {
