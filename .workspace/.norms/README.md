@@ -8,6 +8,19 @@
 | [backend.md](./backend.md) | 后端开发规范（Rust / Tauri2 引擎、DB 与命令契约） |
 | [git-commit.md](./git-commit.md) | 提交协作规范（**编码工具只 commit、由用户本人 push**） |
 
+## 目录归位（`.workspace/` 下写文件前先对这张表）
+
+| 目录 | 放什么 | 不放什么 |
+|---|---|---|
+| `.workspace/.qbot/` | **值守件与当日任务单**：`模板.md`、`task_<yyyy-MM-dd>.md`、`QBot夜间值守-<yyyy-MM-dd>.md` | 方案正文、测试数据、台账 |
+| `.workspace/.future/<项目名>/` | **内容件**：升级方案、缺陷台账、专项审计、阶段交接（如 `AgentStudio升级方案-v1.md`、`T6-能力评测-缺陷台账.md`） | 逐日值守件 / 任务单（那是 `.qbot/` 的） |
+| `.workspace/.memory/` | 长期记忆与收工流水：`CURRENT.md`、`MEMORY.md`、`<yyyy-MM-dd>.md`、`archive/` | 任务明细（只在此记结论与遗留） |
+| `.workspace/.sys_tool/` | 自测工装与脚本（含 `workduo-mcp/scripts/`，评测工装在 `scripts/t6/`） | 业务代码 |
+| `.workspace/.tmp/` | 一次性现场（靶子仓库、运行产物、探针状态），**已进 `.gitignore`，不提交** | 任何要留档的结论 |
+
+规则：跨目录引用一律用相对链接并在提交前跑一次断链检查；同一事实只在一个文件里成立，
+其余位置只放指路句（值守件登记状态、内容件写正文、任务单写执行口径）。
+
 ## 通用总则（前后端共同）
 
 1. **事实源优先**：工具可用性以注册表为准（前端 mapper / Rust ToolRegistry），禁止只靠 prompt「宣称能做」。
