@@ -592,6 +592,19 @@ async fn call_tool(app: &AppHandle, name: &str, args: &Value) -> Value {
                 Err(e) => json!({ "error": e }),
             }
         }
+        "agent_replay_verify" => {
+            // T7-4 重放器（golden-event replay）：对一条历史运行重建 decide_terminal 的 7 参并复跑判定，
+            // 与台账真实终态逐字段比对。零 LLM 调用、零 token——改引擎后先重放历史运行再烧真钱。
+            // 判据：门禁结论与台账终态逐字段一致；不一致即"缝切错"，返回体里带 mismatches 明细。
+            let run_id = args.get("run_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if run_id.is_empty() {
+                return json!({ "error": "缺少 run_id" });
+            }
+            match crate::agent::run::replay_terminal_from_archive(app, &run_id).await {
+                Ok(v) => json!(v),
+                Err(e) => json!({ "error": e }),
+            }
+        }
         "agent_wait_for_state" => {
             let rt = app.state::<AgentRuntime>();
             let run_id = args.get("run_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -1381,6 +1394,11 @@ already_done 步骤全部闭环 / already_resumed 已经被别的运行接过（
                 "level": { "type": "string", "description": "日志等级过滤（INFO/WARN/ERROR）" },
                 "limit": { "type": "integer", "description": "最大返回行数" }
             } }),
+        ),
+        tool(
+            "agent_replay_verify",
+            "T7-4 重放器：对一条【已终态】的历史运行做 golden-event replay——从归档事件流与台账两表重建终态判定输入，复跑判定函数并与台账真实终态逐字段比对。零 LLM 调用零 token，可重复执行；改引擎后先跑本工具再跑真任务。返回 ReplayVerdict{ledgerStatus,ledgerReason,replayStatus,replayReason,inputs,mismatches,verdictMatch}；verdictMatch=false 即缝切错，必须停下报告不许抹平。必填 run_id。",
+            json!({ "type": "object", "properties": { "run_id": { "type": "string", "description": "要重放的历史运行 id（台账里已终态的）" } }, "required": ["run_id"] }),
         ),
         tool(
             "agent_get_run_trace",

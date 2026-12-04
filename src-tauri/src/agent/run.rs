@@ -1480,3 +1480,296 @@ mod tests {
         );
     }
 }
+/* ============================ T7-4 重放器（golden-event replay） ============================ */
+
+/// T7-4 重放验收的一条结果。
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayVerdict {
+    pub run_id: String,
+    /// 台账真实终态（权威）。
+    pub ledger_status: String,
+    pub ledger_reason: String,
+    /// 重放算出的终态（从归档事件 + 缝外台账两表重建 decide_terminal 的 7 参）。
+    pub replay_status: String,
+    pub replay_reason: String,
+    /// 重放错误文本与台账 error 是否一致（partial 的降级清单逐字段比对）。
+    pub error_match: bool,
+    /// 重放用的 7 参（取证面：缝的形状 visible）。
+    pub inputs: ReplayInputs,
+    /// 逐字段一致 = true。任一不一致即为“缝切错”，调用方停下报告。
+    pub verdict_match: bool,
+    /// 不一致字段明细（空 = 全一致）。
+    pub mismatches: Vec<String>,
+}
+
+/// `decide_terminal` 的 7 参快照（取证：哪些参数从哪个来源重建）。
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayInputs {
+    /// ① user_cancelled：归档无直接事件，从台账 reason=user_cancel 反查（终态已定的运行才重放）。
+    pub user_cancelled: bool,
+    /// ② outer：run_task 返回 Err 的场景（panic）——台账 reason=panic 反查。
+    pub outer_code: Option<String>,
+    /// ③ budget_soft：软收尾，从台账 reason 反查。
+    pub budget_soft: bool,
+    /// ④ inner_error：归档 agent-task-error 事件 payload.message（首条）。
+    pub inner_error: Option<String>,
+    /// ⑤ degraded：从归档事件流重建（tool_finished 拒绝文案 / status 自动跳过文案）。
+    pub degraded: Vec<String>,
+    /// ⑥ health_failed：缝外台账 `agent_run_health`（有未过行即组装摘要）。
+    pub health_failed: Option<String>,
+    /// ⑦ zero_change：缝外台账 `agent_run_change`（无业务文件行 + 归档计划存在）。
+    pub zero_change: Option<String>,
+}
+
+/// 重放一条历史运行的**终态判定**（T7-4 判据：门禁结论与台账终态逐字段一致）。
+///
+/// 只重建 `decide_terminal` 的输入并复跑判定函数本身——**不重放工具执行**（工具副作用
+/// 不可重放，文件系统现场也不在）。判据落点：台账终态是“缝外”的权威，重放结果必须与它
+/// 逐字段一致；不一致说明判定输入有哪个被记在了“缝内”（序列化边界会丢的地方），
+/// 缝切错了要停下报告，不许把不一致抹平成一致。
+///
+/// 零 LLM 调用、零 token：只读两表 + 复跑纯函数。
+pub async fn replay_terminal_from_archive(
+    app: &AppHandle,
+    run_id: &str,
+) -> Result<ReplayVerdict, String> {
+    let pool = crate::agent::engine::round_compactor::get_pool(app)
+        .await
+        .map_err(|e| format!("取池失败：{e}"))?;
+
+    // 台账真实终态（权威侧）
+    let ledger = sqlx::query(
+        "SELECT status, ended_reason, coalesce(error,'') AS error FROM agent_run WHERE run_id = ?",
+    )
+    .bind(run_id)
+    .fetch_optional(&pool)
+    .await
+    .map_err(|e| format!("台账查询失败：{e}"))?
+    .ok_or_else(|| format!("run 不存在：{run_id}"))?;
+    let ledger_status: String = ledger.try_get("status").map_err(|e| e.to_string())?;
+    let ledger_reason: String = ledger.try_get("ended_reason").map_err(|e| e.to_string())?;
+    let ledger_error: String = ledger.try_get("error").map_err(|e| e.to_string())?;
+
+    // 归档事件流
+    let trace = sqlx::query("SELECT events_json FROM agent_run_trace WHERE run_id = ?")
+        .bind(run_id)
+        .fetch_optional(&pool)
+        .await
+        .map_err(|e| format!("轨迹查询失败：{e}"))?;
+    let events_json: String = match trace {
+        Some(t) => t.try_get("events_json").map_err(|e| e.to_string())?,
+        None => {
+            return Err(format!(
+                "该运行没有归档轨迹（trace_persisted=0 或已被淘汰）：{run_id}"
+            ))
+        }
+    };
+    let events: Vec<serde_json::Value> =
+        serde_json::from_str(&events_json).map_err(|e| format!("事件流解析失败：{e}"))?;
+
+    // ── 从归档事件重建可还原的参数 ──
+    let mut inner_error: Option<String> = None;
+    let mut degraded: Vec<String> = Vec::new();
+    let mut saw_budget_error = false;
+    let mut saw_user_cancel_error = false;
+    for e in &events {
+        let p = e.get("payload").cloned().unwrap_or(serde_json::Value::Null);
+        let ptype = p.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let etype = e.get("event").and_then(|v| v.as_str()).unwrap_or("");
+        // ④ inner_error：task-error 的 message（与 emit_task_error 写桶的语义一致，只取首条）
+        if ptype == "agent-task-error" || etype == "agent-task-error" {
+            if inner_error.is_none() {
+                if let Some(m) = p.get("message").and_then(|v| v.as_str()) {
+                    inner_error = Some(m.to_string());
+                }
+            }
+            // ③① 反查信号：error 文案是预算耗尽/用户取消的唯一携带方
+            if let Some(m) = p.get("message").and_then(|v| v.as_str()) {
+                if m.contains("预算耗尽") {
+                    saw_budget_error = true;
+                }
+                if m.contains("取消") {
+                    saw_user_cancel_error = true;
+                }
+            }
+        }
+        // ⑤ degraded ①：审批拒绝/跳过 → tool_finished 的“未获授权”文案（record_unexecuted_tool 落）
+        if ptype == "tool_finished" {
+            if let Some(step) = p.get("step") {
+                let result = step.get("result").and_then(|v| v.as_str()).unwrap_or("");
+                let tool = step.get("toolName").and_then(|v| v.as_str()).unwrap_or("");
+                if result.contains("未授权") && !tool.is_empty() {
+                    let reason = format!("{tool} 未获授权，本步骤已跳过");
+                    if !degraded.contains(&reason) {
+                        degraded.push(reason);
+                    }
+                }
+            }
+        }
+        // ⑤ degraded ②：自动重试未闭环（status 事件“自动跳过”文案）
+        if ptype == "status" {
+            if let Some(m) = p.get("message").and_then(|v| v.as_str()) {
+                if m.contains("自动重试未闭环，自动跳过") {
+                    let reason = m.trim().to_string();
+                    if !degraded.contains(&reason) {
+                        degraded.push(reason);
+                    }
+                }
+            }
+        }
+        // ⑤ degraded ③：超轮熔断收尾的步骤（step_finished 的 evidence 带“超轮收尾”）
+        // ⇒ 模型没经 submit_step_result 提交 ⇒ run_pipeline 记 UNSUBMITTED_NOTE 降级。
+        // 台账文案形状（pipeline.rs:526）：步骤 {step}「{title}」未提交步骤终态（…）。
+        if ptype == "step_finished" {
+            let plan = p.get("plan").cloned().unwrap_or(serde_json::Value::Null);
+            let evidence = plan.get("evidence").and_then(|v| v.as_str()).unwrap_or("");
+            if evidence.contains("超轮收尾") {
+                let step_no = plan.get("step").and_then(|v| v.as_i64()).unwrap_or(0);
+                let full = plan.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                // plan.title 形如「步骤 2/5：实现订单渠道与 rec 兼容」——取标题段
+                let title = full
+                    .split('：')
+                    .nth(1)
+                    .unwrap_or(full)
+                    .trim()
+                    .to_string();
+                let reason = format!(
+                    "步骤 {step_no}「{title}」未提交步骤终态（native__submit_step_result），本步按产物客观校验打折收口"
+                );
+                if !degraded.contains(&reason) {
+                    degraded.push(reason);
+                }
+            }
+        }
+    }
+
+    // ── 缝外台账两表：health_failed / zero_change ──
+    // ⑥ health：agent_run_health 任一行 passed=0 ⇒ 组装与 runtime.rs 写入时同形状的摘要
+    let health_rows = sqlx::query(
+        "SELECT kind, passed, summary FROM agent_run_health WHERE run_id = ? ORDER BY rowid",
+    )
+    .bind(run_id)
+    .fetch_all(&pool)
+    .await
+    .map_err(|e| format!("health 表查询失败：{e}"))?;
+    let health_failed: Option<String> = {
+        let failed: Vec<_> = health_rows
+            .iter()
+            .filter(|r| r.try_get::<i64, _>("passed").unwrap_or(1) == 0)
+            .collect();
+        if failed.is_empty() {
+            None
+        } else {
+            let total = health_rows.len();
+            let mut text = format!("活体检查 {}/{} 条未通过：", total - failed.len(), total);
+            for (i, r) in failed.iter().enumerate() {
+                let kind: String = r.try_get("kind").unwrap_or_default();
+                let summary: String = r.try_get("summary").unwrap_or_default();
+                if i > 0 {
+                    text.push_str("；");
+                }
+                text.push_str(&format!("「{kind}」{summary}"));
+            }
+            Some(text)
+        }
+    };
+
+    // ⑦ zero_change：B01 同形判据——plan 存在（归档有 plan_generated）且 change 表无业务文件行
+    let change_rows = sqlx::query("SELECT path FROM agent_run_change WHERE run_id = ?")
+        .bind(run_id)
+        .fetch_all(&pool)
+        .await
+        .map_err(|e| format!("change 表查询失败：{e}"))?;
+    let biz_changes: Vec<String> = change_rows
+        .iter()
+        .filter_map(|r| r.try_get::<String, _>("path").ok())
+        .filter(|p| !p.replace('\\', "/").contains(".wd_mem/"))
+        .collect();
+    let has_plan = events.iter().any(|e| {
+        let p = e.get("payload").cloned().unwrap_or(serde_json::Value::Null);
+        p.get("type").and_then(|v| v.as_str()) == Some("plan_generated")
+    });
+    let zero_change: Option<String> = if biz_changes.is_empty() && has_plan {
+        Some(
+            "本次运行含写类步骤，但没有改动任何业务文件（引擎内部记忆区文件不算交付）——本次交付为零"
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    let inputs = ReplayInputs {
+        user_cancelled: ledger_reason == reason::USER_CANCEL || saw_user_cancel_error,
+        outer_code: if ledger_reason == reason::PANIC {
+            Some(reason::PANIC.to_string())
+        } else {
+            None
+        },
+        budget_soft: saw_budget_error && ledger_reason == reason::RUN_BUDGET_EXHAUSTED,
+        inner_error: if ledger_reason == reason::LLM_ERROR {
+            inner_error
+        } else {
+            None
+        },
+        degraded,
+        health_failed,
+        zero_change,
+    };
+
+    // ── 复跑判定函数（门禁判定在缝外，重放复用同一实现）──
+    let outer_res: Result<(), (&'static str, String)> = match &inputs.outer_code {
+        Some(code) => Err((reason::PANIC, format!("panic：{code}"))),
+        None => Ok(()),
+    };
+    let (replay_status, replay_reason, replay_err) = decide_terminal(
+        inputs.user_cancelled,
+        &outer_res,
+        inputs.budget_soft,
+        inputs.inner_error.clone(),
+        &inputs.degraded,
+        inputs.health_failed.clone(),
+        inputs.zero_change.clone(),
+    );
+
+    // ── 逐字段比对 ──
+    let mut mismatches = Vec::new();
+    if replay_status != ledger_status {
+        mismatches.push(format!(
+            "status 不一致：重放 {replay_status} != 台账 {ledger_status}"
+        ));
+    }
+    if replay_reason != ledger_reason {
+        mismatches.push(format!(
+            "ended_reason 不一致：重放 {replay_reason} != 台账 {ledger_reason}"
+        ));
+    }
+    // error 文本不要求逐字节（台账文本带重试细节），但重放推导的降级条目
+    // 必须全部出现在台账 error 里（partial 降级清单逐条命中）。
+    let error_match = match (&replay_err, ledger_error.is_empty()) {
+        (None, true) => true,
+        (Some(_), true) | (None, false) => false,
+        (Some(_), false) => inputs
+            .degraded
+            .iter()
+            .all(|d| ledger_error.contains(d.as_str())),
+    };
+    if !error_match {
+        mismatches.push(
+            "error 降级清单不一致：重放推导的条目未全部出现在台账 error".to_string(),
+        );
+    }
+
+    Ok(ReplayVerdict {
+        run_id: run_id.to_string(),
+        ledger_status,
+        ledger_reason,
+        replay_status: replay_status.to_string(),
+        replay_reason: replay_reason.to_string(),
+        error_match,
+        inputs,
+        verdict_match: mismatches.is_empty(),
+        mismatches,
+    })
+}
