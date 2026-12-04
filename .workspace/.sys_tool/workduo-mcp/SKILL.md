@@ -1,6 +1,6 @@
 ---
 name: workduo-mcp
-description: WorkDuo 桌面应用（Tauri2 + React19）内建 MCP Server 的集成指南。面向外部编程工具（AI IDE / Agent 框架等任意支持 MCP 的客户端），说明如何将 127.0.0.1:18755/mcp（Streamable HTTP）注册为标准 MCP Server，并以 UI 级真实链路驱动 WorkDuo 全模块（Agent 对话 / 本地插件 / 知识库 / 记忆宫殿 / 技能中心）。覆盖：88 个工具分层（T8 起小分队 squad_* 14 个已随协作功能移除；T5-c 起含续跑 agent_check_resume / agent_resume）、UI 级各模块流程、插件脚本范式（scripts/）、已知坑与根因修复。
+description: WorkDuo 桌面应用（Tauri2 + React19）内建 MCP Server 的集成指南。面向外部编程工具（AI IDE / Agent 框架等任意支持 MCP 的客户端），说明如何将 127.0.0.1:18755/mcp（Streamable HTTP）注册为标准 MCP Server，并以 UI 级真实链路驱动 WorkDuo 全模块（Agent 对话 / 本地插件 / 知识库 / 记忆宫殿 / 技能中心）。覆盖：89 个工具分层（T8 起小分队 squad_* 14 个已随协作功能移除；T5-c 起含续跑 agent_check_resume / agent_resume；T7-4 起含重放器 agent_replay_verify）、UI 级各模块流程、插件脚本范式（scripts/）、已知坑与根因修复。
 agent_created: true
 ---
 
@@ -93,7 +93,7 @@ curl -s -X POST http://127.0.0.1:18755/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
 
-应返回含 88 个工具的 `tools` 数组（2026-09-25 起含服务器托管层 server_host_* / agent_server_bind；2026-12-04 T5-c 起含续跑两条；2026-12-05 T8 起小分队 squad_* 14 个移除）。
+应返回含 89 个工具的 `tools` 数组（2026-09-25 起含服务器托管层 server_host_* / agent_server_bind；2026-12-04 T5-c 起含续跑两条；2026-12-05 T8 起小分队 squad_* 14 个移除；T7-4 起含重放器 agent_replay_verify）。
 
 > 注意：部分客户端会缓存工具清单。若改过 Rust 后工具数/签名没刷新，**重新加载该 MCP Server 连接**即可；
 > 也可直接打上面的 `tools/list` 端点绕过缓存核对。
@@ -664,7 +664,7 @@ node scripts/kb_driver.mjs
 
 ## 集成核对清单
 
-- [ ] `tools/list` 返回 88 个工具（前缀分布 agent 41 / kb 15 / skill 10 / memory 9 / plugin 8 / server 5；T8 后 squad 前缀应为 0，与正文分层一致；由 mcp-contract-check.mjs ① 自动比对源码注册数与前缀分布）。
+- [ ] `tools/list` 返回 89 个工具（前缀分布 agent 42 / kb 15 / skill 10 / memory 9 / plugin 8 / server 5；T8 后 squad 前缀应为 0；T7-4 新增 agent_replay_verify；与正文分层一致，由 mcp-contract-check.mjs ① 自动比对源码注册数与前缀分布）。
 - [ ] 端口 18755 有监听；外部编程工具已成功连上该 MCP Server。
 - [ ] 绑定 KB 的 Agent 跑「kb_chunks 的 id 字段格式是什么？」→ trace events 出现 `native__kb_search`，reply 引用 KB。
 - [ ] `plugin_upsert` 编写插件后 `plugin_test` 返回 `ok:true`；前端插件列表可见。
