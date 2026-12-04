@@ -5,7 +5,7 @@ import './Field.scss'
  * 轻量表单字段容器（取代 Appica Field / FieldLabel）。
  *
  * F041：新增 `error` / `hint` —— 此前校验失败只能弹顶部 toast（`message.error`），
- * 用户在 1400 行的 SquadEditorModal 里填 10 个字段，错误信息却只在顶部飘一下，
+ * 用户在一个 1400 行的编辑弹窗里填 10 个字段，错误信息却只在顶部飘一下，
  * 不知道是哪一栏出错。现在错误就地显示在字段下方。
  *
  * F044：自动关联 label 与控件 —— 此前 95 个 `FieldLabel` 中只有 24 个写了

@@ -4,7 +4,7 @@
  * 背景：此前 `safeParse` 在 7 个 mapper 里各写一遍（实现逐字相同，仅参数类型
  * 略有差异：有的收`string | null`，有的收 `string | null | undefined`）；
  * `lsRead` / `lsWrite` 同样散落 5 处。改一处漏N 处——实测已出现签名漂移
- * （squad-mapper 多收 `| undefined`），且 `bulkUpsert`（sqlUtils）写好了却零
+ * （旧 squad-mapper 曾多收 `| undefined`），且 `bulkUpsert`（sqlUtils）写好了却零
  * 调用，同一份 upsert 列清单在 model-mapper 里手工维护两遍。
  *
  * 本模块只放「无业务语义」的纯函数；各mapper 的行转换（xxxToRow）仍留在原地。

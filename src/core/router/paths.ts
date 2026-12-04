@@ -3,7 +3,6 @@ export const ROUTES = {
   modelSettings: '/model-settings',
   knowledge: '/knowledge',
   agentStudio: '/agent-studio',
-  squadsWorkspace: '/squads-workspace',
   skillHub: '/skill-hub',
   mcpHub: '/mcp-hub',
   pluginHub: '/plugin-hub',

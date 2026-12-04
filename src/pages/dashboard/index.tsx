@@ -10,18 +10,18 @@ import './index.scss'
  * 工作台（控制塔，2026-10-13 设计定稿）。
  *
  * 定位：回答「我的任务现在怎么样了，有没有卡住等我的」——多异步任务
- * （智能体分钟级运行 + 小分队多成员并行 + 四类人工门禁挂起）的全局态势，
+ * （智能体分钟级运行 + 四类人工门禁挂起）的全局态势，
  * 此前产品里没有任何一屏能回答。
  *
  * 数据分工：
  *  - 活跃 run / 门禁挂起 → Rust `workbench_overview`（运行态在内存 registry）
- *  - 小分队运行 / 今日统计 / 最近会话 / 事件流 → workbench-mapper（SQLite）
+ *  - 今日统计 / 最近会话 / 事件流 → workbench-mapper（SQLite）
  *  - 增量刷新 → 门禁与终态事件 debounce 500ms（见 useWorkbench）
  *
  * 前身 F042「数字墙」首页已由本页替代；菜单入口「工作台」由 TopBar 提供。
  */
 export default function WorkbenchPage() {
-  const { overview, squads, stats, sessions, events, agentNames, loading, partialError } =
+  const { overview, stats, sessions, events, agentNames, loading, partialError } =
     useWorkbench()
 
   /** 快速开工候选：最近有会话的智能体优先，其次按注册顺序。 */
@@ -57,7 +57,7 @@ export default function WorkbenchPage() {
       <div className="wb-sumbar">
         <div className="wb-sum">
           <span className="n wb-sum__n--run">{overview.activeRuns.length}</span>
-          <span className="l">运行中<br />小分队 {squads.length}</span>
+          <span className="l">运行中</span>
         </div>
         <div className="wb-sum">
           <span className="n wb-sum__n--warn">{overview.pendings.length}</span>
@@ -68,12 +68,12 @@ export default function WorkbenchPage() {
           <span className="l">今日完成<br />失败 {stats?.failed ?? '—'}</span>
         </div>
         <div className="wb-sum">
-          <span className="n">{stats ? stats.rounds + stats.squadRounds : '—'}</span>
+          <span className="n">{stats ? stats.rounds : '—'}</span>
           <span className="l">今日轮次<br />Token {stats ? formatTokens(stats.tokens) : '—'}</span>
         </div>
         <div className="wb-sum">
           <span className="n">{stats?.agents ?? '—'}</span>
-          <span className="l">智能体<br />小分队 {stats?.squads ?? '—'}</span>
+          <span className="l">智能体</span>
         </div>
       </div>
 
@@ -81,7 +81,6 @@ export default function WorkbenchPage() {
         <RunBoard
           activeRuns={overview.activeRuns}
           pendings={overview.pendings}
-          squads={squads}
           agentNames={agentNames}
         />
         <div className="wb-side">

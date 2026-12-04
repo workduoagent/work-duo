@@ -39,14 +39,14 @@ describe('工作台控制塔（2026-10-13）', () => {
   })
 
   it('SQLite 可查部分走 workbench-mapper（四个数据源齐备）', () => {
-    for (const fn of ['getActiveSquadRuns', 'getTodayStats', 'getRecentSessions', 'getRecentEvents']) {
+    for (const fn of ['getTodayStats', 'getRecentSessions', 'getRecentEvents']) {
       expect(HOOK, `hook 缺少数据源 ${fn}`).toContain(fn)
     }
     expect(readFileSync(join(HERE, '..', '..', 'core', 'mapper', 'workbench-mapper.ts'), 'utf8')).toMatch(/export async function/)
   })
 
   it('门禁与终态事件驱动刷新（不订阅高频 token/thinking 事件）', () => {
-    for (const ev of ['agent-awaiting-approval', 'agent-recovery-needed', 'agent-task-done', 'squad-awaiting-approval']) {
+    for (const ev of ['agent-awaiting-approval', 'agent-recovery-needed', 'agent-task-done']) {
       expect(HOOK, `缺少事件订阅 ${ev}`).toContain(`'${ev}'`)
     }
     expect(HOOK).not.toContain("'agent-token-update'")
@@ -86,7 +86,7 @@ describe('顶栏「工作台」菜单（接替 2026-10-08 移除的首页）', (
   // 「源码文本断言会假通过」那条教训仍然有效，只是它的正确落点在 TopBar 自己的测试里。
 
   it('其余菜单项完整保留', () => {
-    for (const label of ['百宝箱', '知识库', '智能体', '小分队', '设置']) {
+    for (const label of ['百宝箱', '知识库', '智能体', '设置']) {
       expect(topCode, `菜单项 ${label} 不应被误删`).toContain(`label: '${label}'`)
     }
   })

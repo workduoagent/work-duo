@@ -36,8 +36,6 @@
     "typecheck": "tsc --noEmit",
     "tauri": "tauri dev --config src-tauri/tauri.dev.conf.json",
     "release:gate": "node .workspace/.sys_tool/workduo-mcp/scripts/release_gate.mjs",
-    "squad:eval": "node --experimental-sqlite .workspace/.sys_tool/workduo-mcp/scripts/squad_eval_harness.mjs run",
-    "squad:gate": "node --experimental-sqlite .workspace/.sys_tool/workduo-mcp/scripts/squad_eval_harness.mjs gate --out .workspace/.eval-results/squad-20260929-final",
     "test": "vitest run",
     "lint": "eslint src",
     "check:hygiene": "node scripts/check_root_hygiene.mjs",

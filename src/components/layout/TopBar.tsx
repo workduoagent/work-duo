@@ -5,7 +5,6 @@ import {
     Boxes,
     BookOpen,
     Bot,
-    Users,
     Settings,
     Sparkles,
     Plug,
@@ -64,7 +63,6 @@ const MENUS: MenuNode[] = [
     },
     {key: 'kb', label: '知识库', icon: BookOpen, path: ROUTES.knowledge},
     {key: 'agent', label: '智能体', icon: Bot, path: ROUTES.agentStudio},
-    {key: 'squads', label: '小分队', icon: Users, path: ROUTES.squadsWorkspace},
     {key: 'settings', label: '设置', icon: Settings, path: ROUTES.settings},
 ]
 

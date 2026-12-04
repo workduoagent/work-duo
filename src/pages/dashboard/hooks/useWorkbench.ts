@@ -4,11 +4,9 @@ import { useTauriEvent } from '@/hooks/useTauriEvent'
 import { fe } from '@/core/logBridge'
 import { listAgents } from '@/core/mapper/agent-mapper'
 import {
-  getActiveSquadRuns,
   getRecentEvents,
   getRecentSessions,
   getTodayStats,
-  type ActiveSquadRun,
   type RecentSession,
   type TodayStats,
   type WorkbenchEvent,
@@ -47,7 +45,6 @@ export type AgentNameMap = Record<string, string>
 
 export interface WorkbenchData {
   overview: WorkbenchOverview
-  squads: ActiveSquadRun[]
   stats: TodayStats | null
   sessions: RecentSession[]
   events: WorkbenchEvent[]
@@ -62,7 +59,6 @@ export interface WorkbenchData {
 
 const EMPTY: WorkbenchData = {
   overview: { activeRuns: [], pendings: [] },
-  squads: [],
   stats: null,
   sessions: [],
   events: [],
@@ -76,7 +72,7 @@ const EMPTY: WorkbenchData = {
 /**
  * 控制塔数据 hook：一次装载 + 事件驱动增量刷新。
  *
- * 刷新策略：挂起/终态/小分队事件到达后 debounce 500ms 全量重查（查询都是
+ * 刷新策略：挂起/终态事件到达后 debounce 500ms 全量重查（查询都是
  * 轻量 SQL + 内存 registry，全量比增量合并简单可靠）；高频 thinking/token
  * 事件不订阅，避免刷新风暴。
  */
@@ -87,9 +83,8 @@ export function useWorkbench(): WorkbenchData {
   const [tick, setTick] = useState(0)
 
   const load = useCallback(async () => {
-    const [ov, squads, stats, sessions, events, agents] = await Promise.allSettled([
+    const [ov, stats, sessions, events, agents] = await Promise.allSettled([
       invoke<WorkbenchOverview>('workbench_overview'),
-      getActiveSquadRuns(),
       getTodayStats(),
       getRecentSessions(6),
       getRecentEvents(10),
@@ -106,13 +101,12 @@ export function useWorkbench(): WorkbenchData {
     }
     setData((prev) => ({
       overview: ov.status === 'fulfilled' ? ov.value : prev.overview,
-      squads: squads.status === 'fulfilled' ? squads.value : prev.squads,
       stats: stats.status === 'fulfilled' ? stats.value : prev.stats,
       sessions: sessions.status === 'fulfilled' ? sessions.value : prev.sessions,
       events: events.status === 'fulfilled' ? events.value : prev.events,
       agentNames: names,
       loading: false,
-      partialError: [ov, squads, stats, sessions, events].some((r) => r.status === 'rejected'),
+      partialError: [ov, stats, sessions, events].some((r) => r.status === 'rejected'),
       tick: prev.tick,
     }))
   }, [])
@@ -140,10 +134,7 @@ export function useWorkbench(): WorkbenchData {
   const choice = useTauriEvent('agent-choice-needed', refresh)
   const recovery = useTauriEvent('agent-recovery-needed', refresh)
   const plan = useTauriEvent('agent-plan-approval-needed', refresh)
-  const squadRound = useTauriEvent('agent-squad-round', refresh)
-  const squadMember = useTauriEvent('squad-member-event', refresh)
-  const squadApproval = useTauriEvent('squad-awaiting-approval', refresh)
-  void [done, approval, choice, recovery, plan, squadRound, squadMember, squadApproval]
+  void [done, approval, choice, recovery, plan]
 
   return { ...data, tick, refresh }
 }

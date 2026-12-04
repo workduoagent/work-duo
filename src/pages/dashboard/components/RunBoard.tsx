@@ -1,6 +1,6 @@
 import { useNavigate } from 'react-router-dom'
-import { Bot, Users, ChevronRight } from 'lucide-react'
-import { ROUTES, agentChatPath } from '@/core/router/paths'
+import { agentChatPath } from '@/core/router/paths'
+import { Bot, ChevronRight } from 'lucide-react'
 import type { AgentNameMap, WorkbenchRunBrief } from '../hooks/useWorkbench'
 
 /** 挂起时长文案；超过 15 分钟标红提示。 */
@@ -46,7 +46,6 @@ function runDuration(startedAt: number): string {
 interface RunBoardProps {
   activeRuns: WorkbenchRunBrief[]
   pendings: WorkbenchRunBrief[]
-  squads: Array<{ sessionId: string; squadName: string; mode: string; title: string; startedAt: number }>
   agentNames: AgentNameMap
 }
 
@@ -56,10 +55,10 @@ interface RunBoardProps {
  * 🔴 HITL 决策不在本页提交（铁律：决策收敛在会话页 DecisionCenter），
  * 挂起卡只提供「去处理」跳转。
  */
-export function RunBoard({ activeRuns, pendings, squads, agentNames }: RunBoardProps) {
+export function RunBoard({ activeRuns, pendings, agentNames }: RunBoardProps) {
   const nav = useNavigate()
   const nameOf = (id: string) => agentNames[id] || id
-  const isEmpty = activeRuns.length === 0 && pendings.length === 0 && squads.length === 0
+  const isEmpty = activeRuns.length === 0 && pendings.length === 0
 
   return (
     <section className="wb-card">
@@ -67,7 +66,6 @@ export function RunBoard({ activeRuns, pendings, squads, agentNames }: RunBoardP
         <h3>运行态势</h3>
         {pendings.length > 0 && <span className="wb-card__cnt wb-card__cnt--hot">{pendings.length} 待决策</span>}
         {activeRuns.length > 0 && <span className="wb-card__cnt">{activeRuns.length} 运行中</span>}
-        {squads.length > 0 && <span className="wb-card__cnt">{squads.length} 小分队</span>}
       </header>
       <div className="wb-card__body">
         {isEmpty && (
@@ -75,7 +73,7 @@ export function RunBoard({ activeRuns, pendings, squads, agentNames }: RunBoardP
             <div className="wb-empty__ic">🌙</div>
             没有进行中的任务
             <br />
-            从右侧「快速开工」发起，或去小分队页触发编排
+            从右侧「快速开工」发起
           </div>
         )}
 
@@ -124,31 +122,6 @@ export function RunBoard({ activeRuns, pendings, squads, agentNames }: RunBoardP
           </div>
         ))}
 
-        {squads.map((s) => (
-          <div
-            className="wb-run"
-            key={`sq-${s.sessionId}`}
-            onClick={() => nav(ROUTES.squadsWorkspace)}
-          >
-            <span className="wb-run__kind wb-run__kind--squad">
-              <Users size={16} />
-            </span>
-            <div className="wb-run__main">
-              <div className="wb-run__title">
-                {s.squadName}
-                <span className="wb-run__mode">{s.mode}</span>
-              </div>
-              <div className="wb-run__meta">
-                <span>{s.title}</span>
-                <span className="wb-run__sep">·</span>
-                <span className="wb-run__dur">已跑 {runDuration(s.startedAt)}</span>
-              </div>
-            </div>
-            <span className="wb-run__act">
-              <ChevronRight size={15} />
-            </span>
-          </div>
-        ))}
       </div>
     </section>
   )

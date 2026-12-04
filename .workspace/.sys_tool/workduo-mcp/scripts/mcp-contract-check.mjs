@@ -544,10 +544,6 @@ const READ_ONLY = [
   { t: 'skill_get', a: (c) => ({ id: c.skillId }) },
   { t: 'skill_list_files', a: (c) => ({ identifier: c.skillIdent }) },
   { t: 'skill_read_file', a: (c) => ({ identifier: c.skillIdent, relPath: 'SKILL.md' }) },
-  { t: 'squad_list', a: () => ({}) },
-  { t: 'squad_get', a: (c) => ({ squadId: c.squadId }) },
-  { t: 'squad_get_session', a: (c) => ({ squadId: c.squadId }) },
-  { t: 'squad_list_rounds', a: (c) => ({ squadId: c.squadId }) },
 ]
 function envelopeOf(r) {
   if (Array.isArray(r)) return 'array'
@@ -569,7 +565,6 @@ async function bootstrap() {
   const ho = await rows('server_host_list', {}); c.hostId = ho[0]?.id
   const me = await rows('memory_list', {}); c.memId = me[0]?.id
   const sk = await rows('skill_list', {}); c.skillId = sk[0]?.id; c.skillIdent = sk[0]?.identifier
-  const sq = await rows('squad_list', {}); c.squadId = sq[0]?.id
   const mc = await rows('agent_list_mcps', {}); c.mcpId = mc[0]?.id
   const ui = await rows('agent_ui_list', {})
   // 优先用契约对账专用探针 Agent（zz-m1-gate-probe）：bootstrap 要建临时会话，
@@ -583,20 +578,16 @@ async function bootstrap() {
     c.sessionId = created?.id || created?.sessionId
     if (c.sessionId) c.sessionCreated = true
   }
-  // agentId 要从带归属信息的行取：memory_list / squad_get 都存了真实 agent id，
+  // agentId 要从带归属信息的行取：memory_list 存了真实 agent id，
   // 而 agent_ui_list 的精简字段里没有（这点本身就该在描述里说明）。
   c.agentId = me[0]?.agentId || se[0]?.agentId || c.uiId
-  if (!c.agentId && c.squadId) {
-    const sq = await callTool('squad_get', { squadId: c.squadId }, { timeoutMs: 20000 }).catch(() => null)
-    c.agentId = sq?.squad?.leader_agent_id || sq?.members?.[0]?.agent_id
-  }
   const hist = await u('agent_get_run_history', { agent_id: c.agentId, limit: 1 })
   c.runId = (hist?.items || hist?.data?.items || [])[0]?.run_id
   return c
 }
 async function checkReadOnly() {
   const ctx = await bootstrap()
-  const missing = ['kbId', 'pluginId', 'hostId', 'memId', 'skillId', 'squadId', 'sessionId', 'runId'].filter((k) => !ctx[k])
+  const missing = ['kbId', 'pluginId', 'hostId', 'memId', 'skillId', 'sessionId', 'runId'].filter((k) => !ctx[k])
   if (missing.length) warn('readonly', 'bootstrap', `真实 id 解析不全（${missing.join(',')}），相关工具只能用宽松入参探边界，不构成通过`)
   const out = []
   for (const spec of READ_ONLY) {

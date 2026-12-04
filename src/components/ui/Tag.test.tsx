@@ -13,7 +13,7 @@ import { Tag } from './Tag'
  * Lilac 主题下，一个 antd 纯金标签会与整体青紫调冲突（报告称「突兀」）。
  *
  * 本测试锁住：① 无 `variant` 时行为与 antd 完全一致（向后兼容，存量44 处调用不受影响）；
- * ② 有 `variant` 时走令牌化样式类；③ squads 侧的两张映射表已不再用预设色。
+ * ② 有 `variant` 时走令牌化样式类。
  */
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -66,13 +66,4 @@ describe('Tag 主题感知（F051）', () => {
     expect(display).toMatch(/export \{ Tag, type TagProps, type TagVariant \} from '\.\/Tag'/)
   })
 
-  it('squads 两张映射表已改用语义 variant（不再用 antd 预设色名）', () => {
-    const roundTags = readFileSync(join(UI_DIR, 'pages', 'squads-workspace', 'roundTags.ts'), 'utf8')
-    expect(roundTags, 'roundTags 不应再有 color: 预设色').not.toMatch(/color:\s*'/)
-    expect(roundTags).toMatch(/variant:/)
-
-    const page = readFileSync(join(UI_DIR, 'pages', 'squads-workspace', 'index.tsx'), 'utf8')
-    expect(page, 'BOARD_STATUS_META 不应再有 color:').not.toMatch(/BOARD_STATUS_META[\s\S]{0,300}color:/)
-    expect(page).toMatch(/BOARD_STATUS_META[\s\S]{0,200}variant:/)
-  })
 })

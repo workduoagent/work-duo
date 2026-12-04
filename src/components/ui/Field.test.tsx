@@ -6,7 +6,7 @@ import { Field, FieldLabel } from './Field'
  * F041 回归：Field 的字段级校验反馈能力。
  *
  * 背景：此前校验失败只能弹顶部 toast（`message.error`），用户在 1400 行的
- * SquadEditorModal 里填 10 个字段，不知道是哪一栏出错、也不知道还差几处。
+ * 编辑弹窗里填 10 个字段，不知道是哪一栏出错、也不知道还差几处。
  * `Field` 补 `error` / `hint` 两个 prop 后，错误就地显示在控件下方。
  *
  * 用 `react-dom/server` 的静态渲染而非 @testing-library/react——
@@ -74,11 +74,11 @@ describe('Field 字段级校验反馈（F041）', () => {
 
   it('保留 className 合并能力（既有 16 个调用方依赖）', () => {
     const out = html(
-      <Field className="squad-editor__row" error="x">
+      <Field className="editor-row" error="x">
         <input />
       </Field>,
     )
-    expect(out).toContain('squad-editor__row')
+    expect(out).toContain('editor-row')
     expect(out).toContain('app-field')
   })
 })

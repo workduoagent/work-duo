@@ -20,13 +20,11 @@ export interface TodayStats {
   /** 今日单智能体轮次（conversation_round 本地日终态）。 */
   rounds: number
   /** 今日小分队轮次。 */
-  squadRounds: number
   /** 今日 token 消耗（prompt+completion，单智能体）。 */
   tokens: number
   /** 智能体总数。 */
   agents: number
   /** 小分队总数。 */
-  squads: number
 }
 
 /** 最近会话（继续工作列表）。 */
@@ -56,14 +54,6 @@ export interface WorkbenchEvent {
 }
 
 /** 活跃小分队运行。 */
-export interface ActiveSquadRun {
-  sessionId: string
-  squadId: string
-  squadName: string
-  mode: string
-  title: string
-  startedAt: number
-}
 
 const DAY_START_SQL = `datetime('now','localtime','start of day')`
 
@@ -76,7 +66,7 @@ function todayStartMs(): number {
 
 /** 今日统计。三个查询并行；失败抛出由调用方决定降级。 */
 export async function getTodayStats(): Promise<TodayStats> {
-  if (!isTauri) return { done: 0, failed: 0, rounds: 0, squadRounds: 0, tokens: 0, agents: 0, squads: 0 }
+  if (!isTauri) return { done: 0, failed: 0, rounds: 0, tokens: 0, agents: 0 }
   const db = await getDb()
   const zero = todayStartMs()
   // run_trace 无 status 列——失败口径：events_json 含 task-error 事件（引擎终态错误必发该事件）
@@ -93,26 +83,15 @@ export async function getTodayStats(): Promise<TodayStats> {
      FROM agent_conversation_round
      WHERE end_time IS NOT NULL AND datetime(end_time/1000,'unixepoch','localtime') >= ${DAY_START_SQL}`,
   )
-  const squadRows = await db.select<{ rounds: number }[]>(
-    // 小分队轮次没有"结束"标记（`agent_squad_round` 根本没有 end_time 列，只有 created_at），
-    // 所以这里按发生时间数——与上面 agent_conversation_round 按 end_time 数"已结束的轮次"
-    // 不是同一个口径，那一列在会话轮次表上真的存在。
-    `SELECT COUNT(*) AS rounds
-     FROM agent_squad_round
-     WHERE datetime(created_at/1000,'unixepoch','localtime') >= ${DAY_START_SQL}`,
-  )
-  const cntRows = await db.select<{ agents: number; squads: number }[]>(
-    `SELECT (SELECT COUNT(*) FROM agent_info) AS agents,
-            (SELECT COUNT(*) FROM agent_squad) AS squads`,
+const cntRows = await db.select<{ agents: number }[]>(
+    `SELECT (SELECT COUNT(*) FROM agent_info) AS agents`,
   )
   return {
     done: traceRows[0]?.done ?? 0,
     failed: traceRows[0]?.failed ?? 0,
     rounds: roundRows[0]?.rounds ?? 0,
-    squadRounds: squadRows[0]?.rounds ?? 0,
     tokens: roundRows[0]?.tokens ?? 0,
     agents: cntRows[0]?.agents ?? 0,
-    squads: cntRows[0]?.squads ?? 0,
   }
 }
 
@@ -190,31 +169,3 @@ export async function getRecentEvents(limit = 10): Promise<WorkbenchEvent[]> {
 }
 
 /** 活跃小分队运行（status='RUNNING'）。 */
-export async function getActiveSquadRuns(): Promise<ActiveSquadRun[]> {
-  if (!isTauri) return []
-  const db = await getDb()
-  const rows = await db.select<
-    {
-      id: string
-      squad_id: string
-      squad_name: string | null
-      mode: string
-      title: string | null
-      created_at: number
-    }[]
-  >(
-    `SELECT ss.id, ss.squad_id, q.name AS squad_name, ss.mode, ss.title, ss.created_at
-     FROM agent_squad_session ss
-     LEFT JOIN agent_squad q ON q.id = ss.squad_id
-     WHERE ss.status = 'RUNNING'
-     ORDER BY ss.created_at DESC`,
-  )
-  return rows.map((r) => ({
-    sessionId: r.id,
-    squadId: r.squad_id,
-    squadName: r.squad_name || r.squad_id,
-    mode: r.mode,
-    title: r.title || '未命名运行',
-    startedAt: r.created_at,
-  }))
-}

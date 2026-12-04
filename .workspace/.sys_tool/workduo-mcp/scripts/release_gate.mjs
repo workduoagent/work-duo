@@ -32,7 +32,6 @@ const EVAL_DIR = abs(get('eval-dir', path.join(REPO_ROOT, '.workspace', '.eval-r
 const OUT = abs(get('out', path.join(EVAL_DIR, 'latest')))
 const OFFLINE = flag('offline')
 const RELEASE_DIR = abs(get('release-dir', path.join(EVAL_DIR, 'release')))
-const SQUAD_DIR = abs(get('squad-dir', path.join(EVAL_DIR, 'squad-20260929-final')))
 const FAULTS_DIR = abs(get('faults-dir', OUT))
 const DROP_PCT = 5 // 指标环比降幅阈值（百分点）
 
@@ -108,31 +107,12 @@ async function main() {
   add('产物达成≥90%', cur.artifactPct >= 90, `${cur.artifactPct}%`)
   if (cur.resolvedPct != null) add('客观判分 resolved≥80%', cur.resolvedPct >= 80, `${cur.resolvedPct}%（${cur.judgedCount} 判分用例）`)
 
-  // ②b Squad suite 门禁（§10：17 用例回归全绿；--squad-dir 指定证据目录，缺目录记 SKIP 不阻断）
-  // 注：squadGate 必须声明在块外——归档步骤（§3）也要引用它。
-  // 历史 bug：曾声明在此{} 块内却在块外使用 → ReferenceError: squadGate is not defined
-  const squadGate = path.join(SQUAD_DIR, 'gate.json')
-  {
-    if (fs.existsSync(squadGate)) {
-      try {
-        const g = JSON.parse(fs.readFileSync(squadGate, 'utf8'))
-        add('Squad suite 全绿（§10）', !!g.pass, `${g.results.filter((r) => r.autoPass).length}/${g.results.length} 用例 @ ${path.basename(SQUAD_DIR)}`)
-        for (const r of g.results.filter((r) => !r.autoPass)) add('└ ' + r.caseId, false, r.status)
-      } catch (e) {
-        add('Squad suite 全绿（§10）', false, 'gate.json 解析失败: ' + e.message.slice(0, 80))
-      }
-    } else {
-      add('Squad suite 全绿（§10）', true, `SKIP（无 ${path.basename(SQUAD_DIR)}/gate.json——跑 squad_eval_harness.mjs run+gate 生成）`)
-    }
-  }
-
   // ③ 版本归档
   const vDir = path.join(RELEASE_DIR, VERSION)
   fs.mkdirSync(vDir, { recursive: true })
   fs.writeFileSync(path.join(vDir, 'metrics.json'), JSON.stringify({ version: VERSION, at: new Date().toISOString(), out: OUT, offline: OFFLINE, ...cur }, null, 2))
   const gateJson = path.join(OUT, 'gate.json')
   if (fs.existsSync(gateJson)) fs.copyFileSync(gateJson, path.join(vDir, 'gate.json'))
-  if (fs.existsSync(squadGate)) fs.copyFileSync(squadGate, path.join(vDir, 'squad_gate.json'))
   add('版本归档', true, vDir)
 
   // ④ 环比对比（最近一个其他版本为基线）

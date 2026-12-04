@@ -13,7 +13,6 @@ describe('routeToTopKey', () => {
     ['/agent-studio', 'agent'],
     ['/agent-studio/new', 'agent'],
     ['/agent-studio/a1/chat', 'agent'],
-    ['/squads-workspace', 'squads'],
     ['/knowledge', 'kb'],
     ['/knowledge/k1', 'kb'],
     ['/settings', 'settings'],
@@ -34,7 +33,7 @@ describe('routeToTopKey', () => {
   })
 
   it('子页高亮不得回落到工作台', () => {
-    for (const p of ['/agent-studio', '/squads-workspace', '/knowledge', '/settings', '/model-settings']) {
+    for (const p of ['/agent-studio', '/knowledge', '/settings', '/model-settings']) {
       expect(routeToTopKey(p)).not.toBe('workbench')
     }
   })
