@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-03T19:08:05.694Z",
+  "generated_at": "2026-12-04T13:16:26.592Z",
   "ctx": {
     "agentId": "e671a0a5-9f76-430d-8428-2d86fb6c2fd7",
     "runId": "run-1796221186569-1"
@@ -8,22 +8,22 @@
     {
       "tool": "agent_project_list",
       "state": "ok",
-      "detail": "{data,ok} 5ms "
+      "detail": "{data,ok} 6ms "
     },
     {
       "tool": "agent_list_scenarios",
       "state": "ok",
-      "detail": "{count,rows} 2ms "
+      "detail": "{count,rows} 3ms "
     },
     {
       "tool": "agent_list_models",
       "state": "ok",
-      "detail": "{count,rows} 2ms "
+      "detail": "{count,rows} 3ms "
     },
     {
       "tool": "agent_list_skills",
       "state": "ok",
-      "detail": "{count,rows} 4ms "
+      "detail": "{count,rows} 3ms "
     },
     {
       "tool": "agent_list_kbs",
@@ -33,22 +33,22 @@
     {
       "tool": "agent_list_mcps",
       "state": "ok",
-      "detail": "{count,rows} 2ms "
+      "detail": "{count,rows} 1ms "
     },
     {
       "tool": "agent_list_plugins",
       "state": "ok",
-      "detail": "{count,rows} 2ms "
+      "detail": "{count,rows} 3ms "
     },
     {
       "tool": "agent_list_mcp_tools",
       "state": "ok",
-      "detail": "{count,rows} 1ms "
+      "detail": "{count,rows} 3ms "
     },
     {
       "tool": "agent_ui_list",
       "state": "ok",
-      "detail": "{data,ok} 11ms "
+      "detail": "{data,ok} 13ms "
     },
     {
       "tool": "agent_ui_get",
@@ -68,22 +68,22 @@
     {
       "tool": "agent_round_list",
       "state": "ok",
-      "detail": "{data,ok} 7ms "
+      "detail": "{data,ok} 8ms "
     },
     {
       "tool": "agent_snapshot_list",
       "state": "ok",
-      "detail": "{count,ok,snapshots} 18ms "
+      "detail": "{count,ok,snapshots} 5ms "
     },
     {
       "tool": "agent_session_compact_status",
       "state": "ok",
-      "detail": "{note,ok,pendingUncompacted,projectBound,sessionId,summaryChars,summaryRoundCount,tokens,totalTurns,triggerThreshold,willTriggerNext} 6ms "
+      "detail": "{note,ok,pendingUncompacted,projectBound,sessionId,summaryChars,summaryRoundCount,tokens,totalTurns,triggerThreshold,willTriggerNext} 3ms "
     },
     {
       "tool": "agent_get_run_history",
       "state": "ok",
-      "detail": "{count,items} 5ms "
+      "detail": "{count,items} 2ms "
     },
     {
       "tool": "agent_get_run_trace",
@@ -93,7 +93,7 @@
     {
       "tool": "agent_get_run_logs",
       "state": "ok",
-      "detail": "{lines} 7ms "
+      "detail": "{lines} 74ms "
     },
     {
       "tool": "agent_get_run_progress",
@@ -103,22 +103,22 @@
     {
       "tool": "kb_list",
       "state": "ok",
-      "detail": "{data,ok} 8ms "
+      "detail": "{data,ok} 9ms "
     },
     {
       "tool": "kb_get",
       "state": "ok",
-      "detail": "{data,ok} 9ms "
+      "detail": "{data,ok} 7ms "
     },
     {
       "tool": "kb_list_assets",
       "state": "ok",
-      "detail": "{data,ok} 6ms "
+      "detail": "{data,ok} 4ms "
     },
     {
       "tool": "kb_get_tags",
       "state": "ok",
-      "detail": "{data,ok} 7ms "
+      "detail": "{data,ok} 8ms "
     },
     {
       "tool": "plugin_list",
@@ -138,22 +138,22 @@
     {
       "tool": "server_host_list",
       "state": "ok",
-      "detail": "array 2ms "
+      "detail": "array 3ms "
     },
     {
       "tool": "server_host_get",
       "state": "ok",
-      "detail": "{authType,createdAt,credentialHint,credentialId,defaultCwd,grantBindAsUser,host,hostAutoMode,id,l3Policy,lastUsedAt,localPathAllow,loginNote,name,note,pathAllow,pathDeny,port,sudoMode,sudoUser,tags,updatedAt,user} 2ms "
+      "detail": "{authType,createdAt,credentialHint,credentialId,defaultCwd,grantBindAsUser,host,hostAutoMode,id,l3Policy,lastUsedAt,localPathAllow,loginNote,name,note,pathAllow,pathDeny,port,sudoMode,sudoUser,tags,updatedAt,user} 3ms "
     },
     {
       "tool": "memory_list",
       "state": "ok",
-      "detail": "{data,ok} 6ms "
+      "detail": "{data,ok} 5ms "
     },
     {
       "tool": "memory_recall",
       "state": "ok",
-      "detail": "{data,ok} 7ms "
+      "detail": "{data,ok} 13ms "
     },
     {
       "tool": "memory_heatmap",
@@ -168,42 +168,42 @@
     {
       "tool": "skill_list",
       "state": "ok",
-      "detail": "{data,ok} 7ms "
+      "detail": "{data,ok} 9ms "
     },
     {
       "tool": "skill_get",
       "state": "ok",
-      "detail": "{data,ok} 7ms "
+      "detail": "{data,ok} 6ms "
     },
     {
       "tool": "skill_list_files",
       "state": "ok",
-      "detail": "{data,ok} 39ms "
+      "detail": "{data,ok} 69ms "
     },
     {
       "tool": "skill_read_file",
       "state": "ok",
-      "detail": "{data,ok} 14ms "
+      "detail": "{data,ok} 16ms "
     },
     {
       "tool": "squad_list",
       "state": "ok",
-      "detail": "{count,rows} 3ms "
+      "detail": "{count,rows} 4ms "
     },
     {
       "tool": "squad_get",
       "state": "ok",
-      "detail": "{members,squad} 2ms "
+      "detail": "{members,squad} 3ms "
     },
     {
       "tool": "squad_get_session",
       "state": "ok",
-      "detail": "{count,rows} 2ms "
+      "detail": "{count,rows} 3ms "
     },
     {
       "tool": "squad_list_rounds",
       "state": "ok",
-      "detail": "{count,rows} 3ms "
+      "detail": "{count,rows} 2ms "
     }
   ]
 }

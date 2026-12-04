@@ -416,6 +416,23 @@ npm run squad:gate   # 同 gate
    `agent::engine::runtime::tests::every_early_exit_backfills_round_context`（新增提前 return 分支必须补回填），
    以及本脚本第④项（描述漏挂起词汇即违例）。
 
+#### 2026-12-04 起（B01 零交付原因码，外部驱动必读）
+
+1. **`agent_run.ended_reason` 又多一档 `no_effective_change`**（终态 `status = failed`）。
+   意思是"计划里有写类步骤，但这次运行**没有改动任何业务文件**"（引擎内部记忆区
+   `.wd_mem/` 的文件不算交付）。**不是崩、不是取消、不是"有步骤被跳过"（那条仍是
+   `completed_with_skips`），也不是 `health_failed`（那条是"改坏了"）**——这条是
+   "压根没有可验的东西"。判成功的老脚本 `status=='succeeded'` 不受影响；把
+   `failed` 一律归"运行异常"的脚本要为这一档单独留一行：它是**任务层面的失败**
+   （模型没干活），不是引擎故障。
+2. 伴随机制：只读勘查步（planner 标 `read_only` 的步骤）收口用 `state=recon`、
+   不进完成度统计；同一子任务内第二次全文 `read_file` 返回「缓存命中」短标记、
+   不占工具轮预算。超轮熔断文案在零改动时明写「本步没有产出任何文件改动」。
+3. 机检：`pipeline.rs` 的 `zero_change_write_steps_yield_no_effective_change` /
+   `circuit_breaker_summary_zero_change_never_claims_verified`、
+   `memory.rs` 的 `read_only_step_cannot_close_as_done`、
+   `native/fs.rs` 的 `repeated_full_read_within_step_is_free`。
+
 #### 2026-12-04 起（T5-b 运行中追加引导，外部驱动必读）
 
 1. **`agent_submit_guidance` 是"跑到一半再说一句"的唯一入口**（前端输入框运行中发送走的是同一条
