@@ -39,7 +39,8 @@
     "squad:eval": "node --experimental-sqlite .workspace/.sys_tool/workduo-mcp/scripts/squad_eval_harness.mjs run",
     "squad:gate": "node --experimental-sqlite .workspace/.sys_tool/workduo-mcp/scripts/squad_eval_harness.mjs gate --out .workspace/.eval-results/squad-20260929-final",
     "test": "vitest run",
-    "lint": "eslint src"
+    "lint": "eslint src",
+    "check:hygiene": "node scripts/check_root_hygiene.mjs"
   },
   "dependencies": {
     "@monaco-editor/react": "^4.7.0",
