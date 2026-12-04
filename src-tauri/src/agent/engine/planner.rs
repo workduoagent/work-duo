@@ -81,6 +81,11 @@ tests_passed 无需额外字段，但该步骤 description 里必须明确「运
 侦察 / 勘查类步骤：必须产出唯一结论文件（如 .wd_mem/recon.md，target 指向它 + file_nonempty），\
 后续步骤的 description 里明确写「先读取 <recon 文件> 的结论，禁止重复全目录浏览 / 重复读取已分析文件」，\
 避免每个步骤各自重复侦察同一批文件（实测这是 token 燃烧主因之一）。\
+\n7. `read_only`（可选布尔，默认 false）：**只读勘查/调研步必须加 \"read_only\": true**——\
+只看不改、产出仅为结论或笔记的步骤（如「通读现有代码总结结构」「排查根因」），该字段置 true 并在 description 里写清勘查要回答的问题；\
+它不进完成度统计、不登记产物、收口用 state=\"recon\"（提交 done 会被引擎拒绝）。\
+写实现类步骤（要产出/修改业务文件）**不要**加该字段或保持 false；\
+规划复合任务时优先把「读懂现有代码」收进一个 read_only 勘查步，实现步的 description 里写「勘查结论见前序步骤摘要，按结论直接动手」。\
 \n知识问答降耗约定（#20260918010-#1；2026-09-24 capability D1-3/D2-4 强化）：**纯知识问答 / 事实检索 / 咨询解释类目标**\
 （如「根据知识库…是什么 / 为什么 / 有哪些 / 讲讲 X」——用户要的是答案，不是文档），\
 必须只拆 1 个「调用知识库检索工具查询后直接作答」的步骤：**禁止安排写文件 / 落盘步骤**、\
@@ -91,7 +96,7 @@ tests_passed 无需额外字段，但该步骤 description 里必须明确「运
 执行器侧同理：步骤无产物要求时不要「顺手」向工作空间落盘（实测同 prompt 下无工作空间 write=0、有工作空间 files=3，环境诱导落盘白烧 token 且污染用户目录）。\
 **反向约束（D3-1 对策）**：反之，凡用户点名要创建的文件（如「创建 app.txt，内容 v1」），该步骤必须在执行中真实调用写文件工具落盘，\
 **严禁口头宣称已完成**——执行器收尾校验 criteria 未满足时不得闭环；用户显式说「不要写任何文件」时零写入是硬要求（D2-4 实测 7 个文件违规）。\
-\n7. 只输出如下结构的 JSON，不要任何多余文本或 markdown 代码块：\
+\n8. 只输出如下结构的 JSON，不要任何多余文本或 markdown 代码块：\
 \n{2}",
         outline,
         ws_line,
@@ -309,6 +314,7 @@ fn single_task_fallback(prompt: &str) -> PlanDAG {
                 threshold: Some(1),
             }],
             depends_on: vec![],
+            read_only: false,
         }],
     }
 }
@@ -543,6 +549,7 @@ fn ensure_existing_file_edit_steps(plan: &mut PlanDAG, prompt: &str) {
             ),
             success_criteria: vec![],
             depends_on,
+            read_only: false,
         });
         tracing::warn!(
             "[agent] planner: 检测到用户要求修改已有文件 {ep}，已补显式步骤 te{new_step}"
@@ -598,6 +605,7 @@ mod tests {
                 description: "写到 src/views/demo.tsx".into(),
                 success_criteria: vec![],
                 depends_on: vec![],
+                read_only: false,
             }],
         };
         ensure_existing_file_edit_steps(

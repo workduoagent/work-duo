@@ -970,6 +970,8 @@ impl KnowledgeGraph {
                     "taskId": t.task_id,
                     "dependsOn": t.depends_on,
                     "successCriteria": t.success_criteria,
+                    // B01·F-T6-04：只读勘查步标记落图（task_to_plan 读回；画布/聚合也可读）。
+                    "readOnly": t.read_only,
                     "guidance": null,
                     "retryCount": 0,
                     "summary": null,
@@ -1023,6 +1025,12 @@ impl KnowledgeGraph {
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
             .unwrap_or_default();
+        // B01·F-T6-04：只读勘查步标记随计划落图（planner 写 readOnly 进 props），
+        // 旧图无该属性 → false（写类），行为不变。
+        let read_only = props
+            .get("readOnly")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         Some(PlanSubTask {
             step,
             task_id,
@@ -1030,6 +1038,7 @@ impl KnowledgeGraph {
             description,
             success_criteria,
             depends_on,
+            read_only,
         })
     }
 
@@ -1260,6 +1269,7 @@ mod topo_tests {
                     description: String::new(),
                     success_criteria: vec![],
                     depends_on: deps.into_iter().map(String::from).collect(),
+                    read_only: false,
                 })
                 .collect(),
         }

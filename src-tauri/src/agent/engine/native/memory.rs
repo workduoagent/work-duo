@@ -305,12 +305,12 @@ impl AgentTool for SubmitStepResultTool {
     fn tool_definition(&self) -> Value {
         def(
             "native__submit_step_result",
-            "【步骤协议】提交当前步骤的终态——这是流水线认定本步结束的唯一途径：没调用它，本步一律记作「未提交终态」，即使产物都在也不会记成成功。state 三选一：done=本步目标已达成；blocked=缺信息/缺授权，需要用户补充才能继续；failed=试过且确实做不到。summary 写本步交付了什么（进最终回复与运行台账）；evidence 写凭什么可核验（产出文件的完整路径、命令退出码、测试通过/失败数），state=done 时必填。不要用本工具宣布整个任务完成（它只结当前这一步），也不要用它代替危险动作审批（该弹的卡照样弹）。",
+            "【步骤协议】提交当前步骤的终态——这是流水线认定本步结束的唯一途径：没调用它，本步一律记作「未提交终态」，即使产物都在也不会记成成功。state 四选一：done=本步目标已达成；blocked=缺信息/缺授权，需要用户补充才能继续；failed=试过且确实做不到；recon=只读勘查步专用收口（本步只调研、不产出交付物；写类步骤不得用它）。summary 写本步交付了什么（进最终回复与运行台账）；evidence 写凭什么可核验（产出文件的完整路径、命令退出码、测试通过/失败数），state=done 时必填。不要用本工具宣布整个任务完成（它只结当前这一步），也不要用它代替危险动作审批（该弹的卡照样弹）。",
             json!({
                 "state": {
                     "type": "string",
-                    "enum": ["done", "blocked", "failed"],
-                    "description": "本步终态：done（达成）/ blocked（需用户补充才能继续）/ failed（尝试后确实做不到）"
+                    "enum": ["done", "blocked", "failed", "recon"],
+                    "description": "本步终态：done（达成）/ blocked（需用户补充才能继续）/ failed（尝试后确实做不到）/ recon（只读勘查步专用，不产出交付物）"
                 },
                 "summary": {
                     "type": "string",
@@ -365,6 +365,15 @@ impl AgentTool for SubmitStepResultTool {
         if state == step_state::DONE && evidence.is_empty() {
             return Err(ToolError::InvalidArgs(
                 "state=done 必须带 evidence（产出文件路径 / 命令退出码 / 测试结果）".into(),
+            ));
+        }
+        // B01·F-T6-04（类 D 机检 `zero_change_write_step_never_closes_done`）：
+        // 只读勘查步不得用 done 收口——勘查不产出交付物，"写了个文档"不是交付。
+        if ctx.step_read_only && state == step_state::DONE {
+            return Err(ToolError::InvalidArgs(
+                "本步骤是只读勘查步（read_only），不得以 state=done 收口（勘查不产生交付物）。\
+请改用 state=\"recon\" 提交：summary 写勘查结论，evidence 写关键发现（文件:行号 或 结论要点）。"
+                    .into(),
             ));
         }
         let mut guard = ctx
@@ -604,6 +613,75 @@ impl AgentTool for ArchiveArtifactTool {
             }
             Err(e) => Err(ToolError::ExecutionFailed(format!("写入归档失败：{e}"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod b01_read_only_step_tests {
+    use super::*;
+    use crate::agent::engine::tools::{step_state, ToolContext};
+
+    fn ctx(read_only: bool) -> ToolContext {
+        ToolContext {
+            workspace: None,
+            sandbox_enabled: false,
+            agent_id: String::new(),
+            session_id: None,
+            run_id: None,
+            http_allowed_hosts: Vec::new(),
+            run_outcomes: Default::default(),
+            call_id: None,
+            step_submit: Arc::new(std::sync::Mutex::new(None)),
+            read_cache: None,
+            step_read_only: read_only,
+            step_reads: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        }
+    }
+
+    /// B01 类 D 机检 `zero_change_write_step_never_closes_done`（submit_step_result 侧）：
+    /// 只读步骤 + state=done ⇒ 拒绝收口（勘查不产生交付物）；recon 是唯一合法成功收口。
+    /// 反向验证：非只读步骤提交 done 必须照常成功——判据有判别力，
+    /// 放开只读限制（删掉拦截分支）第一条断言即红。
+    #[tokio::test]
+    async fn read_only_step_cannot_close_as_done() {
+        let tool = SubmitStepResultTool;
+        let ro_ctx = ctx(true);
+        let err = tool
+            .execute(
+                serde_json::json!({ "state": "done", "summary": "勘查完成", "evidence": ".wd_mem/recon.md 已写" }),
+                &ro_ctx,
+            )
+            .await;
+        assert!(err.is_err(), "只读步骤提交 done 必须被拒绝");
+        let msg = format!("{:?}", err.unwrap_err());
+        assert!(msg.contains("recon"), "拒绝理由必须引导改用 recon，实际：{msg}");
+
+        // recon 是只读步的唯一合法成功收口，且落进提交槽。
+        tool.execute(
+            serde_json::json!({ "state": "recon", "summary": "根因在 settle.rs 日期归属", "evidence": "settle.rs:42 与 index.rs:118 口径不一致" }),
+            &ro_ctx,
+        )
+        .await
+        .unwrap();
+        let slot = ro_ctx.step_submit.lock().unwrap().take().unwrap();
+        assert_eq!(slot.state, step_state::RECON);
+
+        // recon 提交仍须带 summary；空 summary 照旧拒绝（协议不因新状态放宽）。
+        let err = tool
+            .execute(serde_json::json!({ "state": "recon", "summary": " " }), &ro_ctx)
+            .await;
+        assert!(err.is_err(), "recon 空 summary 必须被拒绝");
+
+        // 非只读步骤（写类）提交 done 照常成功——反向验证判别力。
+        let wr_ctx = ctx(false);
+        tool.execute(
+            serde_json::json!({ "state": "done", "summary": "已修复", "evidence": "pytest 5 passed" }),
+            &wr_ctx,
+        )
+        .await
+        .unwrap();
+        let slot = wr_ctx.step_submit.lock().unwrap().take().unwrap();
+        assert_eq!(slot.state, step_state::DONE);
     }
 }
 

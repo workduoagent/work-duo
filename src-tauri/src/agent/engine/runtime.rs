@@ -409,6 +409,11 @@ impl AgentRuntime {
             run_outcomes: Default::default(),
             call_id: None,
             step_submit: Default::default(),
+            // B01：read_cache / step_read_only / step_reads 只在 pipeline 路径注入
+            // （run_pipeline / run_subtask 各自置换），此处保持默认。
+            read_cache: None,
+            step_read_only: false,
+            step_reads: Default::default(),
         };
 
         // ────────────────────────────────────────────────────────────────────

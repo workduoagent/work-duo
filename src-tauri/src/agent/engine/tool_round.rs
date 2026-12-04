@@ -115,6 +115,10 @@ pub(crate) struct ToolRoundStats {
     /// 本轮文件读取类工具实际读过的路径（read_file 的 path 去重），
     /// 供 `run_subtask` 聚合为 `SubTaskOutput.read_files`，阶段二图驱动写 `Read` 边（记录「哪步读了哪些文件」）。
     pub read_files: std::collections::HashSet<String>,
+    /// 本轮是否「整轮只有缓存命中的 read_file」（B01·F-T6-03/11）：≥1 次工具调用、
+    /// 全部是 read_file 且全部命中本步读集（返回短标记）、无错误、无其他工具。
+    /// `run_subtask` 据此让该轮不计入工具轮预算（上限 MAX_FREE_READ_ROUNDS）。
+    pub cache_hit_only: bool,
 }
 
 /// 工具「操作类型」与文件变更/读取判定已声明式化（台账 S6 进阶 / D1 第一步）：
@@ -239,6 +243,11 @@ pub(crate) async fn run_tool_calls_round(
     let mut risk_target = false;
     let mut iter_changed_files: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut iter_read_files: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // B01·F-T6-03/11：本轮 read_file 调用数与其中命中本步读集（返回短标记）的次数。
+    // 整轮只有缓存命中读 ⇒ `cache_hit_only`，该轮不计入工具轮预算（见 run_subtask）。
+    let mut iter_read_calls: usize = 0;
+    let mut iter_read_cache_hits: usize = 0;
+    let mut iter_other_tools: usize = 0;
     // 接管补充指示（审批 Takeover 时捕获）。T5-b 第 5 步改的是**落点与次数**，不是文案来源：
     //  ① 落点：原来每条工具调用执行完就当场插一条 user 消息，位置落在
     //     `assistant(tool_calls)` 与它剩下的 tool 结果**之间**——而本文件上方注释自己就写着
@@ -811,12 +820,34 @@ pub(crate) async fn run_tool_calls_round(
             if let Some(p) = &path_arg {
                 iter_changed_files.insert(p.clone());
             }
+            // B01：写类工具动过的路径，运行级内容缓存与本步读集同时失效——
+            // 改完再读必须看到新内容，短标记不得对已变更文件撒谎。
+            if let Some(dt) = &diff_target {
+                if let Some(cache) = &ctx.read_cache {
+                    cache.invalidate(dt);
+                }
+                if let Ok(mut s) = ctx.step_reads.lock() {
+                    s.remove(dt);
+                }
+            }
         }
         // 文件读取类工具（read_file）：执行成功后收集实际读过的路径，阶段二图驱动写 `Read` 边。
         if beh.file_reading && result.is_ok() {
             if let Some(p) = &path_arg {
                 iter_read_files.insert(p.clone());
             }
+        }
+        // B01：本轮工具形态分类（供 `cache_hit_only` 判定）。
+        if beh.file_reading {
+            iter_read_calls += 1;
+            if result.is_ok()
+                && tool_name == "native__read_file"
+                && result_text.starts_with(crate::agent::engine::native::READ_REPEAT_MARK)
+            {
+                iter_read_cache_hits += 1;
+            }
+        } else {
+            iter_other_tools += 1;
         }
         // 工具输出流现由 `ctx.run_outcomes`（含 stdout 与退出码）统一收集，
         // 供 `run_subtask` 传给校验器（command_succeeded / stdout_contains），此处不再重复聚合。
@@ -867,6 +898,11 @@ pub(crate) async fn run_tool_calls_round(
         risk_target,
         changed_files: iter_changed_files,
         read_files: iter_read_files,
+        cache_hit_only: !round_cancelled
+            && !iter_had_error
+            && iter_other_tools == 0
+            && iter_read_calls > 0
+            && iter_read_cache_hits == iter_read_calls,
     }
 }
 

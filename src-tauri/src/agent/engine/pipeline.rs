@@ -296,6 +296,13 @@ pub async fn run_pipeline(
     // 小分队传 None（那边按成员定向，没有"接下来每一步"这个概念）。
     carried_guidance: Option<&CarriedGuidance>,
 ) -> PipelineResult {
+    // B01·F-T6-03/11：一次运行一份文件内容缓存——勘查步读过的全文，实现步再读时
+    // 从缓存取（免磁盘 IO）；「本步骤内重复读」由 step_reads + 免预算轮机制兜住。
+    // 简单聊天等非 pipeline 路径不经此处，行为不变。
+    let mut pipeline_ctx = ctx.clone();
+    pipeline_ctx.read_cache =
+        Some(std::sync::Arc::new(crate::agent::engine::native::ReadCache::new()));
+    let ctx = &pipeline_ctx;
     // D' 产物回滚（2026-09-24）：run 前对工作空间业务文件做快照（尽力而为，失败仅告警）。
     // 回滚入口：MCP `agent:snapshot_list` / `agent:snapshot_rollback`；
     // T3 起另加**运行内入口**——把这份快照绑到当前 run 上，运行记录才有"回退到这次之前"。
@@ -333,6 +340,8 @@ pub async fn run_pipeline(
     let mut total_usage: (u64, u64) = (0, 0);
     // 本轮写入 .wd_mem/ 的文件内容（路径, 内容 clip 1200）——记忆提炼补料（成功分支收集）。
     let mut wd_mem_notes: Vec<(String, String)> = Vec::new();
+    // B01·F-T6-04/05：本运行全部步骤的改动文件（去重），主循环结束后做零交付判定。
+    let mut all_changed_files: Vec<String> = Vec::new();
 
     // 跨步骤累积工具输出流：本会话所有子任务运行类工具（沙箱 pytest 等）的 stdout 聚合。
     // 用于「运行测试」类步骤的客观校验——当模型把测试运行合并进更早的文件创建步骤时，
@@ -454,6 +463,13 @@ pub async fn run_pipeline(
             total_usage.0 += usage.0;
             total_usage.1 += usage.1;
             events::emit_token_update(app, total_usage.0, total_usage.1);
+            // B01·F-T6-04/05：全量收集本运行的改动文件（成功/失败步都算——写了一半也是写了），
+            // 主循环结束后做零交付判定。
+            for f in out.changed_files.as_deref().unwrap_or(&[]) {
+                if !all_changed_files.contains(f) {
+                    all_changed_files.push(f.clone());
+                }
+            }
             // T5-c（修 P6 的前半边）：这一步的逐条消息落进**运行档案**（`agent_run_trace`），
             // 落点刻意不是 `raw_messages_json`——那一列会被 `build_request_messages` 原样展开
             // 回下一轮 prompt（K3-4 #6 实测过代价），塞进 8 个步骤的全量工具报文等于把
@@ -495,10 +511,16 @@ pub async fn run_pipeline(
                 events::mark_run_degraded(format!("步骤 {step}「{title}」{UNSUBMITTED_NOTE}"));
             }
             if out.success {
+                // B01·F-T6-04：只读勘查步显式落图（画布与聚合可区分），不计交付。
+                let read_only_step = graph
+                    .task_to_plan(task_node_id)
+                    .map(|p| p.read_only)
+                    .unwrap_or(false);
                 graph.update_node(
                     task_node_id,
                     json!({
                         "status": "completed",
+                        "readOnly": read_only_step,
                         "summary": out.summary,
                         "verified": out.verified,
                         "evidence": out.evidence,
@@ -509,6 +531,7 @@ pub async fn run_pipeline(
                 );
                 // 成功闭环：本步工具实际写出的文件写图（FileRef 节点 + Wrote 边），先于 Produced 以便去冗余判断。
                 // 作为图驱动约束的权威产出来源（与 register_artifacts 从 summary 抽取互补）。
+                // 只读勘查步也照写 Wrote 边——那是事实记录（它动过 .wd_mem/recon.md），但不算交付。
                 graph.add_wrote_files(
                     task_node_id,
                     out.changed_files.as_deref().unwrap_or(&[]),
@@ -516,11 +539,14 @@ pub async fn run_pipeline(
                 );
                 // 成功闭环：产物写图（ArtifactNode + Produced 边，画廊产物）；已是 FileRef 的代码/数据文件
                 // 在上方已登记 Wrote 边，此处跳过 Produced 边（去冗余，避免同一文件双节点）。
-                graph.add_produced_artifacts(
-                    task_node_id,
-                    &out.artifacts,
-                    cfg.workspace.as_deref().map(std::path::Path::new),
-                );
+                // B01·F-T6-04：只读勘查步不进产物登记（勘查不产出交付物，"写了个文档"不是交付）。
+                if !read_only_step {
+                    graph.add_produced_artifacts(
+                        task_node_id,
+                        &out.artifacts,
+                        cfg.workspace.as_deref().map(std::path::Path::new),
+                    );
+                }
                 // 成功闭环：本步工具实际读取的文件写图（FileRef 节点 + Read 边），
                 // 记录「哪一步读了哪些文件」（阶段二图驱动，供 native__query_graph 检索）。
                 if let Some(rf) = &out.read_files {
@@ -900,7 +926,10 @@ pub async fn run_pipeline(
             .filter(|n| {
                 let s = n.props.get("status").and_then(|v| v.as_str()).unwrap_or("");
                 let skipped = n.props.get("skipped").and_then(|v| v.as_bool()).unwrap_or(false);
-                s == "completed" && !skipped
+                // B01·F-T6-04：只读勘查步不算"完成步数"——勘查不产生交付物，
+                // 算进完成度会让"只读了一圈"冒充交付（类 D 机检连带口径）。
+                let ro = n.props.get("readOnly").and_then(|v| v.as_bool()).unwrap_or(false);
+                s == "completed" && !skipped && !ro
             })
             .count();
         let skip_count = tasks
@@ -1014,7 +1043,16 @@ pub async fn run_pipeline(
                         // 看到任务真实产出内容；final_text 对产物型步骤只保留模板行）。
                         step_summaries.push(summary.clone());
                     }
-                    let head = if !names.is_empty() {
+                    // B01·F-T6-04：只读勘查步的 head 显式标注，不落「暂定完成」——
+                    // 它本来就不以客观校验收口（recon 提交无判据），不是"缺依据"。
+                    let read_only_agg = n
+                        .props
+                        .get("readOnly")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let head = if read_only_agg {
+                        "（只读勘查，不产出交付物）".to_string()
+                    } else if !names.is_empty() {
                         format!("已生成/更新 {}", names.join("、"))
                     } else if verified {
                         String::new()
@@ -1092,6 +1130,14 @@ pub async fn run_pipeline(
         "[agent] pipeline: 全部 {} 个子任务闭环，总 usage=({},{})",
         total, total_usage.0, total_usage.1,
     );
+    // B01·F-T6-04/05（类 D/E 机检 `zero_change_write_step_never_closes_done`）：
+    // 写类步骤存在而本次没有任何业务文件改动 ⇒ 零交付。经 mark_run_zero_change 落
+    // `decide_terminal`，ended_reason 给专门码 no_effective_change（FAILED），不再落
+    // completed_with_skips 假绿。判定细节见 detect_zero_change / is_engine_internal_path。
+    if let Some(detail) = detect_zero_change(graph, session_id, &all_changed_files) {
+        tracing::warn!("[agent] pipeline: 零交付运行，落 no_effective_change：{}", detail);
+        events::mark_run_zero_change(detail);
+    }
     PipelineResult {
         final_text,
         usage: total_usage,
@@ -1100,6 +1146,97 @@ pub async fn run_pipeline(
         wd_mem_notes,
         cancelled: false,
         cancel_reason: None,
+    }
+}
+
+/// 引擎内部路径判定（B01 零交付判据用）：`.wd_mem/` 记忆区是引擎自己的状态目录，
+/// 写进去不算业务交付（C2-1 现场：唯一产物是 `.wd_mem/recon.md` 却被记成有产出）。
+/// F-T6-02 的"唯一事实源"机检（快照/台账/撤销三处统一查它）属后续批次；
+/// 本函数是 pipeline 层的局部判定，路径统一归一 `/` 后匹配。
+fn is_engine_internal_path(p: &str) -> bool {
+    p.replace('\\', "/").contains(".wd_mem/")
+}
+
+/// 零交付判定（B01·F-T6-04/05，纯函数便于机检）：本轮（非 obsolete）任务里存在
+/// 写类步骤（非 read_only），且全部改动文件都是引擎内部文件或没有改动 ⇒ Some(结论文本)。
+/// 判定与标记分离：本函数只回答"是不是零交付"，`mark_run_zero_change` 由 run_pipeline 调用。
+///  - 只有只读步的运行（纯勘查计划）⇒ None（勘查本来就不该产出业务文件）；
+///  - 有任何业务文件改动 ⇒ None（有真实交付，走原有终态判据）。
+fn detect_zero_change(
+    graph: &KnowledgeGraph,
+    session_id: &str,
+    changed_files: &[String],
+) -> Option<String> {
+    let write_steps = graph
+        .session_tasks(session_id)
+        .iter()
+        .filter(|n| {
+            let s = n.props.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            s != "obsolete"
+        })
+        .filter(|n| {
+            graph
+                .task_to_plan(&n.id)
+                .map(|p| !p.read_only)
+                .unwrap_or(false)
+        })
+        .count();
+    if write_steps == 0 {
+        return None;
+    }
+    let business = changed_files.iter().filter(|p| !is_engine_internal_path(p)).count();
+    if business > 0 {
+        return None;
+    }
+    Some(format!(
+        "本次运行含 {write_steps} 个写类步骤，但没有改动任何业务文件（引擎内部记忆区文件不算交付）——本次交付为零"
+    ))
+}
+
+/// 超轮熔断的面向用户收尾文案（B01·F-T6-06，抽成纯函数以便机检）。
+///
+/// 零改动时禁止出现「产物初核通过」——没有产物说"初核通过"是假绿（F-T6-04 现场：
+/// 同一句文案出现在三条零改动运行的 reply 里，而 diff.changed.length=0）。
+/// 空 success_criteria 与「有 criteria 但全是存在性检查（target 指向已存在的待改文件，
+/// file_exists 不改也过）」分档披露；有改动时维持原两档文案。
+fn circuit_breaker_summary(
+    task: &PlanSubTask,
+    changed_files: &[String],
+    verified_flag: bool,
+) -> String {
+    if changed_files.is_empty() {
+        let basis = if task.success_criteria.is_empty() {
+            "未声明成功判据"
+        } else {
+            "声明的判据未对应任何文件改动"
+        };
+        return format!(
+            "「{}」执行轮次达预算上限，本步没有产出任何文件改动（{basis}；暂定完成，建议人工复核）",
+            task.title
+        );
+    }
+    let names: Vec<String> = changed_files
+        .iter()
+        .map(|p| {
+            std::path::Path::new(p)
+                .file_name()
+                .and_then(|f| f.to_str())
+                .unwrap_or(p)
+                .to_string()
+        })
+        .collect();
+    if verified_flag {
+        format!(
+            "「{}」已生成/更新 {}（执行轮次达预算上限，产物经客观校验无误）",
+            task.title,
+            names.join("、")
+        )
+    } else {
+        format!(
+            "「{}」已生成/更新 {}（执行轮次达预算上限，产物初核通过但未经行为级验收，暂定完成，建议人工复核）",
+            task.title,
+            names.join("、")
+        )
     }
 }
 
@@ -1186,6 +1323,72 @@ fn clip_transcript(messages: &[Value]) -> Vec<Value> {
     out
 }
 
+/// 免预算轮上限（B01·F-T6-03/11）：整轮只有「本步已读过的 read_file」时不计入工具轮
+/// 预算，但设上限防无限重读循环——超限后恢复计数，熔断照常兜底。
+const MAX_FREE_READ_ROUNDS: usize = 3;
+
+/// 工具轮预算推进（B01，纯函数便于机检 `repeated_full_read_within_step_is_free` 的
+/// 预算侧断言）：缓存命中轮（本轮全部工具调用都是本步已读过的 read_file）不消耗
+/// 工具轮预算；超上限后恢复消耗。返回 (新工具轮数, 新免预算轮数)。
+fn advance_tool_budget(
+    tool_iterations: usize,
+    free_rounds: usize,
+    round_is_free: bool,
+) -> (usize, usize) {
+    if round_is_free && free_rounds < MAX_FREE_READ_ROUNDS {
+        (tool_iterations, free_rounds + 1)
+    } else {
+        (tool_iterations + 1, free_rounds)
+    }
+}
+
+/// 预测本轮是否「纯缓存命中读」（B01）：全部工具调用都是 native__read_file，且其 path
+/// 经 PathGuard 解析后已在 `step_reads`（本步已全文读过 ⇒ 执行时必返回短标记）。
+/// 预测与实际有极窄偏差窗（读后文件在同轮内被外部删除），方向保守（少免一轮预算），
+/// 不影响熔断正确性。预算推进用预测值而非执行后 stats：熔断判定保持在工具执行**前**
+/// （超限轮的工具调用不执行——原语义，不因 B01 改动）。
+fn round_is_free_read_round(
+    outcome: &runtime::StreamOutcome,
+    ctx: &ToolContext,
+) -> bool {
+    if outcome.tool_calls.is_empty() {
+        return false;
+    }
+    outcome.tool_calls.iter().all(|tc| {
+        let name = tc
+            .get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if name != "native__read_file" {
+            return false;
+        }
+        let args = tc
+            .get("function")
+            .and_then(|f| f.get("arguments"))
+            .and_then(|v| match v {
+                Value::String(s) => serde_json::from_str::<Value>(s).ok(),
+                other => Some(other.clone()),
+            });
+        let path = args
+            .as_ref()
+            .and_then(|a| a.get("path"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if path.trim().is_empty() {
+            return false;
+        }
+        match crate::agent::engine::tools::PathGuard::check(path.trim(), ctx) {
+            Ok(abs) => ctx
+                .step_reads
+                .lock()
+                .map(|s| s.contains(&abs))
+                .unwrap_or(false),
+            Err(_) => false,
+        }
+    })
+}
+
 /// 执行单个原子子任务（微 ReAct 循环，独立上下文）。
 /// 返回 (子任务结算输出, 本次真实 token 用量)。
 #[allow(clippy::too_many_arguments)]
@@ -1221,6 +1424,10 @@ async fn run_subtask(
     let submit_slot: Arc<Mutex<Option<StepSubmission>>> = Arc::new(Mutex::new(None));
     let mut step_ctx = ctx.clone();
     step_ctx.step_submit = submit_slot.clone();
+    // B01·F-T6-04/11：只读勘查步标记进 ctx（submit_step_result 据此拒绝 done 收口）；
+    // 本步读集换新集合（与 step_submit 同构）——「同一子任务内第二次全文读」按本集合判定。
+    step_ctx.step_read_only = task.read_only;
+    step_ctx.step_reads = Arc::new(Mutex::new(std::collections::HashSet::new()));
     let ctx = &step_ctx;
     // 工具轮分级（Batch C，2026-09-23）：guidance 非空 = 带诊断回灌的修复型轮次，
     // 预算放宽（基线 + 修复加成），详见 subtask_iteration_budget。
@@ -1334,8 +1541,14 @@ async fn run_subtask(
     // 聚合真实产物；context.rs §5.9 背景只注入历史步骤 title 而非文件名），此处不再用 prompt 软约束
     // （小模型易忽略且不可靠）。
     let task_content = format!(
-        "【当前任务目标（步骤 {}/{}）】：{}\n任务详述：{}\n\n【前序步骤已交付产物】：\n{}{}\n\n请直接使用对应工具执行当前步骤。本步骤必须以调用 `native__submit_step_result` 结束（state=done/blocked/failed，done 须带 evidence：产出文件完整路径 / 命令退出码 / 测试结果）——这是流水线认定本步结束的唯一途径，只发文字汇报不算结束。{}",
+        "【当前任务目标（步骤 {}/{}）】：{}\n任务详述：{}\n\n【前序步骤已交付产物】：\n{}{}\n\n请直接使用对应工具执行当前步骤。本步骤必须以调用 `native__submit_step_result` 结束（{}这是流水线认定本步结束的唯一途径，只发文字汇报不算结束。{}",
         task.step, total, task.title, task.description, prior, criteria_hint,
+        if task.read_only {
+            // B01·F-T6-04：只读勘查步的收口协议——不得用 done（勘查不产出交付物）。
+            "本步骤是只读勘查步：只调研、不改业务文件，收口必须用 state=\"recon\"（done 会被拒绝）；summary 写勘查结论，evidence 写关键发现（文件:行号 或 结论要点）。"
+        } else {
+            "state=done/blocked/failed，done 须带 evidence：产出文件完整路径 / 命令退出码 / 测试结果——"
+        },
         if guidance.trim().is_empty() {
             String::new()
         } else {
@@ -1425,6 +1638,8 @@ async fn run_subtask(
 
     let mut round = 0usize; // 总 LLM 轮次（仅日志用）
     let mut tool_iterations = 0usize; // 工具轮次（计入预算；终态汇报轮不计入）
+    // B01·F-T6-03/11：免预算轮已用次数（上限 MAX_FREE_READ_ROUNDS）。
+    let mut free_read_rounds = 0usize;
     let mut last_tool_error: Option<String> = None; // 最近一次工具失败的错误（回显到恢复面板原因）
     let mut last_failed_command: Option<String> = None; // 最近一次失败工具的命令文本（供恢复面板回显）
     let mut risk_target = false; // 本轮是否有工具动过受保护位置/越出工作区（恢复分档 A/B 的事实来源）
@@ -1763,7 +1978,12 @@ async fn run_subtask(
         // （产物可能已生成，模型只是没发终态汇报、把预算花在反复验证上。真机实测 2026-09-18：
         // step2 在 pytest 全绿后第 9 轮被熔断误判失败 → 全自动模式带诊断重试 3 次，单次任务
         // 烧掉 210 万 input tokens。熔断先过 verifier：criteria 客观满足 → 按成功闭环，不再重试。）
-        tool_iterations += 1;
+        // B01·F-T6-03/11：本轮若全部是「本步已读过的 read_file」（执行时必命中短标记），
+        // 不计入预算（上限 MAX_FREE_READ_ROUNDS）——实现步不再把预算烧在重读上。
+        let predicted_free = round_is_free_read_round(&outcome, ctx);
+        let (ti, fr) = advance_tool_budget(tool_iterations, free_read_rounds, predicted_free);
+        tool_iterations = ti;
+        free_read_rounds = fr;
         if tool_iterations > iter_budget {
             tracing::info!(
                 "[agent] pipeline: 子任务 step={} 超过 {} 个工具轮仍未收敛（总轮 {}），先客观校验再判定",
@@ -1805,61 +2025,32 @@ async fn run_subtask(
                         if existence_only { "存在性初核，暂定" } else { "行为级，已验证" },
                         runtime::clip(&result.evidence, 160),
                     );
-                    let sources = crate::agent::artifact::artifacts::ArtifactSources {
-                        changed_files: &changed_files,
-                        success_targets: task
-                            .success_criteria
-                            .iter()
-                            .filter_map(|c| c.target.clone())
-                            .filter(|t| !t.is_empty())
-                            .collect(),
+                    // B01·F-T6-04：只读勘查步熔断收尾不登记产物（勘查不产出交付物）。
+                    let artifacts = if task.read_only {
+                        Vec::new()
+                    } else {
+                        let sources = crate::agent::artifact::artifacts::ArtifactSources {
+                            changed_files: &changed_files,
+                            success_targets: task
+                                .success_criteria
+                                .iter()
+                                .filter_map(|c| c.target.clone())
+                                .filter(|t| !t.is_empty())
+                                .collect(),
+                        };
+                        crate::agent::artifact::artifacts::register_artifacts(
+                            app, cfg, &task,
+                            "（超轮熔断，客观校验通过）模型未发终态汇报，按产物客观校验闭环",
+                            &sources,
+                        )
+                        .await
                     };
-                    let artifacts = crate::agent::artifact::artifacts::register_artifacts(
-                        app, cfg, &task,
-                        "（超轮熔断，客观校验通过）模型未发终态汇报，按产物客观校验闭环",
-                        &sources,
-                    )
-                    .await;
                     // 面向用户的 summary：不外泄「熔断/闭环」等内部机制术语；带步骤标题
                     // （回复聚合对无 target 步骤原文展示 summary，多步相同文案时用户无法区分）。
                     // 暂定级别必须显式披露「预算耗尽 + 建议人工复核」，禁止假绿。
-                    let friendly = if changed_files.is_empty() {
-                        if verified_flag {
-                            format!(
-                                "「{}」已通过客观校验完成（执行轮次达预算上限，产物经核验无误）",
-                                task.title
-                            )
-                        } else {
-                            format!(
-                                "「{}」预算耗尽收尾：产物初核通过，但未经行为级验收（暂定完成，建议人工复核）",
-                                task.title
-                            )
-                        }
-                    } else {
-                        let names: Vec<String> = changed_files
-                            .iter()
-                            .map(|p| {
-                                std::path::Path::new(p)
-                                    .file_name()
-                                    .and_then(|f| f.to_str())
-                                    .unwrap_or(p)
-                                    .to_string()
-                            })
-                            .collect();
-                        if verified_flag {
-                            format!(
-                                "「{}」已生成/更新 {}（执行轮次达预算上限，产物经客观校验无误）",
-                                task.title,
-                                names.join("、")
-                            )
-                        } else {
-                            format!(
-                                "「{}」已生成/更新 {}（执行轮次达预算上限，产物初核通过但未经行为级验收，暂定完成，建议人工复核）",
-                                task.title,
-                                names.join("、")
-                            )
-                        }
-                    };
+                    // B01·F-T6-06：文案抽成纯函数 `circuit_breaker_summary`——
+                    // 零改动分支禁止出现「产物初核通过」（机检钉住）。
+                    let friendly = circuit_breaker_summary(&task, &changed_files, verified_flag);
                     return (
                         with_transcript(SubTaskOutput {
                             artifacts,
@@ -1987,6 +2178,19 @@ async fn run_subtask(
             task.step,
         )
         .await;
+        // B01 观测：预测为免预算轮、执行后却发现整轮并不干净（有错误 / 混入了其他工具）
+        // ⇒ 记偏差。方向已保守（预算照收），只留观测面。
+        if stats.cache_hit_only {
+            tracing::info!(
+                "[agent] pipeline: 子任务 step={} 第 {} 轮确认为纯缓存命中读（免预算轮 {}/{}）",
+                task.step, round, free_read_rounds, MAX_FREE_READ_ROUNDS
+            );
+        } else if predicted_free {
+            tracing::info!(
+                "[agent] pipeline: 子任务 step={} 第 {} 轮预测免预算未兑现（执行后混入失败或其他工具），预算照收",
+                task.step, round
+            );
+        }
         // M1-B：审批通道被撤走（用户点停止 / 成员 run 结束）时，本步不是"失败"也不是"被跳过"，
         // 而是整条流水线按取消收口。若不在此处短路，这一步会进 `failures` → 弹恢复卡追问
         // 一个已经按了停止的用户，并把台账降级原因写成"跳过了一步"。
@@ -2072,22 +2276,30 @@ async fn run_subtask(
                 }
             }
             let done = sub.state == step_state::DONE;
+            // B01·F-T6-04：recon（只读勘查步专用收口）同样是合法终态——步骤照常闭环、
+            // 拓扑放行后续步，但不登记产物、不做客观校验（勘查没有交付物可验）。
+            let recon = sub.state == step_state::RECON;
+            let closed_ok = done || recon;
             // verified / evidence 只由客观校验决定；无判据时如实写「无客观依据」，不假装已验证。
-            let (verified, evidence) = match verification.as_ref() {
-                Some(v) if v.met => (v.verified, v.evidence.clone()),
-                Some(v) => (
-                    false,
-                    format!(
-                        "模型提交终态 {}，但本步声明的客观判据未通过：{}",
-                        sub.state,
-                        runtime::clip(&v.details, 300)
+            let (verified, evidence) = if recon {
+                (false, sub.evidence.clone())
+            } else {
+                match verification.as_ref() {
+                    Some(v) if v.met => (v.verified, v.evidence.clone()),
+                    Some(v) => (
+                        false,
+                        format!(
+                            "模型提交终态 {}，但本步声明的客观判据未通过：{}",
+                            sub.state,
+                            runtime::clip(&v.details, 300)
+                        ),
                     ),
-                ),
-                None if done => (
-                    false,
-                    "本步终态由模型提交（done），未声明 success_criteria，无客观依据".to_string(),
-                ),
-                None => (false, sub.evidence.clone()),
+                    None if done => (
+                        false,
+                        "本步终态由模型提交（done），未声明 success_criteria，无客观依据".to_string(),
+                    ),
+                    None => (false, sub.evidence.clone()),
+                }
             };
             let summary = if sub.evidence.trim().is_empty() || !done {
                 sub.summary.clone()
@@ -2099,7 +2311,8 @@ async fn run_subtask(
                 task.step, sub.state, round, tool_iterations, verified
             );
             // done → 登记文件产物（与文本收口同一口径：优先 changed_files，其次 success_criteria.target）。
-            let artifacts = if done {
+            // B01·F-T6-04：recon 收口与只读步骤一律不登记（勘查不产出交付物）。
+            let artifacts = if done && !task.read_only {
                 let sources = crate::agent::artifact::artifacts::ArtifactSources {
                     changed_files: &changed_files,
                     success_targets: task
@@ -2127,12 +2340,12 @@ async fn run_subtask(
             return (
                 with_transcript(SubTaskOutput {
                     artifacts,
-                    failed_command: if done { None } else { last_failed_command.clone() },
+                    failed_command: if closed_ok { None } else { last_failed_command.clone() },
                     risk_target,
                     verified,
                     evidence,
                     submitted: true,
-                    ..SubTaskOutput::base(&task, summary, done, &changed_files, &read_files)
+                    ..SubTaskOutput::base(&task, summary, closed_ok, &changed_files, &read_files)
                 }, messages.as_slice()),
                 usage,
             );
@@ -2243,6 +2456,7 @@ mod f014_tests {
                     description: String::new(),
                     success_criteria: vec![],
                     depends_on: vec![],
+                    read_only: false,
                 },
                 PlanSubTask {
                     step: 2,
@@ -2251,6 +2465,7 @@ mod f014_tests {
                     description: String::new(),
                     success_criteria: vec![],
                     depends_on: vec!["t1".into()],
+                    read_only: false,
                 },
             ],
         }
@@ -2299,6 +2514,7 @@ mod f014_tests {
             description: String::new(),
             success_criteria: vec![],
             depends_on: vec![],
+            read_only: false,
         }
     }
 
@@ -2372,4 +2588,158 @@ mod f014_tests {
         );
     }
 
+}
+
+#[cfg(test)]
+mod b01_zero_change_tests {
+    use super::*;
+    use crate::agent::types::{PlanDAG, PlanSubTask};
+
+    fn task(step: usize, id: &str, read_only: bool) -> PlanSubTask {
+        PlanSubTask {
+            step,
+            task_id: id.into(),
+            title: format!("step {id}"),
+            description: String::new(),
+            success_criteria: vec![],
+            depends_on: vec![],
+            read_only,
+        }
+    }
+
+    fn plan_with(tasks: Vec<PlanSubTask>) -> PlanDAG {
+        PlanDAG {
+            goal_summary: "b01".into(),
+            tasks,
+        }
+    }
+
+    /// B01 类 D/E 机检 `zero_change_write_step_never_closes_done`（pipeline 侧）：
+    /// 写类步骤存在 + 全部改动都是引擎内部文件 ⇒ 判零交付；
+    /// 有业务文件改动 ⇒ 不判；纯只读计划 ⇒ 不判。
+    /// 反向验证：把 `.wd_mem` 从内部路径清单去掉，第一条断言即红（recon.md 冒充交付）。
+    #[test]
+    fn zero_change_write_steps_yield_no_effective_change() {
+        let mut g = KnowledgeGraph::open(None).unwrap();
+        let sid = "s-b01";
+        g.plan_to_graph(
+            &plan_with(vec![task(1, "t1", true), task(2, "t2", false)]),
+            sid,
+            "run-b01",
+        );
+        // 只有 .wd_mem 记忆区改动（C2-1 现场：唯一产物是 recon.md）⇒ 零交付。
+        let zero = detect_zero_change(&g, sid, &[".wd_mem/recon.md".to_string()]);
+        assert!(zero.is_some(), "写类步骤零业务改动必须判零交付");
+        let detail = zero.unwrap();
+        assert!(
+            detail.contains('1') && detail.contains("写类步骤"),
+            "结论文本须点名写类步骤数，实际：{detail}"
+        );
+        // 完全零改动 ⇒ 同样判零交付。
+        assert!(detect_zero_change(&g, sid, &[]).is_some());
+        // 有业务文件改动 ⇒ 不判（走原有终态判据）。
+        assert!(detect_zero_change(&g, sid, &["src/main.rs".to_string()]).is_none());
+        // Windows 反斜杠路径的 .wd_mem 同样不算业务交付。
+        assert!(detect_zero_change(&g, sid, &[".wd_mem\\sessions\\a.md".to_string()]).is_some());
+
+        // 纯只读计划（勘查本来就不产出业务文件）⇒ 不判。
+        let mut g2 = KnowledgeGraph::open(None).unwrap();
+        g2.plan_to_graph(&plan_with(vec![task(1, "r1", true)]), sid, "run-b01-2");
+        assert!(detect_zero_change(&g2, sid, &[".wd_mem/recon.md".to_string()]).is_none());
+        assert!(detect_zero_change(&g2, sid, &[]).is_none());
+
+        // 反向：内部路径清单失效（.wd_mem 被当业务文件）⇒ 判据失去辨别力。
+        assert!(
+            is_engine_internal_path(".wd_mem/recon.md"),
+            "内部路径判据失效——F-T6-02 的 recon.md 冒充交付会复发"
+        );
+    }
+
+    /// B01·F-T6-06 机检：零改动时的熔断文案禁止出现「产物初核通过」
+    /// （反向验证：把旧文案"产物初核通过，但未经行为级验收"改回去，第一条断言即红）。
+    #[test]
+    fn circuit_breaker_summary_zero_change_never_claims_verified() {
+        let t = task(1, "t1", false);
+        // 空 criteria + 零改动（K2 强制总结前的原始形态）。
+        let s1 = circuit_breaker_summary(&t, &[], false);
+        assert!(
+            !s1.contains("初核通过") && !s1.contains("核验无误"),
+            "零改动文案不得声称产物通过，实际：{s1}"
+        );
+        assert!(s1.contains("没有产出任何文件改动"), "零改动文案必须直说，实际：{s1}");
+        // 有 criteria（全是存在性检查、target 指向已存在的待改文件）+ 零改动。
+        let mut t2 = task(1, "t1", false);
+        t2.success_criteria = vec![crate::agent::types::SuccessCriterion {
+            check_type: "file_exists".into(),
+            target: Some("src/main.rs".into()),
+            value: None,
+            threshold: None,
+        }];
+        let s2 = circuit_breaker_summary(&t2, &[], true);
+        assert!(
+            !s2.contains("初核通过") && !s2.contains("核验无误"),
+            "零改动（verified_flag=true）同样不得声称产物通过，实际：{s2}"
+        );
+        // 有改动时维持原两档文案。
+        let s3 = circuit_breaker_summary(&t, &["out/report.md".to_string()], false);
+        assert!(s3.contains("初核通过"), "有改动 + 非行为级 ⇒ 初核通过文案保留");
+        assert!(s3.contains("report.md"), "有改动文案必须点名产物");
+    }
+
+    /// B01 类 C 机检的预算侧：纯缓存命中轮不消耗工具轮预算（上限 MAX_FREE_READ_ROUNDS），
+    /// 非命中轮照常计数。反向验证：把 round_is_free 恒传 false，第一次断言即红。
+    #[test]
+    fn free_read_rounds_do_not_consume_budget() {
+        // 命中轮不计数。
+        let (ti, fr) = advance_tool_budget(5, 0, true);
+        assert_eq!((ti, fr), (5, 1), "免预算轮不得消耗工具轮计数");
+        // 连续命中到上限后恢复计数。
+        let (ti, fr) = advance_tool_budget(5, MAX_FREE_READ_ROUNDS, true);
+        assert_eq!((ti, fr), (6, MAX_FREE_READ_ROUNDS), "超上限的命中轮必须恢复计数");
+        // 非命中轮照常计数（行为与改动前一致）。
+        let (ti, fr) = advance_tool_budget(5, 0, false);
+        assert_eq!((ti, fr), (6, 0), "普通轮必须照常消耗预算");
+    }
+
+    /// B01·F-T6-04：只读勘查步不进"完成步数"（类 D 机检的统计口径侧）。
+    /// readOnly 属性由 run_pipeline 成功分支写进节点（见该分支的机检依赖），
+    /// 这里钉聚合口径：completed + readOnly=true ⇒ 不算交付完成。
+    #[test]
+    fn read_only_steps_do_not_count_as_delivered() {
+        let mut g = KnowledgeGraph::open(None).unwrap();
+        let sid = "s-b01-3";
+        g.plan_to_graph(
+            &plan_with(vec![task(1, "t1", true), task(2, "t2", false)]),
+            sid,
+            "run-b01-3",
+        );
+        let t1 = g
+            .session_tasks(sid)
+            .iter()
+            .find(|n| n.props.get("taskId").and_then(|v| v.as_str()) == Some("t1"))
+            .unwrap()
+            .id
+            .clone();
+        let t2 = g
+            .session_tasks(sid)
+            .iter()
+            .find(|n| n.props.get("taskId").and_then(|v| v.as_str()) == Some("t2"))
+            .unwrap()
+            .id
+            .clone();
+        // 模拟 run_pipeline 成功分支的落图（两步都 completed，readOnly 属性随 plan）。
+        g.update_node(&t1, serde_json::json!({ "status": "completed", "readOnly": true }));
+        g.update_node(&t2, serde_json::json!({ "status": "completed", "readOnly": false }));
+        let real_ok = g
+            .session_tasks(sid)
+            .iter()
+            .filter(|n| {
+                let s = n.props.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                let skipped = n.props.get("skipped").and_then(|v| v.as_bool()).unwrap_or(false);
+                let ro = n.props.get("readOnly").and_then(|v| v.as_bool()).unwrap_or(false);
+                s == "completed" && !skipped && !ro
+            })
+            .count();
+        assert_eq!(real_ok, 1, "只读勘查步不得计入完成步数（1 写类 + 1 只读 ⇒ real_ok=1）");
+    }
 }

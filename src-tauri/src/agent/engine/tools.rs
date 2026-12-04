@@ -114,6 +114,16 @@ pub struct ToolContext {
     /// 共用一个 `ToolContext` 时 A 步的提交会被判给 B 步。`run_subtask` 进入时 clone
     /// ctx 并把本字段换成全新 Arc。
     pub step_submit: std::sync::Arc<std::sync::Mutex<Option<StepSubmission>>>,
+    /// 本步骤是否为只读勘查步（B01·F-T6-04）：`run_subtask` 按 `PlanSubTask::read_only`
+    /// 置入，`native__submit_step_result` 据此拒绝 `state=done` 收口。
+    pub step_read_only: bool,
+    /// 本步骤内已全文读取过的文件路径（B01·F-T6-03/11）：`read_file` 命中时返回短标记
+    /// 而非重复全文，`run_subtask` 进入时把本字段换成全新集合（与 `step_submit` 同构）。
+    pub step_reads: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
+    /// 一次运行一份的文件内容缓存（B01·F-T6-11）：跨步骤复用读过的文件内容，
+    /// 写类工具命中同一路径即失效。`run_pipeline` 创建并注入；简单聊天/小分队等
+    /// 非 pipeline 路径保持 None，行为不变。
+    pub read_cache: Option<std::sync::Arc<crate::agent::engine::native::ReadCache>>,
 }
 
 /// 步骤终态的取值（`submit_step_result` 的 `state` 参数，也是流水线唯一认的终态来源）。
@@ -124,7 +134,9 @@ pub mod step_state {
     pub const DONE: &str = "done";
     pub const BLOCKED: &str = "blocked";
     pub const FAILED: &str = "failed";
-    pub const ALL: &[&str] = &[DONE, BLOCKED, FAILED];
+    /// 只读勘查步专用收口（B01·F-T6-04/11）：勘查不产生交付物，禁止 `done`。
+    pub const RECON: &str = "recon";
+    pub const ALL: &[&str] = &[DONE, BLOCKED, FAILED, RECON];
 }
 
 /// 一次步骤终态提交（`SubTaskOutput` 的终态来源，M1-A）。

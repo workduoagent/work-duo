@@ -84,6 +84,11 @@ struct RunTrace {
     /// 与 `degraded` 分开是有意的：`degraded` 说的是"有步骤没做成"（打折成功 = partial），
     /// 这条说的是"项目已经不活了"（交付不可用 = failed）。合成一个列表就分不出这两种账。
     health_failed: Option<String>,
+    /// B01·F-T6-04/05：零交付结论（None = 不适用）。写类步骤存在而本次没有任何业务文件
+    /// 改动时由 `run_pipeline` 置位——"跑完了"不等于"干成了"，与 `degraded`（有步骤没做成）
+    /// 分开记账：零交付是"整个 run 的写类步骤全部没产出"，ended_reason 必须落专门码
+    /// `no_effective_change`（FAILED），不得混进 `completed_with_skips`。
+    zero_change: Option<String>,
 }
 
 /// 记一条活体检查结论（T2）。仅未通过时调用；传进来的文本直接进 `agent_run.error`。
@@ -102,6 +107,24 @@ pub fn mark_run_health_failed(detail: String) {
 pub fn run_health_failed(run_id: &str) -> Option<String> {
     let map = run_traces().lock().unwrap_or_else(|e| e.into_inner());
     map.get(run_id).and_then(|b| b.health_failed.clone())
+}
+
+/// 记一条零交付结论（B01·F-T6-04/05）。仅"有写类步骤且全部零业务改动"时由 run_pipeline 调用；
+/// 传进来的文本直接进 `agent_run.error`。
+pub fn mark_run_zero_change(detail: String) {
+    let rid = current_run_id();
+    tracing::info!("[events] run {} 记零交付：{detail}", if rid.is_empty() { "(未注入)" } else { &rid });
+    with_run_trace_mut(&rid, |b| {
+        if b.zero_change.is_none() {
+            b.zero_change = Some(detail);
+        }
+    });
+}
+
+/// 读取本轮的零交付结论（运行台账判 `failed/no_effective_change` 用）。
+pub fn run_zero_change(run_id: &str) -> Option<String> {
+    let map = run_traces().lock().unwrap_or_else(|e| e.into_inner());
+    map.get(run_id).and_then(|b| b.zero_change.clone())
 }
 
 /// 记一条"本轮没完全干成"的原因（按当前 run 的桶）。
@@ -1638,6 +1661,7 @@ mod f017_tests {
             error: None,
             degraded: Vec::new(),
             health_failed: None,
+            zero_change: None,
         }
     }
 

@@ -54,6 +54,8 @@ export const ENDED_REASON_LABELS: Record<string, string> = {
   orphaned_awaiting: '进程中断（当时正在等你决策）',
   /** T2：跑完了，但工程自己声明的构建/测试/lint 不绿——"这次交付能用"不成立。 */
   health_failed: '活体检查未通过（构建/测试不绿）',
+  /** B01·F-T6-04/05：跑完了，但写了类步骤一个业务文件都没改——"跑完了"不等于"干成了"。 */
+  no_effective_change: '零交付（没有任何业务文件改动）',
 }
 
 /**

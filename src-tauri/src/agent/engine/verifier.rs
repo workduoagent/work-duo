@@ -671,6 +671,7 @@ mod tests {
                 threshold: None,
             }],
             depends_on: vec![],
+            read_only: false,
         };
 
         // 第一阶段（仅 planner target）必然失败；第二阶段 fallback 用实际写出文件。
@@ -701,6 +702,7 @@ mod tests {
                 threshold: None,
             }],
             depends_on: vec![],
+            read_only: false,
         };
         let result = verify_task(&task, None, &[], &[]);
         assert!(!result.met, "真实缺失时应判未闭环");
@@ -722,6 +724,7 @@ mod tests {
                 threshold: None,
             }],
             depends_on: vec![],
+            read_only: false,
         };
         // 工具输出流命中 → 判通过（即便没有任何落盘文件，也不应误弹恢复窗）。
         let out_ok = vec![RunOutcome {
@@ -756,6 +759,7 @@ mod tests {
                 threshold: None,
             }],
             depends_on: vec![],
+            read_only: false,
         };
         let r4 = verify_task(&task_no_value, None, &[], &[]);
         assert!(r4.met, "stdout_contains 缺 value 应降级通过");
@@ -779,6 +783,7 @@ mod tests {
                 threshold: None,
             }],
             depends_on: vec![],
+            read_only: false,
         };
         // 英文 unittest 输出，exit 0 → 通过。
         let r1 = verify_task(
@@ -830,6 +835,7 @@ mod tests {
                 threshold: None,
             }],
             depends_on: vec![],
+            read_only: false,
         };
         // 输出含「测试通过」字样但 exit 1 → 应判未闭环。
         let r1 = verify_task(
@@ -871,6 +877,7 @@ mod tests {
                 threshold: None,
             }],
             depends_on: vec![],
+            read_only: false,
         };
         let r = verify_task(&task, None, &[], &[]);
         assert!(r.met, "无运行工具应降级通过");
@@ -910,6 +917,7 @@ mod tests {
                 },
             ],
             depends_on: vec![],
+            read_only: false,
         };
         let r = verify_task(&task, None, &[], &[]);
         assert!(r.met, "全部条件视为通过：{}", r.details);
@@ -932,6 +940,7 @@ mod tests {
             description: String::new(),
             success_criteria: vec![], // 纯对话/总结类，无客观校验
             depends_on: vec![],
+            read_only: false,
         };
         let r = verify_task(&task, None, &[], &[]);
         assert!(r.met, "无 criteria 应视为通过（以模型自报为准）");
@@ -963,6 +972,7 @@ mod tests {
                 threshold: None,
             }],
             depends_on: vec![],
+            read_only: false,
         };
         let r = verify_task(&task, None, &[], &[]);
         assert!(r.met, "文件存在应判通过");

@@ -324,6 +324,11 @@ pub struct PlanSubTask {
     /// planner 只引用前文步骤的 task_id，形成有向无环图；调度器据此拓扑排序 + 并行。
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// 只读勘查步（B01·F-T6-04/11）：只看不改，产出仅为结论或笔记，不产生交付物。
+    /// true = 不进完成步数统计、不进产物核对、不得以 `state=done` 收口（应提交 `state=recon`）。
+    /// planner 不产出该字段时默认 false（写类步骤），旧计划 JSON 不受影响。
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 /// 单个成功判定标准（确定性、可由文件/内容客观核验，不依赖主观判断）。

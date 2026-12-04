@@ -3550,6 +3550,10 @@ async fn run_member_subtask(
         run_outcomes: Default::default(),
         call_id: None,
         step_submit: Default::default(),
+        // B01：成员执行同样走 run_pipeline（read_cache 在那里注入），此处保持默认。
+        read_cache: None,
+        step_read_only: false,
+        step_reads: Default::default(),
     };
 
     // 成员无人值守上下文：审批自动批准（2026-09-30 卡死根因修复——写文件审批挂起 300s 白等）。

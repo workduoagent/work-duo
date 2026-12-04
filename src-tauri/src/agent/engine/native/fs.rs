@@ -57,6 +57,74 @@ const MAX_GREP_DEPTH: usize = 20;
 const MAX_ZIP_ENTRIES: usize = 10_000;
 const MAX_ZIP_EXTRACT_BYTES: u64 = 500 * 1024 * 1024;
 
+/// 「本步骤内重复全文读」短回复的协议前缀（B01·F-T6-03/11）。
+/// `tool_round` 据此把「整轮只有缓存命中读」的轮次判为免预算轮（见 `pipeline::run_subtask`）。
+/// 这是引擎内部工具↔执行轮的协议标记，不是对外判据。
+pub const READ_REPEAT_MARK: &str = "【缓存命中】";
+
+/// 一次运行一份的文件内容缓存（B01·F-T6-03/11）。
+///
+/// 两层行为分工：
+/// - 「本步骤内重复全文读」由 [`ToolContext::step_reads`](crate::agent::engine::tools::ToolContext)
+///   （每步换新的集合）判定，命中时 `read_file` 返回 [`READ_REPEAT_MARK`] 短标记、
+///   该工具轮不计入工具轮预算（见 `pipeline::run_subtask`）；
+/// - 「跨步骤内容复用」由本结构承担：勘查步读过的全文，实现步再读时直接从缓存取，
+///   免一次磁盘 IO。写类工具命中同一路径即失效条目（`tool_round` 的失效钩子）。
+///
+/// 缓存只经文件工具失效：外部命令改文件后条目可能过期，短标记文案已提示模型
+/// 「若刚用命令改过请重新确认」。
+#[derive(Debug)]
+pub struct ReadCache {
+    entries: std::sync::Mutex<std::collections::HashMap<PathBuf, String>>,
+    /// 「本步骤内重复读」命中次数（观测 + 机检 `repeated_full_read_within_step_is_free`）。
+    repeat_hits: std::sync::atomic::AtomicUsize,
+}
+
+impl Default for ReadCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReadCache {
+    pub fn new() -> Self {
+        Self {
+            entries: std::sync::Mutex::new(std::collections::HashMap::new()),
+            repeat_hits: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// 跨步骤查询：命中返回缓存的全文。
+    pub fn get(&self, abs: &Path) -> Option<String> {
+        let m = self.entries.lock().ok()?;
+        m.get(abs).cloned()
+    }
+
+    /// 读盘成功后回填。
+    pub fn store(&self, abs: &Path, content: &str) {
+        if let Ok(mut m) = self.entries.lock() {
+            m.insert(abs.to_path_buf(), content.to_string());
+        }
+    }
+
+    /// 写类工具改动路径后失效（`tool_round` 的失效钩子调用）。
+    pub fn invalidate(&self, abs: &Path) {
+        if let Ok(mut m) = self.entries.lock() {
+            m.remove(abs);
+        }
+    }
+
+    /// 记一次「本步骤内重复读」命中（`read_file` 返回短标记时调用）。
+    pub fn record_repeat_hit(&self) {
+        self.repeat_hits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn repeat_hits(&self) -> usize {
+        self.repeat_hits.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// 构造标准 function-calling 定义骨架。
 
 use super::*;
@@ -1563,6 +1631,41 @@ impl AgentTool for ReadFileTool {
                 abs.display()
             )));
         }
+        // B01·F-T6-03/11：① 本步骤内已全文读过 ⇒ 返回短标记（模型已见过内容，重复贴全文
+        // 只烧 token 与预算）；② 跨步骤命中运行级缓存 ⇒ 直接回缓存全文（免磁盘 IO）。
+        // 命中判定在 probe 之后（文件确实存在才谈得上"读过"）。
+        let already_in_step = ctx
+            .step_reads
+            .lock()
+            .map(|s| s.contains(&abs))
+            .unwrap_or(false);
+        if already_in_step {
+            if let Some(cache) = &ctx.read_cache {
+                cache.record_repeat_hit();
+            }
+            tracing::info!(
+                "[agent] native__read_file: 本步骤内重复读，返回短标记 path={}",
+                abs.display()
+            );
+            return Ok(format!(
+                "{READ_REPEAT_MARK}本步骤内已经全文读取过 {}，内容在此前的工具结果里，不要重复读取；\
+除非你刚用命令修改过该文件（文件工具的改动不会触发本标记），否则请直接基于已有内容继续下一步操作。",
+                abs.display()
+            ));
+        }
+        if let Some(cache) = &ctx.read_cache {
+            if let Some(cached) = cache.get(&abs) {
+                if let Ok(mut s) = ctx.step_reads.lock() {
+                    s.insert(abs.clone());
+                }
+                tracing::info!(
+                    "[agent] native__read_file: 跨步骤缓存命中 bytes={} path={}",
+                    cached.len(),
+                    abs.display()
+                );
+                return Ok(cached);
+            }
+        }
         // TOCTOU 二次确认：先打开文件句柄，再基于句柄校验真实物理路径未逃逸工作空间，
         // 防御「check 与 open 之间符号链接被替换」的竞态窗口。
         let mut file = match File::open(&abs) {
@@ -1605,6 +1708,13 @@ impl AgentTool for ReadFileTool {
         let mut content = String::new();
         match file.read_to_string(&mut content) {
             Ok(_) => {
+                // B01：成功全文读 → 记入本步读集 + 回填运行级缓存（后续步骤跨步复用）。
+                if let Ok(mut s) = ctx.step_reads.lock() {
+                    s.insert(abs.clone());
+                }
+                if let Some(cache) = &ctx.read_cache {
+                    cache.store(&abs, &content);
+                }
                 tracing::info!(
                     "[agent] native__read_file: 成功 bytes={} chars={} 耗时={}ms 内容={}",
                     content.len(),
@@ -1624,6 +1734,132 @@ impl AgentTool for ReadFileTool {
                 Err(ToolError::ExecutionFailed(format!("读取失败：{e}")))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod b01_read_cache_tests {
+    use super::*;
+    use crate::agent::engine::tools::ToolContext;
+    use std::sync::Arc;
+
+    /// 建一个带工作空间与本步读集的 ToolContext（read_cache 可选注入）。
+    fn test_ctx(ws: &Path, cache: Option<Arc<ReadCache>>) -> ToolContext {
+        ToolContext {
+            workspace: Some(ws.to_path_buf()),
+            sandbox_enabled: false,
+            agent_id: String::new(),
+            session_id: None,
+            run_id: None,
+            http_allowed_hosts: Vec::new(),
+            run_outcomes: Default::default(),
+            call_id: None,
+            step_submit: Default::default(),
+            read_cache: cache,
+            step_read_only: false,
+            step_reads: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        }
+    }
+
+    /// B01 类 C 机检 `repeated_full_read_within_step_is_free`：
+    /// 同一子任务内第二次全文 read_file 必须命中短标记（不重复贴全文），且命中可观测
+    /// （repeat_hits 计数）。反向验证：换一个全新 step_reads（等价"缓存没在工作"），
+    /// 同一个文件必须回全文——判据有判别力，去掉缓存实现该断言即红。
+    #[tokio::test]
+    async fn repeated_full_read_within_step_is_free() {
+        let ws = std::env::temp_dir().join(format!(
+            "b01_read_cache_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&ws).unwrap();
+        let p = ws.join("sample.txt");
+        std::fs::write(&p, "line1\nline2\nline3\n").unwrap();
+        let cache = Arc::new(ReadCache::new());
+        let ctx = test_ctx(&ws, Some(cache.clone()));
+
+        let tool = ReadFileTool;
+        let first = tool
+            .execute(serde_json::json!({ "path": "sample.txt" }), &ctx)
+            .await
+            .unwrap();
+        assert!(first.contains("line2"), "第一次必须回全文，实际：{first}");
+        // 跨步骤缓存回填成功（首次读盘后 store）。键取工具同款 PathGuard 解析结果：
+        // Windows 下 canonicalize 会带 `\\?\` 前缀，与测试手工 join 的原始路径不是同一个键。
+        let key = crate::agent::engine::tools::PathGuard::check("sample.txt", &ctx).unwrap();
+        assert!(cache.get(&key).is_some(), "首次全文读必须回填运行级缓存");
+
+        let second = tool
+            .execute(serde_json::json!({ "path": "sample.txt" }), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            second.starts_with(READ_REPEAT_MARK),
+            "本步第二次读必须命中短标记，实际：{second}"
+        );
+        assert!(!second.contains("line2"), "短标记不得重复携带全文");
+        assert_eq!(cache.repeat_hits(), 1, "重复读命中必须可观测");
+
+        // 反向：全新 step_reads（缓存不在工作）→ 回全文，不是短标记。
+        let fresh = test_ctx(&ws, Some(cache.clone()));
+        let third = tool
+            .execute(serde_json::json!({ "path": "sample.txt" }), &fresh)
+            .await
+            .unwrap();
+        assert!(
+            third.contains("line2") && !third.starts_with(READ_REPEAT_MARK),
+            "无本步读集时必须回全文（判据判别力），实际：{third}"
+        );
+        assert_eq!(cache.repeat_hits(), 1, "无读集命中不得计入 repeat_hits");
+
+        std::fs::remove_dir_all(&ws).ok();
+    }
+
+    /// 写类工具改动路径后，运行级缓存与本步读集同时失效——改完再读必须看到新内容。
+    #[tokio::test]
+    async fn mutating_tool_invalidates_cache_and_step_reads() {
+        let ws = std::env::temp_dir().join(format!(
+            "b01_invalidate_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&ws).unwrap();
+        let p = ws.join("doc.txt");
+        std::fs::write(&p, "v1").unwrap();
+        let cache = Arc::new(ReadCache::new());
+        let ctx = test_ctx(&ws, Some(cache.clone()));
+
+        let tool = ReadFileTool;
+        tool.execute(serde_json::json!({ "path": "doc.txt" }), &ctx)
+            .await
+            .unwrap();
+        // 键取工具同款 PathGuard 解析结果（Windows canonicalize 带 `\\?\` 前缀）。
+        let key = crate::agent::engine::tools::PathGuard::check("doc.txt", &ctx).unwrap();
+        assert!(
+            ctx.step_reads.lock().unwrap().contains(&key),
+            "读过必须进本步读集"
+        );
+
+        // 模拟 tool_round 的失效钩子（写类工具 diff_target 命中后调用）。
+        cache.invalidate(&key);
+        ctx.step_reads.lock().unwrap().remove(&key);
+        assert!(cache.get(&key).is_none(), "失效钩子必须清掉缓存条目");
+
+        let again = tool
+            .execute(serde_json::json!({ "path": "doc.txt" }), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            again.trim(), "v1",
+            "失效后必须重新读盘拿到最新内容（本测试不改盘，回读值仍为 v1 即证明绕过缓存走了 IO）"
+        );
+        std::fs::remove_dir_all(&ws).ok();
     }
 }
 
