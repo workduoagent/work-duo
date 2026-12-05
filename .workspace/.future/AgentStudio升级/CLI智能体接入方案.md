@@ -26,7 +26,7 @@
 
 1. **列表页按钮**（`src/pages/agent-studio/index.tsx:165-168`）：「新建智能体」更名「**构建智能体**」；右侧新增「**接入智能体**」按钮。
 2. **接入向导**（新页面）：两步选择——
-   - **CLI 提供商**：内置预设清单（Claude Code / Codex / Gemini CLI / OpenCode / Cursor / Grok / Qwen Code / GLM / **CodeBuddy** 等，见 §4.1 目录表；Qoder CLI 暂不收录——本机实测 1.1.104 无 ACP 模式，上游支持后补录）或 **本地自定义 ACP**（任意可执行文件 + 参数 + env + cwd）；
+   - **CLI 提供商**：内置预设清单（Claude Code / Codex / Gemini CLI / OpenCode / Cursor / Grok / Qwen Code / GLM / **CodeBuddy** 等，见 §4.1 目录表；Qoder CLI 不在目录内——其 1.1.104 无 ACP 模式（实测），目录收录条件=官方发布 ACP 支持）或 **本地自定义 ACP**（任意可执行文件 + 参数 + env + cwd）；
    - **一键授权**：拉起 CLI 的官方登录流程（浏览器流），实时检查登录状态；
    - **模型/模式确认**：从 CLI 广告的 session 配置项（configOptions）里选默认模型与权限模式（这就是"用户只要确定使用 CLI 提供哪些模型"）；
    - **不参与编排**：接入的智能体跳过 Skill/MCP/KB/插件/服务器等全部编排步骤（能力在 CLI 侧配置）。
@@ -85,7 +85,7 @@ spawn（CLI 进程，stdin/stdout 双管道）
 | Grok Build | `grok agent stdio`（原生 ACP） | `grok login` | `~/.grok/auth.json` |
 | GLM (Z.AI) | `glm-acp-agent` | `ZAI_API_KEY` 注入即可 | 无（key 型） |
 | CodeBuddy | `codebuddy --acp`（原生 ACP over stdio，**本机 2.188.1 实测有 `--acp` / `--acp-transport stdio\|streamable-http` / `--permission-mode` 全套 flag**） | `codebuddy login` | `codebuddy --version` + 登录态探测 |
-| Qoder CLI | **暂不收录**——本机 1.1.104 实测无 `--acp`/ACP 子命令（help 全文无 ACP 字样；T3 registry 仅注记"Qoder CLI 属 lazy catalog 类"，未给命令）。待上游支持后进目录 | — | — |
+| Qoder CLI | **不支持 ACP**——1.1.104 实测无 `--acp`/ACP 子命令（help 全文无 ACP 字样；T3 registry 仅注记其属 lazy catalog 类，未给 ACP 命令）。不提供该条目；用户如需，走「本地自定义 ACP」手填（仅当其官方宣布 ACP 支持后） | — | — |
 | 本地自定义 ACP | 用户填写的可执行 + 参数 + env + cwd | 由 agent 自身 `authMethods` 提供 | initialize 握手结果 |
 
 **授权立场**（与 T3/Caret 一致，也是与厂商条款兼容的唯一姿势）：**work-duo 不代管 OAuth token、不重放订阅凭证**。授权=拉起 CLI 官方登录命令 + 探测其状态；凭证始终留在 CLI 自己的配置目录。
@@ -278,7 +278,7 @@ cli_session_options         → 连接 agent 取 configOptions（模型/effort/m
 ### 5.2 接入向导（`cli-wizard.tsx`，五步）
 
 1. **选提供商**：内置卡片网格（图标+名+安装状态）+「本地自定义 ACP」表单卡。**表单功能全量对齐 T3 `AddProviderInstanceDialog` + `ProviderInstanceCard`（源码级，非字段名级）**：
-   - **ACP 来源下拉**：`registry`（从 ACP Registry 选）｜`local`（本地命令）——T3 `settings.ts` 的 source 双值结构，第一期 local 全功能、registry 只放跳转链接（agentclientprotocol.com/registry，方案 §1.1 已声明不做站内搜索）；
+   - **ACP 来源下拉**：`registry`（从 ACP Registry 选）｜`local`（本地命令）——T3 `settings.ts` 的 source 双值结构，local 全功能；registry 侧提供跳转链接（agentclientprotocol.com/registry）与 agentId 手填——两者都以 §4.1 目录与 §4.4 authMethodId 流程完成接入，不做站内在线搜索（§1.1 已声明）；
    - **可执行文件**（单行，如 `dsh`）：必填校验文案照抄 T3（"Executable is required."）；
    - **参数**：逐行一个原样传入的参数、按启动顺序排列，**禁止 shell 展开**（T3 docs 原话"literal arguments (one per row—no shell expansion)"）；
    - **变量**（env）：name/value/sensitive 三元行编辑器（T3 `ProviderEnvironmentSection`）——
