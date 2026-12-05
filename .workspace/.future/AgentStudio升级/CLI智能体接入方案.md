@@ -33,7 +33,7 @@
 3. **对话体验**：同一个对话页。CLI 智能体的正文流、思考流、工具卡、计划、审批卡全部复用现有渲染；新增展示 **Token 使用情况**（上下文 tokens 与费用，来自 ACP `usage_update`）。
 4. **列表混合展示**：CLI 智能体在现有列表中出现（带「CLI」徽标），可对话/编辑/删除；编辑时进入 CLI 版配置（非编排向导）。
 
-**明确不在产品范围**（避免 Coding Agent 自行加戏）：不做 Caret 式的 diff 评审条/checkpoint/恢复快照；不做小分队编组（CLI agent 不进 squad）；不做 ACP Registry 在线目录搜索。
+**明确不在产品范围**（避免 Coding Agent 自行加戏）：不做 checkpoint/恢复快照/会话回滚（ACP agent 无法倒带自身对话，T3 同款：下一轮起新会话携带保留的历史）；不做小分队编组（CLI agent 不进 squad）；不做 ACP Registry 站内在线目录搜索（放跳转链接）。**在范围内**：agent 回报的 diff 完整渲染（§4.5，三种 patch 格式）、terminal 托管（§4.3）、request_permission 的 question 型转 choice 卡。
 
 ### 1.2 现状盘点（结合代码的施工前提）
 
@@ -209,7 +209,7 @@ ALTER TABLE agent_info ADD COLUMN cli_config TEXT;                             -
 - 方法面（client → agent）：`initialize` / `authenticate` / `session/new`（configOptions 随建会话下发）/ `session/prompt` / `session/cancel` / `session/load`（可选，capability 声明后才可用）。
   ⚠️ **`session/set_config_option` 不是标准方法名**（T3 v1/v2 schema 均无此方法）：模型/mode 的运行期切换，v1 走 `session/set_session_mode`，**v2 已把 mode 从会话级移除**（v1 wire schema 是 mode 的事实源，T3 runtimeModel.ts 明注）。实施时以拉到的 provider schema 为准；v2 agent 的 mode 预设降级为"启动参数传"或向导隐藏该下拉（§5.2 步骤④同步）。
 - **stopReason 全枚举（六态，含开放 string）**：`end_turn / max_tokens / max_turn_requests / refusal / cancelled` + 任意 string。translator 映射：end_turn→完成；cancelled→与本地取消去重后按用户取消；refusal→error 事件（文案透出 agent 原话）；**max_tokens / max_turn_requests → error 事件但文案区分"agent 内部上限"与"失败"**（任务没失败，是 agent 自己的多轮预算到顶——照原样透出，不吞成成功也不吓报）；未知 string→按 error 透传原文，不崩。
-- 反向请求（agent → client）：`session/request_permission` → 上抛 translator → 审批卡；`fs/read_text_file` / `fs/write_text_file` → 直接执行（**cwd 边界校验**：拒绝越出 session cwd，参照 `exec.rs` F009 思路；写操作追加 stderr 日志环留痕）；`terminal/create` → 第一期返回错误告知"请用自有执行工具"（CLI 都有本地执行能力，此请求罕见）。
+- 反向请求（agent → client）：`session/request_permission` → 上抛 translator → 审批卡；`fs/read_text_file` / `fs/write_text_file` → 直接执行（**cwd 边界校验**：拒绝越出 session cwd，参照 `exec.rs` F009 思路；写操作追加 stderr 日志环留痕）；`terminal/create` → **完整实现会话级终端**（T3 `clientTerminals.ts` 同等能力，478 行参照）：创建托管终端对象（id/命令/cwd/退出状态）、`terminal/output` 流式回传输出（含 exitStatus）、`terminal/wait_for_terminal_exit` 应答、`terminal/kill`、`terminal/release`；输出环形缓冲设上限（T3 `MAX_AGENT_TERMINAL_OUTPUT_CHARS` 同款）防内存膨胀；每会话并发终端数设上限。**这关系到功能完整性**：Grok/Devin 类 agent 确实会把命令跑在宿主终端里并回报输出，砍掉它 = 这类 agent 的工具卡只有"启动了"没有结果。
 - 超时沿用现有双超时思想：握手 30s 硬超时；prompt 期间"无产出静默"超时与用户取消并发（`race_cancel` 同款语义）。
 
 ### 4.3b 协议版本兼容（v1 / v2 双版本）
@@ -235,13 +235,13 @@ ALTER TABLE agent_info ADD COLUMN cli_config TEXT;                             -
 | ACP 侧 | work-duo 侧 | 备注 |
 |---|---|---|
 | `agent_message_chunk` | `text_chunk`（`emit_text_chunk(done=false)` 语义经 `agent-event`） | 由 session_runner 统一发送 |
-| `agent_thought_chunk` | `thinking_chunk`（`layer='exec'`） | 复用节流思想（80 字/150ms 合并）可后置于 translator |
+| `agent_thought_chunk` | `thinking_chunk`（`layer='exec'`） | 节流内建于 translator（80 字/150ms 合并，与现有 runtimeStore 同参数）；T3 语义参照：thought 与 message 是**同一会话流的平行通道**，但 v1 里 thought 积累进 assistant 消息（`runtimeModel.ts:2525` thought chunks 落 assistant text）——翻译时保留为独立思考流，不并入正文 |
 | `tool_call`（id/kind/title/locations/input） | `tool_started`（ToolStep：`callId=id`，`toolName=title`，args=input） | 现有工具卡直接渲染 |
-| `tool_call_update`（status/completed 内容/diff） | `tool_finished`（result=content 摘要） | diff 块第一期仅摘要透出 |
+| `tool_call_update`（status/completed 内容/diff） | `tool_finished`（result=content）+ **完整 diff 渲染管线**：content[] 里 `type:"diff"` 的三种 patch 格式全支持（T3 `acpToolCallDiffPatch` 源码级）——`git_patch`（有 `@@` 头时重组 `diff --git a/… b/…` 头）、`unified`（oldText/newText 经 structuredPatch 生成 hunks，`formatPatch(FILE_HEADERS_ONLY)` 输出）、snippet/omitted（T3 判为 unpreviewable：不渲染预览，改由 checkpoint/运行档案承载全文）；diff 变更行数计入现有工具卡的 +N/-M 显示（`agent_run_change` 对 CLI 会话不落库——work-duo 未动文件，计数直接取 diff hunks）；编辑数上限 `ACP_V1_DIFF_MAX_EDITS=1000` 防事件循环卡死 |
 | `plan`（entries） | `plan_generated` / PlanStep 事件 | 复用计划面板 |
 | `usage_update`（used, size, cost?） | **新增** `agent-event` type `usage_update`（透传原字段名） | 唯一前端增补；轮次表 tokens 置 0，不做 session 累计（CLI 自有计费）；v1 agent 无此通知 → 用量条隐藏 |
 | `available_commands_update` / `session_info_update` / `current_mode_update` | `status` 文本事件 | 会话标题/斜杠命令数等轻提示；`current_mode_update` 仅 v1（v2 已移除会话级 mode） |
-| `session/request_permission`（optionKinds） | `EVT_APPROVAL` → 现有审批卡（kind `'other'`，args 含工具名与摘要）；`allow always` 类选项 → 记入本次 run 内会话级白名单 | 决策回传映射 ACP 响应；兜底=拒绝（沿 approval.rs 纪律） |
+| `session/request_permission`（options） | `EVT_APPROVAL` → 现有审批卡（kind `'other'`，args 含工具名与摘要）；**options 原样透传**（T3 纪律：native option id 不改写，每个请求必须可拒）——`allow_always` 类选项选中时记入本次 run 会话级白名单，后续同目标同操作命中白名单直接回 allow；`kind:'question'` 型 permission（T3 `extractPermissionQuestion`）映射为现有 choice 卡而不是审批卡 | 决策回传映射 ACP 响应；兜底=拒绝（沿 approval.rs 纪律）；**permission 到达时对应 tool_call 已在前置流里**——把 toolCall 信息并进审批卡（T3 `withTrackedPermissionToolCall`） |
 | `stopReason`（六态+开放 string，见 §4.3） | end_turn→完成；cancelled→用户取消（去重）；refusal→error；**max_tokens / max_turn_requests→error 但文案注明"agent 内部上限"**；未知→error 透传原文 | cancelled 需与本地取消信号去重；**终态到达后先排空在途 update（2-3s 窗口）再杀进程**——agent 的收尾输出在 stopReason 之后仍会到达（T3 "work outliving a turn"） |
 | transcript（全文回传序列） | `raw_messages_json` = ChatMessage 数组：user 文本→`role:user`；agent_message 聚合→`role:assistant`；tool_call/result→`role:assistant(tool_calls)` + `role:tool` 标准格式 | **保证 context.rs/round_compactor 链路兼容**；无法表达的块（thinking）不入 raw，进 `segments_json` |
 
@@ -358,6 +358,8 @@ env 开关控制下用真实 `claude-agent-acp` 跑一轮 "pong" 往返（依赖
 - [ ] CLI 智能体编辑页不出现编排步骤；LLM 智能体编辑不受影响
 - [ ] 多轮续接：第二次对话历史上下文成立（session/load 或摘要首帧）
 - [ ] 停止后无残留进程（任务管理器核对 CLI 子进程树）
+- [ ] diff 渲染：agent 回报 git_patch / unified / snippet 三种格式各自显示正确；>1000 编辑的大 diff 不卡界面（显示为 unpreviewable 提示）
+- [ ] terminal/create：Grok 类 agent 的终端命令在 work-duo 内可见输出与退出状态；kill 后终端对象清理
 - [ ] 回归：LLM 智能体对话/工具任务/取消/usage 环/小分队全不受影响
 
 ---
