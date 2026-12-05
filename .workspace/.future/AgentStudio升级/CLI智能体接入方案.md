@@ -26,7 +26,7 @@
 
 1. **列表页按钮**（`src/pages/agent-studio/index.tsx:165-168`）：「新建智能体」更名「**构建智能体**」；右侧新增「**接入智能体**」按钮。
 2. **接入向导**（新页面）：两步选择——
-   - **CLI 提供商**：内置预设清单（Claude Code / Codex / Gemini CLI / OpenCode / Cursor / Grok / Qwen Code / GLM 等，见 §4.1 目录表）或 **本地自定义 ACP**（任意可执行文件 + 参数 + env + cwd）；
+   - **CLI 提供商**：内置预设清单（Claude Code / Codex / Gemini CLI / OpenCode / Cursor / Grok / Qwen Code / GLM / **CodeBuddy** 等，见 §4.1 目录表；Qoder CLI 暂不收录——本机实测 1.1.104 无 ACP 模式，上游支持后补录）或 **本地自定义 ACP**（任意可执行文件 + 参数 + env + cwd）；
    - **一键授权**：拉起 CLI 的官方登录流程（浏览器流），实时检查登录状态；
    - **模型/模式确认**：从 CLI 广告的 session 配置项（configOptions）里选默认模型与权限模式（这就是"用户只要确定使用 CLI 提供哪些模型"）；
    - **不参与编排**：接入的智能体跳过 Skill/MCP/KB/插件/服务器等全部编排步骤（能力在 CLI 侧配置）。
@@ -84,6 +84,8 @@ spawn（CLI 进程，stdin/stdout 双管道）
 | Cursor | `cursor-agent acp` | `cursor-agent login` | `cursor-agent status` |
 | Grok Build | `grok agent stdio`（原生 ACP） | `grok login` | `~/.grok/auth.json` |
 | GLM (Z.AI) | `glm-acp-agent` | `ZAI_API_KEY` 注入即可 | 无（key 型） |
+| CodeBuddy | `codebuddy --acp`（原生 ACP over stdio，**本机 2.188.1 实测有 `--acp` / `--acp-transport stdio\|streamable-http` / `--permission-mode` 全套 flag**） | `codebuddy login` | `codebuddy --version` + 登录态探测 |
+| Qoder CLI | **暂不收录**——本机 1.1.104 实测无 `--acp`/ACP 子命令（help 全文无 ACP 字样；T3 registry 仅注记"Qoder CLI 属 lazy catalog 类"，未给命令）。待上游支持后进目录 | — | — |
 | 本地自定义 ACP | 用户填写的可执行 + 参数 + env + cwd | 由 agent 自身 `authMethods` 提供 | initialize 握手结果 |
 
 **授权立场**（与 T3/Caret 一致，也是与厂商条款兼容的唯一姿势）：**work-duo 不代管 OAuth token、不重放订阅凭证**。授权=拉起 CLI 官方登录命令 + 探测其状态；凭证始终留在 CLI 自己的配置目录。
@@ -190,6 +192,8 @@ ALTER TABLE agent_info ADD COLUMN cli_config TEXT;                             -
 ### 4.1 `registry.rs`：提供商目录与命令解析
 
 - 内置目录 = §1.3 表格常量化（`providerId / displayName / acpCommand / installHint / loginCmd / statusCmd / credentialFiles / envKeys`）。两个 npm scope（`@zed-industries/`、`@agentclientprotocol/`）在实施时以 `npm view <pkg> version` 择可用者写入目录。
+- **CodeBuddy 条目特殊形态**：ACP 启动是 **flag**（`codebuddy --acp [--acp-transport stdio]`）不是子命令，目录的 acpCommand 结构须支持 `command + args` 分离表达（本方案 cli_config 本就是 command/args 分离，天然兼容）；其 `--permission-mode`（acceptEdits/bypassPermissions/default/plan/dontAsk/auto）与向导④的 mode 下拉直接对接（比照 §4.3b 的 mode 语义）。
+- **lazy catalog 双案例**：T3 registry 实注"Qoder CLI、OpenCode 属会话建立后才拉目录的 agent"——`cli_session_options` 探测按 §7.2 的 lazy advertisement 坑处理。**探测参数直接抄 T3 `probe.ts` 常量**：探测会话 60s 超时（PROBE_TIMEOUT_MS）、命令/模型广告宽限 5s（COMMAND/MODEL_ADVERTISEMENT_GRACE）、模型目录分批 24 个/批、30s 批超时（MODEL_DISCOVERY_BATCH_*）、目录上限（模型 256 / 命令行 2048 字符 / id 128 / name 160）——探测会话用完即删。
 - 解析顺序：绿便携 `binaries/`（与 micromamba/bun 同目录策略）→ `npm 全局 prefix/.bin`（Windows `%APPDATA%\npm`，macOS/Linux 常见前缀探测）→ `PATH`（`where`/`which`）。**禁止**把用户输入直接拼进 shell 字符串；含 `|;&><$\`` 的命令串直接拒绝报错。
 - 自定义条目：用户可覆盖内置（改 command/args/env），也可新建 `"provider":"custom"`。
 
@@ -273,7 +277,17 @@ cli_session_options         → 连接 agent 取 configOptions（模型/effort/m
 
 ### 5.2 接入向导（`cli-wizard.tsx`，五步）
 
-1. **选提供商**：内置卡片网格（图标+名+安装状态）+「本地自定义 ACP」表单卡（command/args/env/cwd）。
+1. **选提供商**：内置卡片网格（图标+名+安装状态）+「本地自定义 ACP」表单卡。**表单功能全量对齐 T3 `AddProviderInstanceDialog` + `ProviderInstanceCard`（源码级，非字段名级）**：
+   - **ACP 来源下拉**：`registry`（从 ACP Registry 选）｜`local`（本地命令）——T3 `settings.ts` 的 source 双值结构，第一期 local 全功能、registry 只放跳转链接（agentclientprotocol.com/registry，方案 §1.1 已声明不做站内搜索）；
+   - **可执行文件**（单行，如 `dsh`）：必填校验文案照抄 T3（"Executable is required."）；
+   - **参数**：逐行一个原样传入的参数、按启动顺序排列，**禁止 shell 展开**（T3 docs 原话"literal arguments (one per row—no shell expansion)"）；
+   - **变量**（env）：name/value/sensitive 三元行编辑器（T3 `ProviderEnvironmentSection`）——
+     ① 变量名正则校验 `/^[a-zA-Z_][a-zA-Z0-9_]*$/`（不合法的行阻止提交）；
+     ② sensitive 变量值脱敏显示（valueRedacted），提交时剥离 UI 草稿字段；
+     ③ 空行（无名且无值且非 sensitive）不进提交集合；
+   - **authMethodId 可选字段**（T3 同款）："默认选 agent 广告的第一个自管方法"，手工覆盖留 `auto` 占位——对应 §4.4 的 authMethods 优先策略；
+   - **cwd**：T3 无此字段（cwd 跟随环境），work-duo 保留为可选（对接 workspace 绑定，缺省=对话时选择）；
+   - **Executable override 语义**（T3 settings.ts commandPath）：Registry 条目允许用本机路径覆盖分发可执行文件而**保留其参数与环境**——内置目录条目同样吃这个字段，与"绿便携 binaries 优先"解析链衔接。
 2. **命令确认**：`cli_probe_command` 结果——绿路径显示；未安装显示 installHint + 复制按钮（安装动作由用户在系统终端执行，work-duo 不代装 npm 包）。
 3. **授权**：`cli_login` 按钮（Windows 弹控制台 / 其他平台显示复制命令）→「检查登录状态」调 `cli_auth_status` → 三态展示；`unknown` 允许继续（部分提供商探测不可靠）。
 4. **模型/模式确认**：`cli_session_options` 拉 configOptions → 模型下拉 + 模式（mode/effort）下拉 + 免填默认值提示；存 `sessionDefaults`。**v2 agent 不渲染 mode 下拉**（协议已移除会话级 mode；`sessionDefaults.mode` 置空并在 UI 注明"该 agent 的模式由其自身管理"）。
