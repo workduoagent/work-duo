@@ -56,7 +56,6 @@ pub use exec::*;
 pub use fs::*;
 pub use memory::*;
 pub use net::*;
-pub use image::*;
 
 pub(crate) fn def(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({

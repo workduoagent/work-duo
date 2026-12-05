@@ -350,6 +350,9 @@ pub async fn mark_injects_in(
 }
 
 /// 读某条运行的插话清单（供 `agent_get_run_trace` 之外的定点核对与前端回显）。
+/// （运行时无消费者：定点核对走 agent_get_run_trace；唯一用途是下方 cfg(test) 审计机检。
+///  cargo check 看不到 test cfg 会报 dead_code，特此豁免。）
+#[allow(dead_code)]
 pub async fn list_injects_of_run(
     pool: &sqlx::SqlitePool,
     run_id: &str,

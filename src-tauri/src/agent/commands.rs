@@ -650,6 +650,9 @@ pub mod resume_block {
     pub const ALREADY_RESUMED: &str = "already_resumed";
 
     /// 全部取值（机检拿它对账，防"加了档但界面漏配文案"——与 ended_reason 那张词表同法）。
+    /// （运行时无消费者：唯一用途是下方 cfg(test) 机检对账与前端 runs.test.ts 同表；
+    ///  cargo check 看不到 test cfg 会报 dead_code，特此豁免。）
+    #[allow(dead_code)]
     pub const ALL: &[&str] = &[
         NO_RUN,
         NO_AGENT,

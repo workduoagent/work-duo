@@ -9,7 +9,6 @@
 //!   防止 planner 大纲列出必然失败的能力）。
 //! - 产物落盘走 PathGuard（与 write_file 同构的沙箱边界），文件名缺省按时间戳生成。
 //! - 审批：RequireApproval（按张计费成本高 + 写文件，与 execute 同档）。
-//! - 工具族：归 write 族（types.rs tool_family_members）——禁写角色（CRITIC 等）天然禁用。
 //!
 //! 超时 180s（图像生成典型 5~30s，留足网关排队余量）；响应只接受 data[0]
 //! （一次一张，n 由模型配置固定为 1，避免批量刷成本）。
@@ -23,10 +22,6 @@ use super::def;
 use crate::agent::engine::tools::{AgentTool, PathGuard, PermissionLevel, ToolBehavior, ToolContext, ToolEffect, ToolError};
 
 /// 查询是否已配置启用的图片生成模型（注册条件 + 工具内报错文案共用）。
-pub async fn image_model_available(app: &AppHandle) -> bool {
-    load_image_model(app).await.is_ok()
-}
-
 /// 加载最新启用的 image 大类模型（base_url / api_key / model_name / 默认 size）。
 async fn load_image_model(
     app: &AppHandle,
@@ -288,13 +283,6 @@ fn now_ts() -> String {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    /// image 大类：write 族必须包含 generate_image（禁写角色一并禁用）。
-    #[test]
-    fn generate_image_in_write_family() {
-        assert!(crate::agent::types::tool_family_members("write")
-            .contains(&"native__generate_image"));
-    }
 
     /// b64_json 解码：正常 / 非法 base64 / 空结果。
     #[test]

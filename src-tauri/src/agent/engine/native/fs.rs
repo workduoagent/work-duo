@@ -120,6 +120,9 @@ impl ReadCache {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// 命中计数读取器（B01 机检判据载体：断言"重复读命中必须可观测"）。
+    /// 运行时无消费者——只有 cfg(test) 断言在用，cargo check 会报 dead_code，特此豁免。
+    #[allow(dead_code)]
     pub fn repeat_hits(&self) -> usize {
         self.repeat_hits.load(std::sync::atomic::Ordering::Relaxed)
     }

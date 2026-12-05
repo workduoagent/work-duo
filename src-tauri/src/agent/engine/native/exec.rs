@@ -844,7 +844,6 @@ mod f009_tests {
 
 #[cfg(test)]
 mod b02_machine_state_tests {
-    use super::record_machine_state;
     use crate::agent::engine::policy;
 
     /// B02 类 A 机检②：命中信号时**不被拦**（返回体带 machine_state 标记）与
@@ -858,8 +857,6 @@ mod b02_machine_state_tests {
     /// 不依赖桶名。
     #[tokio::test]
     async fn machine_state_command_executes_and_leaves_trace() {
-        use crate::agent::engine::tools::{AgentTool, ToolContext};
-
         fn trace_event_count(app: &tauri::AppHandle, marker: &str) -> usize {
             let _ = app; // emit 走全局轨迹桶；这里只需要触发一次记录
             crate::agent::events::trace_event_count_of(marker)
