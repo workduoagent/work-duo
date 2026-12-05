@@ -26,7 +26,7 @@
 
 1. **列表页按钮**（`src/pages/agent-studio/index.tsx:165-168`）：「新建智能体」更名「**构建智能体**」；右侧新增「**接入智能体**」按钮。
 2. **接入向导**（新页面）：两步选择——
-   - **CLI 提供商**：内置预设清单（Claude Code / Codex / Gemini CLI / OpenCode / Cursor / Grok / Qwen Code / GLM / **CodeBuddy** 等，见 §4.1 目录表；Qoder CLI 不在目录内——其 1.1.104 无 ACP 模式（实测），目录收录条件=官方发布 ACP 支持）或 **本地自定义 ACP**（任意可执行文件 + 参数 + env + cwd）；
+   - **CLI 提供商**：内置预设清单（Claude Code / Codex / Gemini CLI / OpenCode / Cursor / Grok / Qwen Code / GLM / **CodeBuddy** / **Qoder CLI CN**，见 §4.1 目录表）或 **本地自定义 ACP**（任意可执行文件 + 参数 + env + cwd）；
    - **一键授权**：拉起 CLI 的官方登录流程（浏览器流），实时检查登录状态；
    - **模型/模式确认**：从 CLI 广告的 session 配置项（configOptions）里选默认模型与权限模式（这就是"用户只要确定使用 CLI 提供哪些模型"）；
    - **不参与编排**：接入的智能体跳过 Skill/MCP/KB/插件/服务器等全部编排步骤（能力在 CLI 侧配置）。
@@ -85,7 +85,7 @@ spawn（CLI 进程，stdin/stdout 双管道）
 | Grok Build | `grok agent stdio`（原生 ACP） | `grok login` | `~/.grok/auth.json` |
 | GLM (Z.AI) | `glm-acp-agent` | `ZAI_API_KEY` 注入即可 | 无（key 型） |
 | CodeBuddy | `codebuddy --acp`（原生 ACP over stdio，**本机 2.188.1 实测有 `--acp` / `--acp-transport stdio\|streamable-http` / `--permission-mode` 全套 flag**） | `codebuddy login` | `codebuddy --version` + 登录态探测 |
-| Qoder CLI | **不支持 ACP**——1.1.104 实测无 `--acp`/ACP 子命令（help 全文无 ACP 字样；T3 registry 仅注记其属 lazy catalog 类，未给 ACP 命令）。不提供该条目；用户如需，走「本地自定义 ACP」手填（仅当其官方宣布 ACP 支持后） | — | — |
+| Qoder CLI CN | `qoderclicn --acp`（**原生 ACP，本机 1.1.104 握手实测通过**：npm 包 `@qodercn-ai/qoderclicn` 的 bundle/qoderclicn.js）。⚠️ 判定教训：`qoder`/`qodercli` 包装脚本 help 无 ACP 字样 ≠ 无 ACP——真正的 ACP 入口在 bundle 主 js 上，**探测必须打到真实可执行入口** | `qoderclicn login`（authMethods=`qoderclicn-login`，"Use your existing qoderclicn login"——用 CLI 自身登录态，宿主不代管） | initialize 握手（authMethod 由 agent 广告） |
 | 本地自定义 ACP | 用户填写的可执行 + 参数 + env + cwd | 由 agent 自身 `authMethods` 提供 | initialize 握手结果 |
 
 **授权立场**（与 T3/Caret 一致，也是与厂商条款兼容的唯一姿势）：**work-duo 不代管 OAuth token、不重放订阅凭证**。授权=拉起 CLI 官方登录命令 + 探测其状态；凭证始终留在 CLI 自己的配置目录。
@@ -193,6 +193,11 @@ ALTER TABLE agent_info ADD COLUMN cli_config TEXT;                             -
 
 - 内置目录 = §1.3 表格常量化（`providerId / displayName / acpCommand / installHint / loginCmd / statusCmd / credentialFiles / envKeys`）。两个 npm scope（`@zed-industries/`、`@agentclientprotocol/`）在实施时以 `npm view <pkg> version` 择可用者写入目录。
 - **CodeBuddy 条目特殊形态**：ACP 启动是 **flag**（`codebuddy --acp [--acp-transport stdio]`）不是子命令，目录的 acpCommand 结构须支持 `command + args` 分离表达（本方案 cli_config 本就是 command/args 分离，天然兼容）；其 `--permission-mode`（acceptEdits/bypassPermissions/default/plan/dontAsk/auto）与向导④的 mode 下拉直接对接（比照 §4.3b 的 mode 语义）。
+- **Qoder CLI CN 条目实测形态**（2026-12-05 本机握手实录，进目录的数据）：
+  - 启动入口：`node <npm 包 bundle>/qoderclicn.js --acp`（npm 包 `@qodercn-ai/qoderclicn`；**ACP 入口不在包装脚本上**——`qoder`/`qodercli` 包装命令 help 无 ACP 字样，探测脚本若只查包装命令会误判"不支持"）；
+  - 握手：`protocolVersion` 必须是**数字**（传字符串报 Invalid params）；authMethods 广告 `qoderclicn-login`（复用 CLI 自身登录态，不代管）；
+  - agentCapabilities 实录：`loadSession:true`、sessionCapabilities={resume, list, fork, close, delete, additionalDirectories}、promptCapabilities={image, embeddedContext}、mcpCapabilities={http, sse}、_meta.qoder.promptQueueing=true——**resume/list/fork 全齐，会话续接直接走 session/load**（§4.6 的"不支持则摘要首帧"兜底对其不触发）；
+  - 进程语义：stdin EOF 即 ThreadManager 关停（后续请求报 500 "ThreadManager is shut down"）——宿主必须**全运行期持有管道**，会话结束才杀（与 §4.2 策略一致）。
 - **lazy catalog 双案例**：T3 registry 实注"Qoder CLI、OpenCode 属会话建立后才拉目录的 agent"——`cli_session_options` 探测按 §7.2 的 lazy advertisement 坑处理。**探测参数直接抄 T3 `probe.ts` 常量**：探测会话 60s 超时（PROBE_TIMEOUT_MS）、命令/模型广告宽限 5s（COMMAND/MODEL_ADVERTISEMENT_GRACE）、模型目录分批 24 个/批、30s 批超时（MODEL_DISCOVERY_BATCH_*）、目录上限（模型 256 / 命令行 2048 字符 / id 128 / name 160）——探测会话用完即删。
 - 解析顺序：绿便携 `binaries/`（与 micromamba/bun 同目录策略）→ `npm 全局 prefix/.bin`（Windows `%APPDATA%\npm`，macOS/Linux 常见前缀探测）→ `PATH`（`where`/`which`）。**禁止**把用户输入直接拼进 shell 字符串；含 `|;&><$\`` 的命令串直接拒绝报错。
 - 自定义条目：用户可覆盖内置（改 command/args/env），也可新建 `"provider":"custom"`。
@@ -342,6 +347,7 @@ cli_session_options         → 连接 agent 取 configOptions（模型/effort/m
 - **Early Stop（T3 实证坑）**：在 agent 注册 prompt 前发 cancel 会被吞或卡死会话——`session_runner` 的取消路径 gate 在"首条 update 或 prompt 应答已到达"上；
 - **Work outliving a turn（T3 实证坑）**：stopReason 之后 agent 仍会发 update（后台任务/子任务收尾）——终态处理先排空在途通知（短窗口）再杀进程；杀进程前给 stderr 环留最后一条诊断；
 - **Lazy config advertisement（T3 实证坑）**：configOptions 可能延迟到会话打开后才广告——向导④与 `cli_session_options` 要等广告到达再展示，未广告的已存选项跳过而非报错；
+- **探测必须打到真实可执行入口（2026-12-05 误判实录）**：Qoder CLI 的 ACP 入口在 npm 包 bundle 主 js，包装脚本（`qoder`/`qodercli`）help 无 ACP 字样——只查包装命令会误判"不支持 ACP"。registry 目录的 acpCommand 一律指向**最终执行体**；`cli_probe_command` 探测除 `--help` 文本扫描外，对"未命中 ACP 字样"的候选补一次真实握手（initialize 应答含 agentInfo 即算支持），双向确认后才写"不支持"；
 - `translator.rs`：映射表逐行快照（ACP update → 期望事件序列；transcript → ChatMessage 数组比对）；
 - `registry.rs`：解析顺序（绿便携/npm/.bin/PATH）、非法命令串拒绝；
 - `auth.rs`：status JSON 解析、凭据文件探测、三态归一。
