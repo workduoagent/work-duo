@@ -1,7 +1,7 @@
 //! 持久目录 fs scope 的可信凭据层（F003 follow-up）。
 //!
 //! 威胁模型：渲染层（含被注入脚本）可经 plugin-sql 直接改写 app_config /
-//! agent_project / agent_squad 的路径字段，因此「SQLite 里的路径」本身不可作为
+//! agent_project 的路径字段，因此「SQLite 里的路径」本身不可作为
 //! 恢复 scope 的信任来源。本模块把裁决权从数据库移到签名上：
 //!
 //!  - 授权凭据 = HMAC-SHA256(scope_key || path)，密钥 32 字节随机值存 OS 凭据
@@ -197,7 +197,7 @@ pub async fn record_fs_scope_grant(
 /// 从 SQLite 恢复已签名的持久目录 fs scope（启动期由前端引导调用）。
 ///
 /// 逐条校验：scope_key 合法 + HMAC 与 keyring 密钥匹配 + path 与 SQLite 来源字段
-/// （app_config 键值 / agent_project.root_path / agent_squad.workspace_dir）当前值一致
+/// （app_config 键值 / agent_project.root_path）当前值一致
 /// + 目录真实存在。数据库被篡改（伪造路径 / 伪造凭据）只会导致该条被跳过。
 pub async fn restore_grants(app: &AppHandle) -> Result<usize, String> {
     let pool = workduo_pool(app).await?;
@@ -255,24 +255,6 @@ pub async fn restore_grants(app: &AppHandle) -> Result<usize, String> {
         };
         if let Ok(dir) = normalize_directory(&root) {
             expected.insert(format!("project:{id}"), dir);
-        }
-    }
-
-    let squad_rows = sqlx::query(
-        "SELECT id, workspace_dir FROM agent_squad WHERE workspace_dir IS NOT NULL AND TRIM(workspace_dir) != ''",
-    )
-    .fetch_all(&pool)
-    .await
-    .map_err(|e| format!("读取小分队工作区失败：{e}"))?;
-    for row in squad_rows {
-        let (Ok(id), Some(dir_raw)) = (
-            row.try_get::<String, _>("id"),
-            row.try_get::<Option<String>, _>("workspace_dir").ok().flatten(),
-        ) else {
-            continue;
-        };
-        if let Ok(dir) = normalize_directory(&dir_raw) {
-            expected.insert(format!("squad:{id}"), dir);
         }
     }
 

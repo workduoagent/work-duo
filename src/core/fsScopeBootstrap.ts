@@ -2,7 +2,7 @@
  * 启动期 fs scope 恢复（F003 follow-up，凭据化）。
  *
  * 用户经 Tauri 原生 dialog 选择的文件/目录会由 tauri-plugin-dialog 自动授予当前窗口 scope；
- * 需要「跨重启保留」的持久目录（settings 数据目录 / Agent 工程根 / 小分队工作区）在确认选择后
+ * 需要「跨重启保留」的持久目录（settings 数据目录 / Agent 工程根）在确认选择后
  * 由 record_fs_scope_grant 签发 HMAC 凭据落 fs_scope_grant 表（密钥在 OS 凭据管理器）。
  * 重启后 restore_fs_scope 验签恢复——渲染层改库无法伪造凭据，签发也仅限本次会话已可见路径。
  */

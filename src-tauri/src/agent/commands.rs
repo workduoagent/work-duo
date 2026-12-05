@@ -1286,7 +1286,6 @@ pub struct WorkbenchRunBrief {
 /// 工作台控制塔总览：全部活跃 run + 跨 run 聚合的待决策挂起。
 ///
 /// 运行态在内存 `run_registry`，SQLite 不可见——前端无法遍历，必须经此命令。
-/// 小分队运行态在 `agent_squad_session` 表（status='RUNNING'），由前端 mapper 直查。
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkbenchOverview {
