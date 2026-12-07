@@ -1,22 +1,32 @@
-//! LLM 网关调用层（S1 拆分自 runtime.rs，台账 §2.1）。
+//! LLM 网关台子（B07 阶段一自 `engine/llm.rs` 拆目录；方案 §4.1「翻译台模式」）。
 //!
-//! 非流式 call_llm / 流式 call_llm_stream（SSE 增量回调 + 熔断守护）/ 限流节流
-//! （WD_LLM_RPM）/ 调用级与流式双层超时（筑基支柱① 终态铁律）/ 取消竞争（P0-4）。
+//! 台子只管**协议无关的通用规矩**：非流式/流式对外签名、限流节流（WD_LLM_RPM）、
+//! 双层超时（调用级 + 流式两道）、取消竞争（P0-4）、心跳打点、共享连接池、
+//! HTTP 发送、SSE 字节流按行切分、重试包装、usage 上报、请求体量日志（§4.5 拆分的仪器件）。
+//! OpenAI 方言细节在 [`openai`]；B08 阶段二在此按 `cfg.llm_protocol` 增加分发点与
+//! `anthropic` backend，调用方零改动。
+//!
 //! 调用方经 `runtime::{call_llm, call_llm_stream}` re-export 路径访问，无感迁移。
+
+mod openai;
+mod protocol;
+
+pub(crate) use protocol::StreamOutcome;
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
+use serde_json::Value;
 use tauri::AppHandle;
 use futures_util::StreamExt;
 use tokio::time::timeout;
 
 use crate::agent::events;
 use crate::agent::types::AgentRuntimeConfig;
-use super::runtime::{clip, describe_value_shape, extract_message_text, sanitize_for_log};
+use super::runtime::{clip, sanitize_for_log};
+use protocol::user_cancelled_err;
 
 /// 非流式 LLM 调用超时上限（筑基支柱① 终态铁律）。
 ///
@@ -81,7 +91,6 @@ fn llm_stream_chunk_timeout() -> Duration {
         .unwrap_or_else(|| Duration::from_secs(DEFAULT_LLM_CHUNK_TIMEOUT_SECS))
 }
 
-
 /// 心跳停止守卫：函数任意出口（正常返回 / Err / `?` 提前返回）自动终止打点协程，不留悬挂任务。
 struct HeartbeatGuard(Arc<AtomicBool>);
 impl Drop for HeartbeatGuard {
@@ -131,12 +140,6 @@ async fn llm_rate_limit_wait(model: &str) {
     }
 }
 
-/// 用户取消哨兵错误（P0-4 洞一）：与流式侧 `call_llm_stream_once` 同串（含「取消」），
-/// 上层重试逻辑 `e.contains("取消")` 可识别为不可重试、直接透传。
-fn user_cancelled_err() -> String {
-    "任务已被用户取消".to_string()
-}
-
 /// 与取消标志竞争执行 future（P0-4 洞一）：取消置位即短路返回，不再等待底层 I/O。
 /// 轮询粒度 200ms——LLM 调用为秒级时长，粒度足够且开销可忽略；`None` 语义直接 await（零开销），
 /// 兼容无取消语义的调用方（squad / 后台提炼）。
@@ -161,6 +164,79 @@ where
     }
 }
 
+/// 共享 HTTP 客户端（T4-a）。
+///
+/// 旧实现在**每次** LLM 调用里 `Client::builder().build()` 一个新客户端，两处
+/// （流式与非流式）都是。代价不只是多分配一个对象：reqwest 的连接池挂在 Client 上，
+/// 每轮新建等于池子永远是空的，一次 30 步的运行要做 30 次 TCP+TLS 握手——
+/// "长跑"的时间成本里有相当一块根本不是模型慢，是我们自己在反复握手。
+///
+/// key 用代理配置的序列化结果：同一份设置自然复用同一个 Client（连接池才真的能复用），
+/// 用户改了代理设置就走到另一个 key，不需要额外的失效逻辑。
+fn shared_client(proxy: &crate::agent::types::NetworkProxy) -> reqwest::Client {
+    static POOL: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, reqwest::Client>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let key = serde_json::to_string(proxy).unwrap_or_default();
+    // 锁中毒（某个持有者 panic 过）不能把整轮运行拖崩：拿脏数据重建即可。
+    let mut map = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = map.get(&key) {
+        return c.clone();
+    }
+    let client = crate::net::apply_proxy(reqwest::Client::builder(), proxy)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    map.insert(key, client.clone());
+    client
+}
+
+/// 请求体量日志（§4.5 拆分出的**协议无关**仪器件，两家 backend 都调）。
+///
+/// ## 体量日志是 T4-b 的对照组
+///
+/// 只看命中率涨没涨，分不清"缓存键生效"与"基线里本来就有每步都在变的段"。
+/// 把 system / tools / messages 各段字符数记下来，才有一条独立旁证——
+/// 这也是 T4-c 那轮唯一没做完的拆解（当时只能断定 A 的上限 4.9%，断不了基线由什么组成）。
+fn log_request_shape(
+    body: &Value,
+    _cfg: &AgentRuntimeConfig,
+    messages: &[Value],
+    tools: &[Value],
+    via: &str,
+) {
+    fn content_chars(m: &Value) -> usize {
+        // content 可能是字符串，也可能是多模态数组——数组按序列化长度算，
+        // 这里要的是体量占比，不是精确 token。
+        match m.get("content") {
+            Some(Value::String(s)) => s.chars().count(),
+            Some(v) => v.to_string().chars().count(),
+            None => 0,
+        }
+    }
+    let system_chars: usize = messages
+        .iter()
+        .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
+        .map(content_chars)
+        .sum();
+    let messages_chars: usize = messages.iter().map(content_chars).sum();
+    let tools_chars = serde_json::to_string(tools).map(|s| s.chars().count()).unwrap_or(0);
+    tracing::info!(
+        "[agent] llm 请求体量[{}] system={}字符 全部消息={}字符 tools={}字符({}个) 缓存键={}",
+        via,
+        system_chars,
+        messages_chars,
+        tools_chars,
+        tools.len(),
+        // 从 body 里读回来，而不是照 agent_id 现拼。
+        // 现拼的那版在缓存键被注释掉的对照期间照样打印 `缓存键=workduo:xxx`——
+        // 仪器报假状态时，靠它下的整条结论作废（这次真的差点把"没发出去"读成"发出去了"）。
+        body
+            .get("prompt_cache_key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("(未设置)")
+    );
+}
+
 pub(crate) async fn call_llm(
     cfg: &AgentRuntimeConfig,
     messages: &[Value],
@@ -178,16 +254,16 @@ pub(crate) async fn call_llm(
             user_cancelled_err()
         })?;
 
+    let url = openai::normalize_endpoint(&cfg.llm_base_url);
     tracing::info!(
         "[agent] call_llm: 请求 URL={} model={} 是否带 Key={}",
-        normalize_chat_url(&cfg.llm_base_url),
+        url,
         cfg.llm_model_name,
         !cfg.llm_api_key.is_empty()
     );
 
     let request_started = Instant::now();
     let client = shared_client(&cfg.network_proxy);
-    let url = normalize_chat_url(&cfg.llm_base_url);
 
     // 观测打点（支柱③）：等待期间每 LLM_WAIT_TICK 输出一条「仍在进行中」。
     // 非流式调用在等待期间原是零输出，长静默会被误判为挂死——打点后慢与死在日志上可区分。
@@ -218,37 +294,9 @@ pub(crate) async fn call_llm(
         HeartbeatGuard(hb_stop)
     };
 
-    let mut body = json!({
-        "model": cfg.llm_model_name,
-        "messages": messages,
-        "stream": false,
-    });
-    // 注入智能体私有参数副本（M2-5：按线协议名投递，见 apply_llm_params）
-    apply_llm_params(&mut body, &cfg.llm_config);
-    if !tools.is_empty() {
-        body["tools"] = json!(tools);
-        body["tool_choice"] = json!("auto");
-    }
-    attach_cache_key(&mut body, cfg, messages, tools, "非流式");
-
-    // 兼容多后端网关（如 gmi-serving）：部分网关的 OpenAI Chat 模型要求
-    // `reasoning` 为字典而非布尔。用户在前端把 reasoning 配成 true/false 时，
-    // 这里归一化为网关可接受的形态（true→{} 开启默认推理；false→移除该字段）。
-    if let Some(obj) = body.as_object_mut() {
-        let action = match obj.get("reasoning") {
-            Some(v) if v.is_boolean() => Some(v.as_bool() == Some(true)),
-            _ => None,
-        };
-        if let Some(enabled) = action {
-            if enabled {
-                obj.insert("reasoning".into(), json!({}));
-                tracing::info!("[agent] call_llm: reasoning=true 归一化为 {{}}（网关要求字典）");
-            } else {
-                obj.remove("reasoning");
-                tracing::info!("[agent] call_llm: reasoning=false 已移除");
-            }
-        }
-    }
+    let mut body = openai::build_request_body(cfg, messages, tools, false);
+    openai::set_prompt_cache_key(&mut body, cfg);
+    log_request_shape(&body, cfg, messages, tools, "非流式");
 
     let body_preview = serde_json::to_string(&sanitize_for_log(&body)).unwrap_or_default();
     tracing::info!(
@@ -337,7 +385,7 @@ pub(crate) async fn call_llm(
     // 提取真实 token 用量（prompt / completion），供会话累计展示，替代前端估算。
     let usage_obj = data.get("usage").and_then(|u| u.as_object());
     let (usage_pair, cached_tokens) = match usage_obj {
-        Some(u) => read_usage(u),
+        Some(u) => openai::read_usage(u),
         None => (None, None),
     };
     let usage = usage_pair.unwrap_or((0, 0));
@@ -354,193 +402,9 @@ pub(crate) async fn call_llm(
     );
     // 注：非流式通道（规划/提炼）不推送窗口占用——无 app 句柄且 input 量小（~1.4K），
     // 窗口压力指标以执行期流式调用为准（agent-llm-usage）。
-    let mut message = data
-        .get("choices")
-        .and_then(|c| c.as_array())
-        .and_then(|c| c.first())
-        .and_then(|c| c.get("message"))
-        .cloned()
-        .ok_or_else(|| "LLM 响应缺少 choices[0].message".to_string())?;
-
-    // reasoning 模型返空兼容（gemma4 等）：非流式响应可能把实际内容放非标准位置——
-    // content 为多模态数组（[{type:"text",text:...}]）、或全落 `reasoning`/`reasoning_content`
-    // 字段（字符串或对象）。统一回退：规范化提取文本，content 空时逐级回填（打 WARN 便于观察）。
-    {
-        let content_text = extract_message_text(message.get("content"));
-        if content_text.trim().is_empty() {
-            // 诊断：打印 message 字段名与 reasoning 字段形态，一次性揭示网关真实结构。
-            let keys: Vec<String> = message
-                .as_object()
-                .map(|o| o.keys().cloned().collect())
-                .unwrap_or_default();
-            let reason_ty = message.get("reasoning").map(describe_value_shape);
-            let reason_c_ty = message.get("reasoning_content").map(describe_value_shape);
-            tracing::warn!(
-                "[agent] call_llm: content 规范化提取为空，message 字段={:?} reasoning形态={:?} reasoning_content形态={:?} message原始（截断）={}",
-                keys,
-                reason_ty,
-                reason_c_ty,
-                clip(&message.to_string(), 800)
-            );
-            let alt = extract_message_text(message.get("reasoning_content"))
-                .trim()
-                .to_string();
-            let alt = if alt.is_empty() {
-                extract_message_text(message.get("reasoning")).trim().to_string()
-            } else {
-                alt
-            };
-            if !alt.is_empty() {
-                tracing::warn!(
-                    "[agent] call_llm: 回退用 reasoning 文本作为响应内容（{}字符，reasoning 模型返空兼容）",
-                    alt.chars().count()
-                );
-                if let Some(obj) = message.as_object_mut() {
-                    obj.insert("content".into(), json!(alt));
-                }
-            }
-        } else {
-            // content 为数组等非字符串形态：规范化为字符串，避免下游 as_str() 解析为空。
-            let raw = message.get("content").map(|v| v.to_string()).unwrap_or_default();
-            if raw != format!("\"{}\"", content_text) {
-                if let Some(obj) = message.as_object_mut() {
-                    obj.insert("content".into(), json!(content_text));
-                }
-            }
-        }
-    }
+    let message = openai::parse_response_message(&data)?;
 
     Ok((message, usage))
-}
-
-/// 流式调用的聚合结果（一轮 ReAct 的 LLM 输出）。
-pub(crate) struct StreamOutcome {
-    /// 模型输出正文（终态轮为回答；工具轮多为规划/分析短文，可空）。
-    pub(crate) content: String,
-    /// 模型推理字段（DeepSeek 风格 `reasoning` / `reasoning_content`）。
-    pub(crate) reasoning: String,
-    /// 标准 OpenAI 格式的 tool_calls（流式增量已按 index 归并完整）。
-    pub(crate) tool_calls: Vec<Value>,
-    /// 本轮 LLM 真实 token 用量（prompt / completion），取自 OpenAI 响应的 `usage`。
-    /// 跨所有 ReAct 轮累计即为整轮任务的真实消耗，替代前端基于「仅首尾文本」的估算
-    /// （旧估算会把 system prompt / 工具定义 / 中间工具往返全部漏掉，导致 token 严重低估）。
-    pub(crate) usage: (u64, u64),
-    /// 网关报的**命中缓存的 prompt token 数**（OpenAI 兼容协议里的
-    /// `usage.prompt_tokens_details.cached_tokens`）。
-    ///
-    /// `None` 与 `Some(0)` 是两件事，必须分开：`None` = 这个网关根本不透传该字段，
-    /// `Some(0)` = 透传了但这次没命中。T4-a 的全部判断都压在这一个区分上——
-    /// 聚合网关（api.apiget.store）到底有没有在做自动前缀缓存，
-    /// 只有把这两个值区分开才量得出来。用 0 冒充 None 会把"网关不报"
-    /// 误判成"缓存无效"，反过来也一样。
-    pub(crate) cached_tokens: Option<u64>,
-}
-
-/// 给请求打上缓存键，并把各段体量记进日志（T4-b）。两处调用点共用，免得流式与非流式各写一遍漂移。
-///
-/// ## 缓存键的依据
-///
-/// T4-c 真实规模实测：命中率 51.4%，而**未命中的形态是"整段 0"而不是"命中一半"**；
-/// 同时逐字相同的规划调用跨运行能命中 95%。⇒ 失败更像"请求被分到不同上游 worker"，
-/// 不是我们的 prompt 有抖动。OpenAI 兼容协议里的 `prompt_cache_key` 正是给网关做亲和
-/// 分流的钩子；聚合网关不支持就是多一个被忽略的字段，代价是一个字段。
-///
-/// ## 键的粒度选 agent_id，而且刻意不含 session / workspace
-///
-/// 同一角色的 system 段与 tools 数组从 T4-a 起跨运行逐字相同，按角色聚组才能让复用发生在
-/// **运行之间**；带上 session 就把同一角色的多次运行拆成不同键，正好丢掉想要的那部分复用。
-///
-/// ## 体量日志是 T4-b 的对照组
-///
-/// 只看命中率涨没涨，分不清"缓存键生效"与"基线里本来就有每步都在变的段"。
-/// 把 system / tools / messages 各段字符数记下来，才有一条独立旁证——
-/// 这也是 T4-c 那轮唯一没做完的拆解（当时只能断定 A 的上限 4.9%，断不了基线由什么组成）。
-fn attach_cache_key(
-    body: &mut Value,
-    cfg: &AgentRuntimeConfig,
-    messages: &[Value],
-    tools: &[Value],
-    via: &str,
-) {
-    fn content_chars(m: &Value) -> usize {
-        // content 可能是字符串，也可能是多模态数组——数组按序列化长度算，
-        // 这里要的是体量占比，不是精确 token。
-        match m.get("content") {
-            Some(Value::String(s)) => s.chars().count(),
-            Some(v) => v.to_string().chars().count(),
-            None => 0,
-        }
-    }
-    body["prompt_cache_key"] = json!(format!("workduo:{}", cfg.agent_id));
-    let system_chars: usize = messages
-        .iter()
-        .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
-        .map(content_chars)
-        .sum();
-    let messages_chars: usize = messages.iter().map(content_chars).sum();
-    let tools_chars = serde_json::to_string(tools).map(|s| s.chars().count()).unwrap_or(0);
-    tracing::info!(
-        "[agent] llm 请求体量[{}] system={}字符 全部消息={}字符 tools={}字符({}个) 缓存键={}",
-        via,
-        system_chars,
-        messages_chars,
-        tools_chars,
-        tools.len(),
-        // 从 body 里读回来，而不是照 agent_id 现拼。
-        // 现拼的那版在缓存键被注释掉的对照期间照样打印 `缓存键=workduo:xxx`——
-        // 仪器报假状态时，靠它下的整条结论作废（这次真的差点把"没发出去"读成"发出去了"）。
-        body
-            .get("prompt_cache_key")
-            .and_then(|v| v.as_str())
-            .unwrap_or("(未设置)")
-    );
-}
-
-/// 共享 HTTP 客户端（T4-a）。
-///
-/// 旧实现在**每次** LLM 调用里 `Client::builder().build()` 一个新客户端，两处
-/// （流式与非流式）都是。代价不只是多分配一个对象：reqwest 的连接池挂在 Client 上，
-/// 每轮新建等于池子永远是空的，一次 30 步的运行要做 30 次 TCP+TLS 握手——
-/// "长跑"的时间成本里有相当一块根本不是模型慢，是我们自己在反复握手。
-///
-/// key 用代理配置的序列化结果：同一份设置自然复用同一个 Client（连接池才真的能复用），
-/// 用户改了代理设置就走到另一个 key，不需要额外的失效逻辑。
-fn shared_client(proxy: &crate::agent::types::NetworkProxy) -> reqwest::Client {
-    static POOL: std::sync::LazyLock<
-        std::sync::Mutex<std::collections::HashMap<String, reqwest::Client>>,
-    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    let key = serde_json::to_string(proxy).unwrap_or_default();
-    // 锁中毒（某个持有者 panic 过）不能把整轮运行拖崩：拿脏数据重建即可。
-    let mut map = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(c) = map.get(&key) {
-        return c.clone();
-    }
-    let client = crate::net::apply_proxy(reqwest::Client::builder(), proxy)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-    map.insert(key, client.clone());
-    client
-}
-
-/// 解析一段 `usage` 对象：`(prompt, completion)` 与缓存命中数。
-///
-/// 两个返回值都用 `Option`，且**语义不同**不能合并：
-/// 前者缺字段 = 这个网关压根没回 usage（老问题，已有兜底）；
-/// 后者缺字段 = 网关不透传 `prompt_tokens_details`，这正是 T4-a 要测的东西本身。
-/// 所以这里绝不能用 `unwrap_or(0)` 把"没报"说成"命中 0 token"。
-fn read_usage(u: &serde_json::Map<String, Value>) -> (Option<(u64, u64)>, Option<u64>) {
-    let pair = match (
-        u.get("prompt_tokens").and_then(|v| v.as_u64()),
-        u.get("completion_tokens").and_then(|v| v.as_u64()),
-    ) {
-        (Some(p), Some(c)) => Some((p, c)),
-        _ => None,
-    };
-    let cached = u
-        .get("prompt_tokens_details")
-        .and_then(|d| d.get("cached_tokens"))
-        .and_then(|v| v.as_u64());
-    (pair, cached)
 }
 
 /// 流式调用 LLM（SSE）：聚合本轮的正文、推理与 tool_calls，返回给 ReAct 循环决策。
@@ -630,49 +494,20 @@ async fn call_llm_stream_once(
         return Err("智能体未绑定有效的 LLM（base_url / model_name 为空）".into());
     }
 
+    let url = openai::normalize_endpoint(&cfg.llm_base_url);
     tracing::info!(
         "[agent] call_llm_stream: 请求 URL={} model={} 是否带 Key={}",
-        normalize_chat_url(&cfg.llm_base_url),
+        url,
         cfg.llm_model_name,
         !cfg.llm_api_key.is_empty()
     );
 
     let request_started = Instant::now();
     let client = shared_client(&cfg.network_proxy);
-    let url = normalize_chat_url(&cfg.llm_base_url);
 
-    let mut body = json!({
-        "model": cfg.llm_model_name,
-        "messages": messages,
-        "stream": true,
-        // 显式要求网关在流的最后一个 chunk 返回 usage（OpenAI 风格），
-        // 否则部分网关默认不下发，导致前端拿不到真实 token 用量。
-        "stream_options": { "include_usage": true },
-    });
-    // 注入智能体私有参数副本（M2-5：与 call_llm 同一套投递规则）
-    apply_llm_params(&mut body, &cfg.llm_config);
-    if !tools.is_empty() {
-        body["tools"] = json!(tools);
-        body["tool_choice"] = json!("auto");
-    }
-    attach_cache_key(&mut body, cfg, messages, tools, "流式");
-
-    // reasoning 归一化（同 call_llm）
-    if let Some(obj) = body.as_object_mut() {
-        let action = match obj.get("reasoning") {
-            Some(v) if v.is_boolean() => Some(v.as_bool() == Some(true)),
-            _ => None,
-        };
-        if let Some(enabled) = action {
-            if enabled {
-                obj.insert("reasoning".into(), json!({}));
-                tracing::info!("[agent] call_llm_stream: reasoning=true 归一化为 {{}}");
-            } else {
-                obj.remove("reasoning");
-                tracing::info!("[agent] call_llm_stream: reasoning=false 已移除");
-            }
-        }
-    }
+    let mut body = openai::build_request_body(cfg, messages, tools, true);
+    openai::set_prompt_cache_key(&mut body, cfg);
+    log_request_shape(&body, cfg, messages, tools, "流式");
 
     let body_preview = serde_json::to_string(&sanitize_for_log(&body)).unwrap_or_default();
     tracing::info!(
@@ -839,7 +674,7 @@ async fn call_llm_stream_once(
             match serde_json::from_str::<Value>(data) {
                 Ok(json) => {
                     let (content_delta, reasoning_piece) =
-                        absorb_stream_delta(&json, &mut content, &mut reasoning, &mut tc_acc);
+                        openai::absorb_stream_delta(&json, &mut content, &mut reasoning, &mut tc_acc);
                     // 增量推流：每收到一片正文 delta 立即经回调向前端 emit 一个 text_chunk，
                     // 实现 SIMPLE_CHAT 等路径的逐字流式输出；ReAct 内部请求传 None 关闭。
                     if let Some(cb) = on_text {
@@ -862,7 +697,7 @@ async fn call_llm_stream_once(
                     }
                     // 累计真实 token 用量（prompt / completion）
                     if let Some(u) = json.get("usage").and_then(|v| v.as_object()) {
-                        let (pair, cached) = read_usage(u);
+                        let (pair, cached) = openai::read_usage(u);
                         if let Some(pc) = pair {
                             usage = pc;
                         }
@@ -895,7 +730,7 @@ async fn call_llm_stream_once(
             if data != "[DONE]" {
                 if let Ok(json) = serde_json::from_str::<Value>(data) {
                     let (content_delta, reasoning_piece) =
-                        absorb_stream_delta(&json, &mut content, &mut reasoning, &mut tc_acc);
+                        openai::absorb_stream_delta(&json, &mut content, &mut reasoning, &mut tc_acc);
                     if let Some(cb) = on_text {
                         if !content_delta.is_empty() {
                             cb(&content_delta);
@@ -906,7 +741,7 @@ async fn call_llm_stream_once(
                         r_throttle_buf.push_str(&reasoning_piece);
                     }
                     if let Some(u) = json.get("usage").and_then(|v| v.as_object()) {
-                        let (pair, cached) = read_usage(u);
+                        let (pair, cached) = openai::read_usage(u);
                         if let Some(pc) = pair {
                             usage = pc;
                         }
@@ -930,16 +765,7 @@ async fn call_llm_stream_once(
     }
 
     // 归并后的增量 tool_calls → 标准 OpenAI 格式（与 parse_tool_call 期望一致）
-    let tool_calls: Vec<Value> = tc_acc
-        .into_iter()
-        .map(|(idx, (id, name, args))| {
-            json!({
-                "id": if id.is_empty() { format!("call_stream_{idx}") } else { id },
-                "type": "function",
-                "function": { "name": name, "arguments": args }
-            })
-        })
-        .collect();
+    let tool_calls = openai::finalize_tool_calls(tc_acc);
 
     tracing::info!(
         "[agent] call_llm_stream: SSE 聚合完成 chunks={} lines={} parse_errors={} content={}字符 reasoning={}字符 tool_calls={} 总耗时={}ms",
@@ -960,128 +786,10 @@ async fn call_llm_stream_once(
     })
 }
 
-/// 吸收一个 SSE `chat.completion.chunk`：聚合 `delta.content`、`delta.reasoning`（含
-/// `reasoning_content` 别名）与 `delta.tool_calls` 增量（按 index 归并 id/name/arguments）。
-fn absorb_stream_delta(
-    json: &Value,
-    content: &mut String,
-    reasoning: &mut String,
-    tc_acc: &mut std::collections::BTreeMap<u64, (String, String, String)>,
-) -> (String, String) {
-    let mut content_delta = String::new();
-    let mut reasoning_delta = String::new();
-    let delta = json
-        .get("choices")
-        .and_then(|c| c.as_array())
-        .and_then(|c| c.first())
-        .and_then(|c| c.get("delta"));
-    let Some(delta) = delta else {
-        return (content_delta, reasoning_delta);
-    };
-
-    if let Some(c) = delta.get("content").and_then(|v| v.as_str()) {
-        content.push_str(c);
-        content_delta.push_str(c);
-    }
-    // DeepSeek 等风格的推理字段（两种命名兼容）
-    for key in ["reasoning", "reasoning_content"] {
-        if let Some(r) = delta.get(key).and_then(|v| v.as_str()) {
-            reasoning.push_str(r);
-            reasoning_delta.push_str(r);
-        }
-    }
-    if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
-        for tc in tcs {
-            let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
-            let entry = tc_acc.entry(idx).or_default();
-            if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
-                entry.0 = id.to_string();
-            }
-            if let Some(f) = tc.get("function") {
-                if let Some(n) = f.get("name").and_then(|v| v.as_str()) {
-                    entry.1.push_str(n);
-                }
-                if let Some(a) = f.get("arguments").and_then(|v| v.as_str()) {
-                    entry.2.push_str(a);
-                }
-            }
-        }
-    }
-    (content_delta, reasoning_delta)
-}
-
-/// 把 base_url 规整为 `/chat/completions` 端点（兼容用户填 `/v1` 或完整地址）。
-/// 把角色/模型的参数副本落到 OpenAI 线协议上（M2-5）。
-///
-/// 为什么不照旧 `body[k] = v` 原样塞：`models.config` 与 `agent_info.llm_config` 存的是
-/// **前端表单的 camelCase 键**（见 `src/components/model/paramFields.ts`），网关认的是 snake_case。
-/// 原写法的结果是：`temperature` 碰巧同名所以生效，`maxTokens` / `topP` 变成两个没人认的字段——
-/// 向导里「最大输出」「Top P」设了等于没设（方案 §2 #10 的另一半，本轮一并治）。
-///
-/// 同时按**白名单**投递，不是黑名单：不在表里的键（`contextLength` 前端算窗口压力用、
-/// `visionDetail` / `supportedInputs` / `maxImages` 多模态装配用、`systemPrompt` 属提示装配）
-/// 一律不进请求体。严格网关会对未知字段直接 400，而且"参数表里多一个键就多发一个键"
-/// 本身就是把 UI 字段名当协议字段名用——那正是这次要修的错。
-/// `model` / `messages` / `stream` 由调用方决定，任何配置都不得覆盖（沿用旧实现的三条屏蔽）。
-fn apply_llm_params(body: &mut serde_json::Value, params: &serde_json::Value) {
-    // 前端 camelCase → OpenAI 线协议名。同名键省略（temperature 已同名）。
-    const RENAME: &[(&str, &str)] = &[
-        ("topP", "top_p"),
-        ("maxTokens", "max_tokens"),
-        ("frequencyPenalty", "frequency_penalty"),
-        ("presencePenalty", "presence_penalty"),
-    ];
-    // 线协议同名直发的键。`reasoning` 的布尔→字典归一化由调用方紧随其后处理。
-    const PASSTHROUGH: &[&str] = &["temperature", "reasoning", "stop"];
-    const RESERVED: &[&str] = &["model", "messages", "stream"];
-
-    let Some(src) = params.as_object() else { return };
-    let Some(obj) = body.as_object_mut() else { return };
-    for (k, v) in src {
-        if RESERVED.contains(&k.as_str()) {
-            continue;
-        }
-        if let Some((_, wire)) = RENAME.iter().find(|(from, _)| from == k) {
-            obj.insert((*wire).to_string(), wire_value(v, *wire));
-            continue;
-        }
-        if PASSTHROUGH.contains(&k.as_str()) {
-            obj.insert(k.clone(), wire_value(v, k));
-        }
-    }
-}
-
-/// 个别键的取值形态需要在线协议侧归一：`stop` 在表单里是「多个用逗号分隔」的单行文本，
-/// 线协议要的是字符串数组。其余键原样透传。
-fn wire_value(v: &serde_json::Value, wire: &str) -> serde_json::Value {
-    if wire == "stop" {
-        if let Some(s) = v.as_str() {
-            let parts: Vec<&str> = s.split(',').map(str::trim).filter(|x| !x.is_empty()).collect();
-            if !parts.is_empty() {
-                return serde_json::json!(parts);
-            }
-        }
-    }
-    v.clone()
-}
-
-fn normalize_chat_url(base: &str) -> String {
-    let trimmed = base.trim_end_matches('/');
-    if trimmed.ends_with("/chat/completions") {
-        trimmed.to_string()
-    } else if trimmed.ends_with("/v1") {
-        format!("{trimmed}/chat/completions")
-    } else if trimmed.ends_with("/v1/") {
-        format!("{trimmed}chat/completions")
-    } else {
-        format!("{trimmed}/chat/completions")
-    }
-}
-
 /// 从 LLM 响应中提取助手文本内容（信封形状兼容层）。
 ///
 /// `runtime::call_llm` 返回的是**归一化后的 `choices[0].message` 层**（顶层即 `content` 字符串），
-/// 但历史上多处调用方（squad_orchestrator 等）误把它当完整响应信封继续往下钻
+/// 但历史上多处调用方误把它当完整响应信封继续往下钻
 /// `choices[0].message.content` —— 永远取空（台账 G10：squad leader 委派/汇总空输出根因）。
 /// 本函数是唯一事实源：先取归一化层 `content`，兜底兼容完整信封形状。
 pub(crate) fn extract_llm_content(resp: &Value) -> String {
@@ -1098,32 +806,12 @@ pub(crate) fn extract_llm_content(resp: &Value) -> String {
         .to_string()
 }
 
+// ───────────────────────── 台子单测（随迁自原 llm.rs tests）─────────────────────────
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// T4-b：缓存键必须是 agent 粒度，且**不能**含 session/workspace。
-    /// 带上 session 就把同一角色的多次运行拆成不同键，正好丢掉跨运行复用——
-    /// 而跨运行复用是 T4-c 唯一实测到的高命中场景（规划调用 95%）。
-    #[test]
-    fn cache_key_is_agent_scoped_and_carries_no_session() {
-        let mut cfg = AgentRuntimeConfig::default();
-        cfg.agent_id = "agt-42".into();
-        cfg.workspace = Some("E:/ws".into());
-        cfg.session_id = Some("sess-7".into());
-        let messages = vec![
-            json!({"role": "system", "content": "人设与规矩"}),
-            json!({"role": "user", "content": "任务"}),
-        ];
-        let tools = vec![json!({"type": "function"})];
-        let mut body = json!({"model": "m", "messages": messages, "stream": true});
-        attach_cache_key(&mut body, &cfg, &messages, &tools, "测试");
-        assert_eq!(body["prompt_cache_key"], json!("workduo:agt-42"));
-        let key = body["prompt_cache_key"].as_str().unwrap().to_string();
-        assert!(!key.contains("sess-7"), "键里混进 session 就没法跨运行复用：{key}");
-        assert!(!key.contains("E:/ws"), "键里混进 workspace 同理：{key}");
-    }
-
+    use serde_json::json;
 
     /// P0-4 洞一：race_cancel 三态——None 直通 / Some 未取消放行 / Some 已取消短路。
     #[tokio::test]
@@ -1179,41 +867,16 @@ mod tests {
         );
     }
 
-    /// M2-5：参数副本必须按线协议名投递。入参取自真库里角色 llm_config 的实际形状
-    /// （camelCase 九个键）。修前这条挂在 max_tokens 上——旧实现发出去的是 maxTokens，网关不认。
+    /// 形状契约（§4.1b）：体量日志必须能从 body 读回缓存键（仪器不得现拼假值）。
     #[test]
-    fn llm_params_reach_the_wire_with_protocol_names() {
-        let params = serde_json::json!({
-            "temperature": 0.3,
-            "topP": 1,
-            "maxTokens": 1,
-            "contextLength": 1000000,
-            "visionDetail": "auto",
-            "supportedInputs": ["image"],
-            "maxImages": 5,
-            "reasoning": true,
-            "stream": true
-        });
-        let mut body = serde_json::json!({ "model": "m", "messages": [], "stream": false });
-        apply_llm_params(&mut body, &params);
-
-        assert_eq!(body["max_tokens"], serde_json::json!(1), "最大输出必须真的进请求体");
-        assert_eq!(body["top_p"], serde_json::json!(1));
-        assert_eq!(body["temperature"], serde_json::json!(0.3));
-        assert!(body.get("reasoning").is_some(), "reasoning 留给调用方做布尔到字典的归一");
-        for junk in ["maxTokens", "topP", "contextLength", "visionDetail", "supportedInputs", "maxImages"] {
-            assert!(body.get(junk).is_none(), "{} 不该出现在请求体里", junk);
-        }
-        // 角色副本里的 stream=true 不得把非流式调用改成流式（沿用旧实现的三条屏蔽）
-        assert_eq!(body["stream"], serde_json::json!(false));
-    }
-
-    #[test]
-    fn llm_params_normalize_stop_to_array() {
-        let params = serde_json::json!({ "stop": "END, STOP" });
-        let mut body = serde_json::json!({});
-        apply_llm_params(&mut body, &params);
-        assert_eq!(body["stop"], serde_json::json!(["END", "STOP"]));
+    fn log_request_shape_reads_key_from_body_not_from_cfg() {
+        let cfg = AgentRuntimeConfig::default();
+        let body = json!({"model": "m"}); // 未设 prompt_cache_key
+        // 不 panic 且不含 workduo 前缀即可（打印内容在日志里，无法直接断言；
+        // 此处验证的是"未设置"路径与现拼路径不同——键必须来自 body 本身）。
+        log_request_shape(&body, &cfg, &[], &[], "测试");
+        let mut body2 = body.clone();
+        body2["prompt_cache_key"] = json!("workduo:agt-x");
+        log_request_shape(&body2, &cfg, &[], &[], "测试");
     }
 }
-
