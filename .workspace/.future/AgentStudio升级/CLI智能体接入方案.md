@@ -556,6 +556,8 @@ cli_entry_duplicate         → 复制现有条目为新条目（替代原"从�
 
 **S1 协议与进程层（测试先行，纯 Rust，无前端）**
 
+> **〔12-07 23:53 B17 已落，主会话核验后收口〕** `agent/cli/{mod,process,acp}.rs`（3,161/781/22 行，50 条用例） + `src-tauri/tests/fixtures/fake_acp_agent.mjs` 已入库（`f994699`）；`cargo test --lib` **422/0**、`cargo check --all-targets` 零 warning、真机握手 `qoderclicn --acp`（1.1.104，protocolVersion=**1**）过、D1 四项各有"正常档绿 / 破坏档红"两档对照。**本节第 3 条验收原写的 `npx -y @zed-industries/claude-agent-acp` 本机不存在，按 v3 换 qoderclicn 执行**。未落项如实登记：`authenticate()` 实调归 S3（B19），跨厂商形状差异今晚拿不到。明细见 `.workspace/.qbot/handoff_1207_B17.md`。
+
 > **开工前置实测（12-07 19:3x 打过，别重复试）**：
 > ① **tokio 不需要动 Cargo.toml**——`Cargo.toml:46` 只写了 `["sync","rt","time","process"]`，
 >    但 `io-util` **已随依赖图传递开启**（现证：`plugin_runner.rs:22` 与 `host/sftp.rs:16` 都在用
