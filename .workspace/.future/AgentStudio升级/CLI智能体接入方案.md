@@ -370,7 +370,7 @@ ALTER TABLE agent_info ADD COLUMN cli_config TEXT;                             -
   | 运行期切换 model/mode | `session/set_mode` / `session/set_model`（`rpc.ts:14-15`，**不是 set_session_mode**） | **`session/set_config_option`（两版都有）**，mode 语义进 new/prompt 的 configOptions |
   | usage_update | **有**（`schema-v1.gen.ts:6586`，v2 原记"无"是错的） | `{ used, size, cost? }` |
   | stopReason | **封闭五态**（`schema-v1.gen.ts:1188`） | **开放 string**（`schema.gen.ts:517-522`/`:540`） |
-  | fs 反向请求 | `fs/read_text_file` / `fs/write_text_file` | 同名保留 |
+  | fs 反向请求 | `fs/read_text_file` / `fs/write_text_file` | 同名保留。⚠️ **这行说的是协议命名，不是本方案的能力清单**——宿主按 D1 只实现 read，write **连能力位都不广告**（§2 红线 7） |
   | 会话续接 | `loadSession` capability + `session/load`（`compat.ts:83-99`） | **删 `session/load`，改 `replayFrom`**（`schema.gen.ts:5157-5182`）；另有 `sessionCapabilities.resume`（不回放历史） |
 - **兼容矩阵落点（v3 改）**：**不再有"每个内置提供商标注实测支持版本"这张表**——版本事实改存在
   **每条本地条目的 `lastHandshake.protocolVersion`** 里（谁握手成功就记谁），列表与向导②回显该值；
@@ -530,7 +530,26 @@ cli_entry_duplicate         → 复制现有条目为新条目（替代原"从�
 > 字面量 `'53'→'54'`）——**v3 更正：原写 v53，53 已被 API 直连 B08 占用；开工前仍要重取 `init.sql:5` 实测**。
 
 **S1 协议与进程层（测试先行，纯 Rust，无前端）**
+
+> **开工前置实测（12-07 19:3x 打过，别重复试）**：
+> ① **tokio 不需要动 Cargo.toml**——`Cargo.toml:46` 只写了 `["sync","rt","time","process"]`，
+>    但 `io-util` **已随依赖图传递开启**（现证：`plugin_runner.rs:22` 与 `host/sftp.rs:16` 都在用
+>    `tokio::io::AsyncWriteExt` 且编译通过）。⇒ `BufReader::lines()` / `write_all()` 可用；
+>    **但这是隐式依赖，别在别处删依赖时顺手关掉它**，S1 首个 commit 里跑一次 `cargo check` 自证。
+> ② **`src-tauri/tests/` 目录不存在，`Cargo.toml` 无 `[dev-dependencies]` 段**——本仓现在所有测试
+>    都是 in-crate `#[cfg(test)]`（`cargo test --lib` = 373 基线）。
+>    **建议改法（v3.1，理由如下）**：fake agent 驱动的测试**放 in-crate**（`agent/cli/acp.rs` 与
+>    `process.rs` 各自 `#[cfg(test)]`，用 `std::process::Command` 起 node），
+>    只把 `fake_acp_agent.mjs` 当**数据文件**放 `src-tauri/tests/fixtures/`（新建该目录，不新建 test target）。
+>    为什么：新建 integration test target 会多一个**完整链接**目标——target 现 27G、E 盘 159G，
+>    一夜里多编一次链接不值得；且 in-crate 测试天然进现有 `cargo test --lib` 门禁，
+>    不用改五条门禁的跑法（改门禁跑法属于机检面变更，得另批）。
+>    原方案写的 `cargo test acp` 仍可用作筛选，但**不新增 target**。
+
 1. `agent/cli/` 目录骨架 + `process.rs`（双管道/分帧/杀树/取消）+ `acp.rs`（报文层/反向请求上抛）。
+   **S1 只新增文件 + `agent/mod.rs` 加一行 `pub mod cli;`，不接任何调用点**（旁路在 S2）——
+   这是 S1 能与 M1 主线并行/同夜排期的唯一理由，务必守住：**S1 不碰 `types.rs`、`config_loader.rs`、
+   `runtime.rs`、`init.sql`/`updater.sql`、任何前端文件**。
 2. **fake ACP agent fixture**（`src-tauri/tests/fixtures/fake_acp_agent.mjs`：node 脚本模拟 agent——initialize 应答、流式 update、tool_call、request_permission、usage_update、stopReason 全覆盖）驱动集成测试：握手/流式/权限 allow-deny/取消/崩溃恢复。
    **S1 就要把 D1 闸门做成断言**（越早在协议层锁住，越不容易在 S2/S5 被"功能跑通"冲掉）：
    ① 我方 `initialize` 发出的 `clientCapabilities` **不含 fs 写**；② fixture 硬发 `fs/write_text_file` → 被拒且
