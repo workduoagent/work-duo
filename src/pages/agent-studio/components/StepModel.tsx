@@ -13,7 +13,7 @@ import type { ReactNode } from 'react'
 import { Cpu, Ear, Mic, RotateCcw } from 'lucide-react'
 import { Button, Card, Field, FieldLabel, Select } from '@/components/ui'
 import { ParamFieldsForm } from '@/components/model/ParamFieldsForm'
-import { isChatCategory, type ModelConfig } from '@/core/file/model-file'
+import { isChatCategory, normalizeApiProtocol, type ModelConfig } from '@/core/file/model-file'
 import type { AgentDraft } from '../draft'
 
 export interface StepModelProps {
@@ -133,12 +133,17 @@ export function StepModel({ draft, patch, models, errors, clearError }: StepMode
       {SLOTS.map((slot) => {
         const options = models
           .filter((m) => slot.categories.includes(m.category))
-          .map((m) => ({
-            value: m.id,
-            label: m.enabled
-              ? `${m.name} · ${m.modelName}`
-              : `${m.name} · ${m.modelName}（已禁用）`,
-          }))
+          .map((m) => {
+            // 方案 §5.5：角色绑的是"哪套方言"，不标注就等于让用户盲选。
+            // 判据走 normalizeApiProtocol——非对话分类天然回 openai，不会给 tts/stt 挂上 Anthropic。
+            const dialect = normalizeApiProtocol(m) === 'anthropic' ? ' · Anthropic' : ''
+            return {
+              value: m.id,
+              label: m.enabled
+                ? `${m.name} · ${m.modelName}${dialect}`
+                : `${m.name} · ${m.modelName}${dialect}（已禁用）`,
+            }
+          })
         const { modelId, config } = readSlot(draft, slot.key)
         const model = models.find((m) => m.id === modelId)
         return (

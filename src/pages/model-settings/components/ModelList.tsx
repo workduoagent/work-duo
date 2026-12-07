@@ -11,6 +11,7 @@ import {Card, Button, Switch, Modal, SpinnerIcon} from '@/components/ui'
 import {
     PROVIDER_OPTIONS,
     getModelCategoryLabel,
+    normalizeApiProtocol,
     type ModelConfig,
 } from '@/core/file/model-file'
 import {testModelConnection, shortTestMessage, type ModelTestResult} from '@/utils/modelTest'
@@ -204,7 +205,7 @@ export function ModelList({
                                     <span className="model-card__chip model-card__chip--muted">
                   {categoryLabel(m.category)}
                 </span>
-                                    {m.apiProtocol === 'anthropic' && (
+                                    {normalizeApiProtocol(m) === 'anthropic' && (
                                         <span className="model-card__chip model-card__chip--tool"
                                               title="接口协议：Anthropic Messages（/v1/messages）">
                     Anthropic
