@@ -151,6 +151,31 @@ spawn（CLI 进程，stdin/stdout 双管道）
   而是持久化 `{binding, authenticated}`（`server/authenticationState.ts:14-16`）。
   ⇒ **本方案的 `statusCmd` + 凭据文件探测是 work-duo 自创，不是抄 T3**，其可靠性只能自己实测承担。
 
+### 1.3b 网关双协议实测（12-07 19:4x，**与 API 直连方案共用的事实**）
+
+用用户提供的网关 key（base_url `https://api.apiget.store`、model `gpt-6.1-terra`）各打一发，
+**判据事先定死、只跑一次**，结果直接改写了两个方案里已有的三条结论：
+
+| 方言 | 请求 | 结果 |
+|---|---|---|
+| Anthropic | `POST /v1/messages` + `x-api-key` + `anthropic-version: 2023-06-01` | **HTTP 200 / 15.8s**，标准 Anthropic 报文：`type:"message"`、`content:[{type:"text"}]`、`stop_reason:"end_turn"`、`usage:{input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, claude_cache_creation_5_m_tokens, claude_cache_creation_1_h_tokens}` |
+| OpenAI（对照组） | `POST /v1/chat/completions` + `Authorization: Bearer` | **HTTP 200 / 10.3s**，`choices[0].message`、`finish_reason:"stop"`、`usage:{prompt_tokens, completion_tokens}` |
+
+1. **同一 key、同一 model 名，两种方言都通** ⇒ **推翻** API 直连方案 §8 的风险行
+   （"聚合网关不认 `x-api-key`，Anthropic 分支仅用于直连厂商"）：网关两边都说，
+   **Anthropic 分支在这台机器上可以真机验**，不必等 Anthropic 官方 key；也再次印证"provider 只是路由标签"。
+2. **`cache_read_input_tokens` 网关会回、且回 `0`** ⇒ **推翻** API 直连方案 §5.8 的假设
+   （"Anthropic 分支无 cache_control，天然落'网关未报'一格，无需改判据"）。按 `read_usage` 的 Option 纪律，
+   回 0 得到的是 `Some(0)`，UI 显示的是 **0**、不是"网关未报"。
+   **判据要改成三态**：没回该字段→"网关未报"；回 0→"网关报 0（未命中缓存）"；回 >0→数值。
+   否则用户看到 0 会误读成"缓存坏了"，而看到"网关未报"又掩盖了真问题。
+3. **首包延迟 10–16s 量级**：探针 `PROBE_TIMEOUT_MS = 30000`（`modelTest.ts:48`）够用但**余量不到 2 倍**，
+   流式/思考流验收按这个量级排超时，别用 5s 级判"卡死"。
+
+> **key 的存放纪律**：`.workspace` 是 **git 跟踪**目录，**密钥不许写进本方案、任务单、任何仓库文件**。
+> 只走 dev 库 `models.api_key` 的正常保存链路（`%APPDATA%\com.workduo.dev`，在仓库之外）——
+> 这恰好就是 B16 要端到端验的那条 UI 保存路径，一举两得。
+
 ---
 
 ## 2. 为什么这样设计（五条设计红线）
