@@ -1,0 +1,31 @@
+{
+  "_comment": "端点规整的单一事实源（API 直连方案 §7.1，B14 步 5 起真正三处接线）：TS 侧 src/utils/modelTest.ts::resolveEndpoint 由 src/utils/modelTest.test.ts 读本文件断言；Rust 侧 src-tauri/src/agent/engine/llm/openai.rs 与 anthropic.rs 各自的 normalize_endpoint_vectors 读同一文件（openai / anthropic 两个数组）。改这里必须三处同步跑：npx vitest run src/utils/modelTest.test.ts 与 cargo test --lib normalize_endpoint_vectors。",
+  "_rule": {
+    "openai": "去尾部斜杠；已以 /chat/completions 结尾 → 原样；其余（含 /v1）→ 补 /chat/completions",
+    "anthropic": "去尾部斜杠；已以 /v1/messages 结尾 → 原样；以 /v1 结尾 → 补 /messages；其余 → 补 /v1/messages"
+  },
+  "openai": [
+    { "in": "https://gw.example.com", "out": "https://gw.example.com/chat/completions", "note": "根地址：最常见的自然填法" },
+    { "in": "https://gw.example.com/", "out": "https://gw.example.com/chat/completions", "note": "带尾斜杠" },
+    { "in": "https://gw.example.com/v1", "out": "https://gw.example.com/v1/chat/completions", "note": "只填到 /v1" },
+    { "in": "https://gw.example.com/v1/", "out": "https://gw.example.com/v1/chat/completions", "note": "/v1 + 尾斜杠（Rust 侧旧写法曾有 /v1/ 死分支，靠这条钉住等价行为）" },
+    { "in": "https://gw.example.com/v1/chat/completions", "out": "https://gw.example.com/v1/chat/completions", "note": "完整端点：原样" },
+    { "in": "https://gw.example.com/v1/chat/completions/", "out": "https://gw.example.com/v1/chat/completions", "note": "完整端点 + 尾斜杠：去斜杠后仍原样" },
+    { "in": "https://api.apiget.store", "out": "https://api.apiget.store/chat/completions", "note": "本库现网网关的根地址形态" },
+    { "in": "http://localhost:11434/v1", "out": "http://localhost:11434/v1/chat/completions", "note": "Ollama 本机服务（http、带端口）" },
+    { "in": "https://api.deepseek.com/v1", "out": "https://api.deepseek.com/v1/chat/completions", "note": "chat 三类形态之一：厂商根 + /v1" },
+    { "in": "https://api.anthropic.com/v1/completions", "out": "https://api.anthropic.com/v1/completions/chat/completions", "note": "误填旧 completions 端点：判定只看结尾，两侧同样补全——这条是给「行为一致」钉的，不是说这个地址能用" }
+  ],
+  "anthropic": [
+    { "in": "https://api.anthropic.com", "out": "https://api.anthropic.com/v1/messages", "note": "根地址：修法前探针在这条上必红（OpenAI 报文打 Anthropic 端点）" },
+    { "in": "https://api.anthropic.com/", "out": "https://api.anthropic.com/v1/messages", "note": "根地址 + 尾斜杠" },
+    { "in": "https://api.anthropic.com/v1", "out": "https://api.anthropic.com/v1/messages", "note": "/v1 结尾 → 补 /messages" },
+    { "in": "https://api.anthropic.com/v1/", "out": "https://api.anthropic.com/v1/messages", "note": "/v1 + 尾斜杠：先去斜杠再判 /v1" },
+    { "in": "https://api.anthropic.com/v1/messages", "out": "https://api.anthropic.com/v1/messages", "note": "完整端点：原样" },
+    { "in": "https://api.anthropic.com/v1/messages/", "out": "https://api.anthropic.com/v1/messages", "note": "完整端点 + 尾斜杠" },
+    { "in": "https://api.deepseek.com/anthropic", "out": "https://api.deepseek.com/anthropic/v1/messages", "note": "DeepSeek 兼容层（真实路径是 /anthropic/v1/messages）" },
+    { "in": "https://api.deepseek.com/anthropic/", "out": "https://api.deepseek.com/anthropic/v1/messages", "note": "兼容层 + 尾斜杠" },
+    { "in": "https://api.deepseek.com/anthropic/v1", "out": "https://api.deepseek.com/anthropic/v1/messages", "note": "兼容层 + /v1" },
+    { "in": "https://api.apiget.store", "out": "https://api.apiget.store/v1/messages", "note": "聚合网关的根地址形态（12-07 实测该网关认 x-api-key）" }
+  ]
+}

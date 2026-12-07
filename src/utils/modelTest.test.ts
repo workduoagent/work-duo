@@ -11,6 +11,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import { resolveEndpoint, resolveProbe } from './modelTest'
+import endpointVectors from '@/assets/test/endpoint-vectors.json'
 
 /** 解析探针请求体（resolveProbe 的 body 是 JSON 字符串，这里统一成对象便于断言字段集）。 */
 function bodyOf(r: { body?: string }): Record<string, unknown> {
@@ -117,5 +118,45 @@ describe('resolveProbe：按 protocol + category 分发（§5.7 订正）', () =
   it('multimodal 属对话类：与 text 同形', () => {
     const r = resolveProbe('https://api.anthropic.com', 'claude-v', undefined, 'anthropic', 'multimodal')
     expect(r.url).toBe('https://api.anthropic.com/v1/messages')
+  })
+})
+
+/**
+ * §7.1 单一事实源接线（B14 步 5）：用例的期望值**来自 JSON 文件本身**，实现来自 resolveEndpoint。
+ *
+ * 这条接线是双向的——Rust 侧 `openai.rs` / `anthropic.rs` 的 normalize_endpoint_vectors
+ * 读同一个文件（步 6 接）。判据自证方式：把 JSON 里任一条 `out` 改错，本文件与 cargo 两侧
+ * 必须同时变红；改 `in` 则两侧一起换个输入仍对齐。用例存在但没读文件的那种"假绿"就治在这里。
+ */
+describe('endpoint-vectors.json → resolveEndpoint（跨语言向量表 TS 侧）', () => {
+  it.each(endpointVectors.openai.map((v) => [v.in, v.out] as const))(
+    'openai：%s → %s',
+    (input, expected) => {
+      expect(resolveEndpoint(input, 'openai')).toBe(expected)
+    },
+  )
+
+  it.each(endpointVectors.anthropic.map((v) => [v.in, v.out] as const))(
+    'anthropic：%s → %s',
+    (input, expected) => {
+      expect(resolveEndpoint(input, 'anthropic')).toBe(expected)
+    },
+  )
+
+  it('向量表条数与形状达标（§7.1 要求 ≥10 条，含根地址 / /v1 / 完整端点 / 带尾斜杠 / 兼容层）', () => {
+    expect(endpointVectors.openai.length).toBeGreaterThanOrEqual(10)
+    expect(endpointVectors.anthropic.length).toBeGreaterThanOrEqual(10)
+    // 每条都得有 in/out，且 out 必须是绝对地址（防止有人塞一条空期望进来）
+    for (const v of [...endpointVectors.openai, ...endpointVectors.anthropic]) {
+      expect(v.in).toBeTruthy()
+      expect(v.out).toMatch(/^https?:\/\//)
+    }
+    // 覆盖表点名的三种形态都必须在表里出现过（缺一即"表在、防不住漂移"）
+    const anthropicIns = endpointVectors.anthropic.map((v) => v.in)
+    expect(anthropicIns.some((u) => u === 'https://api.anthropic.com')).toBe(true)
+    expect(anthropicIns.some((u) => u.endsWith('/v1'))).toBe(true)
+    expect(anthropicIns.some((u) => u.endsWith('/v1/messages'))).toBe(true)
+    expect(anthropicIns.some((u) => u.includes('/anthropic'))).toBe(true)
+    expect(anthropicIns.some((u) => u.endsWith('/'))).toBe(true)
   })
 })
