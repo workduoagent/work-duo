@@ -22,7 +22,9 @@ import {
     PROVIDER_OPTIONS,
     createEmptyModel,
     MODEL_CATEGORY_OPTIONS,
-    MODEL_API_PROTOCOL_OPTIONS,
+    API_PROTOCOL_OPTIONS,
+    isChatCategory,
+    type ApiProtocol,
     type ModelConfig,
 } from '@/core/file/model-file'
 import {testModelConnection, shortTestMessage, type ModelTestResult} from '@/utils/modelTest'
@@ -322,14 +324,14 @@ export function ModelFormModal({
                             />
                         </Field>
 
-                        {/* 接口协议（B08）：讯飞走签名 WebSocket 不适用；缺省 openai 零感 */}
-                        {!isXfyun && draft.category !== 'image' && draft.category !== 'embedding' && draft.category !== 'rerank' && draft.category !== 'stt' && draft.category !== 'tts' && (
+                        {/* 接口协议（B08）：讯飞走签名 WebSocket 不适用；仅对话类分类有协议语义（方案 §5.1 CHAT_CATEGORIES） */}
+                        {!isXfyun && isChatCategory(draft.category) && (
                             <Field>
                                 <FieldLabel>接口协议</FieldLabel>
                                 <Select
                                     value={draft.apiProtocol ?? 'openai'}
-                                    options={MODEL_API_PROTOCOL_OPTIONS as never}
-                                    onChange={(v) => patch({apiProtocol: v as ModelConfig['apiProtocol']})}
+                                    options={API_PROTOCOL_OPTIONS as never}
+                                    onChange={(v) => patch({apiProtocol: v as ApiProtocol})}
                                 />
                                 <span className="mfm__hint">
                                     {(draft.apiProtocol ?? 'openai') === 'anthropic'

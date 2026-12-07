@@ -146,11 +146,23 @@ export const MODEL_CATEGORY_OPTIONS: ReadonlyArray<{ value: string; label: strin
   MODEL_CATEGORY_LABELS,
 ).map(([value, label]) => ({ value, label }))
 
-/** 接口协议选项（API 直连 B08）。anthropic = Anthropic Messages / DeepSeek `/anthropic` 兼容层。 */
-export const MODEL_API_PROTOCOL_OPTIONS: ReadonlyArray<{ value: 'openai' | 'anthropic'; label: string }> = [
-  { value: 'openai', label: 'OpenAI 兼容（/chat/completions）' },
-  { value: 'anthropic', label: 'Anthropic Messages（/v1/messages）' },
+/**
+ * 接口协议（API 直连方案 §5.1）。与"服务商"（品牌）解耦：协议只有两种方言，
+ * provider=custom 的中转站完全可能说 Anthropic 方言。
+ */
+export type ApiProtocol = 'openai' | 'anthropic'
+
+export const API_PROTOCOL_OPTIONS: ReadonlyArray<{ value: ApiProtocol; label: string }> = [
+  { value: 'openai', label: 'OpenAI 兼容' },
+  { value: 'anthropic', label: 'Anthropic Messages' },
 ]
+
+/** 仅这些分类存在"对话协议"语义；其余分类表单不展示协议、后端忽略该列（方案 §1.4）。 */
+export const CHAT_CATEGORIES = ['text', 'multimodal'] as const
+
+export function isChatCategory(category: string): boolean {
+  return (CHAT_CATEGORIES as readonly string[]).includes(category)
+}
 
 export const PROVIDER_OPTIONS: ReadonlyArray<{
   value: ModelProvider
@@ -198,6 +210,8 @@ export function createEmptyModel(category: string): ModelConfig {
     appId: '',
     apiSecret: '',
     modelName: '',
+    // 方案 §5.1：text/multimodal 草稿显式写 'openai'（缺省协议显式化）
+    apiProtocol: isChatCategory(category) ? 'openai' : undefined,
     enabled: true,
     toolCalls: false,
     createdAt: now,
