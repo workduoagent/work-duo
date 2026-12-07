@@ -206,6 +206,40 @@ pub struct MountedRule {
     pub digest: String,
 }
 
+/// 智能体运行时形态（v54 列 `agent_info.runtime_kind`，方案 §3.3）。
+/// **用枚举而非 String**：让"未知形态"在类型上不可表示，回退发生在读侧
+/// （`config_loader` 调 `parse`）、不在用侧——与 `RunMode` / `LlmProtocol` 同款。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RuntimeKind {
+    /// 现状链路：work-duo 自己调模型（聚合网关 + B08 的 API 直连）。
+    #[default]
+    Llm,
+    /// 外部 ACP CLI 子进程：意图分流 / DAG 规划 / ReAct / 工具注册表全部不进入，
+    /// 由 `agent/cli/session_runner` 接管（方案 §4.6 旁路，接线归 B18-B）。
+    Cli,
+}
+
+impl RuntimeKind {
+    /// 落库/前端字符串 → 形态。**只有精确的 `cli` 才进旁路**：空串（老库没这列）、
+    /// 写错的值、大小写之外的任何变体都落 `Llm`。默认档必须是现状行为——
+    /// 升级顺序不能把既有角色意外投到 CLI 链路上（同 `RunMode::parse` 不落最宽档）。
+    /// 非空的未知值同样落 `Llm`，但由调用方 `warn` 点名原值，不留无声吞掉。
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "cli" => Self::Cli,
+            _ => Self::default(),
+        }
+    }
+
+    /// 台账与写侧用的表列值（和 v54 的 DEFAULT / 前端 mapper 的取值同一套词）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Llm => "llm",
+            Self::Cli => "cli",
+        }
+    }
+}
+
 /// 单个 agent 运行配置（由前端 run_agent_task 传入，或从 agent_info 读取）。
 #[derive(Debug, Clone, Default)]
 pub struct AgentRuntimeConfig {
@@ -221,6 +255,19 @@ pub struct AgentRuntimeConfig {
     /// 运行模式（M1-2 判据主输入）：与工具副作用档位组成判定矩阵，见 `hitl::gate`。
     /// 默认 `Controlled`——无法识别的落库值也回这一档，不回最宽档。
     pub run_mode: crate::agent::hitl::gate::RunMode,
+    /// 运行时形态（v54 `agent_info.runtime_kind`，方案 §3.3）。`Cli` 时 B18-B 的
+    /// `runtime.rs` 旁路整体接管，本结构里的 `llm_*` 与工具装配对其无意义。
+    /// 默认 `Llm` = 存量行为逐字不变；老库缺列与写错的值也落这一档（读侧回退）。
+    #[allow(dead_code)] // B18-A 只落数据层；读侧是 B18-B 的 runtime.rs 旁路，接线后删豁免。
+    pub runtime_kind: RuntimeKind,
+    /// CLI 形态的配置（v54 `agent_info.cli_config` 的 JSON 解析结果，方案 §3.3）。
+    /// **`None` 有两种来源，用侧必须分开**（本棒只负责把它读出来）：
+    ///  - `runtime_kind == Llm`：本来就没有，正常；
+    ///  - `runtime_kind == Cli`：列缺失 / 空串 / 坏 JSON / 非对象 ——异常，
+    ///    那一档 B18-B 的旁路必须显式报错点名 agent_id，
+    ///    **不许退化成 Llm 去发一次模型请求**（口径见 `config_loader::read_runtime_shape`）。
+    #[allow(dead_code)] // 同上：B18-B 的 session_runner 是第一个读它的地方。
+    pub cli_config: Option<crate::agent::cli::CliAgentConfig>,
     pub allow_sandbox: bool,
     /// 记忆模式：off=关闭 / active=主动 / forced=强制。驱动能力层是否注册 anchor 工具、提示层是否注入沉淀引导、流水线末是否强制总结沉淀。
     pub memory_mode: String,

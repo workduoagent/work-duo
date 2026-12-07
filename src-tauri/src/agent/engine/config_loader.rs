@@ -22,6 +22,8 @@ use crate::agent::plugins::skill_adapter::SkillToolWrapper;
 use crate::agent::engine::native::parse_host_allowlist;
 use crate::agent::types::MountedUserPlugin;
 use crate::agent::types::AgentRuntimeConfig;
+use crate::agent::types::RuntimeKind;
+use crate::agent::cli::CliAgentConfig;
 use crate::agent::knowledge::memory;
 
 // M2-5（方案 §2 #11）：原先这里写死 `MAX_SKILLS = 3` / `MAX_MCP_SERVERS = 3`，
@@ -52,6 +54,93 @@ fn overlay_json(base: &str, over: &str) -> serde_json::Value {
         (None, Some(o)) => serde_json::Value::Object(o),
         (None, None) => serde_json::Value::Null,
     }
+}
+
+/// `llm_id` 为空时的模型四件套兜底（B08 起含协议档）。**CLI 智能体天然走这里**：
+/// 方案 §3.3 定 `llmId` 对 CLI 置空，于是它落 `LlmProtocol::default()`，没有任何副作用。
+///
+/// 单独抽成一个函数只为一件事：让"没有模型 = 一个请求都发不出去"成为可被单测钉住的
+/// 断言对象（方案 §4.6 v3 补的第 ② 条）。将来谁在这里塞了默认 base_url / 默认模型名，
+/// 就等于给 CLI 形态（以及所有没选模型的角色）开了一条"意外发出真实请求"的路，
+/// `cli_agent_without_model_cannot_issue_a_request` 当场红。
+fn empty_llm_fields() -> (
+    String,
+    String,
+    String,
+    serde_json::Value,
+    crate::agent::engine::llm::LlmProtocol,
+) {
+    (
+        String::new(),
+        String::new(),
+        String::new(),
+        serde_json::Value::Null,
+        crate::agent::engine::llm::LlmProtocol::default(),
+    )
+}
+
+/// v54 两列（`agent_info.runtime_kind` / `cli_config`）→ 运行时形态判定（B18-A）。
+///
+/// 抽成纯函数是因为 `load_config` 要 AppHandle + 连接池，in-crate 起不来；而真正需要
+/// 被钉住的正是这里的容错口径。范式照 `run_mode` / `api_protocol`（同文件 :135 那段）：
+///  - 空串 = 老库没这列 / 存量行未迁移完，落默认档 **不告警**（升级顺序容错）；
+///  - 非空的未知值同样落默认档，但 warn **点名原值与 agent_id**——
+///    "静默吞掉用户配置"比"落回已知安全档"更危险的地方在于前者无声；
+///  - `cli_config` 是整坨 JSON，坏值只 warn + 落 None，**不 Err**：一列脏数据不该让
+///    整条会话起不来（起不来时 B18-B 的旁路会按 None 显式报错，来源在类型上分开）。
+///
+/// `cli_config` 只要非空就解析，与 `runtime_kind` 取值无关——那一列的内容独立于开关，
+/// 把一个 LLM 角色临时改成 CLI 再改回来时，读侧不该顺手判定"这份配置不算数"。
+fn read_runtime_shape(
+    agent_id: &str,
+    raw_kind: &str,
+    raw_cli_config: &str,
+) -> (RuntimeKind, Option<CliAgentConfig>) {
+    let kind = RuntimeKind::parse(raw_kind);
+    if !raw_kind.trim().is_empty() && kind.as_str() != raw_kind.trim().to_ascii_lowercase() {
+        tracing::warn!(
+            "[agent] config_loader: agent {agent_id} 的 runtime_kind 值 \"{raw_kind}\" 无法识别，按 {} 处理",
+            kind.as_str()
+        );
+    }
+
+    let trimmed = raw_cli_config.trim();
+    let cli_config = if trimmed.is_empty() {
+        None
+    } else {
+        match serde_json::from_str::<serde_json::Value>(trimmed) {
+            // §3.3 约定这一列存 JSON **对象**，所以先过一道 Value 判定再用结构体吃：
+            // serde 的派生实现同时接受序列表示，`[]` 会被读成"字段全是默认值的一份配置"，
+            // 那等于把写坏的一列读成"配置在、只是全空"——用侧就分不出「没配」与「配坏」。
+            Ok(v @ serde_json::Value::Object(_)) => match serde_json::from_value::<CliAgentConfig>(v) {
+                Ok(cfg) => Some(cfg),
+                Err(e) => {
+                    tracing::warn!(
+                        "[agent] config_loader: agent {agent_id} 的 cli_config 字段形状对不上（{e}），本次按未配置处理"
+                    );
+                    None
+                }
+            },
+            Ok(other) => {
+                tracing::warn!(
+                    "[agent] config_loader: agent {agent_id} 的 cli_config 不是 JSON 对象（拿到 {}），本次按未配置处理",
+                    match other {
+                        serde_json::Value::Array(_) => "array",
+                        serde_json::Value::Null => "null",
+                        _ => "标量",
+                    }
+                );
+                None
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "[agent] config_loader: agent {agent_id} 的 cli_config 不是合法 JSON（{e}），本次按未配置处理"
+                );
+                None
+            }
+        }
+    };
+    (kind, cli_config)
 }
 
 /// 从 SQLite 读取智能体配置（agent_info + 关联表），组装运行配置。
@@ -115,13 +204,9 @@ pub async fn load_config(
 
     let llm_id = get_str(&row, "llm_id");
     let (llm_base_url, llm_api_key, llm_model_name, llm_config, llm_protocol) = if llm_id.is_empty() {
-        (
-            String::new(),
-            String::new(),
-            String::new(),
-            serde_json::Value::Null,
-            crate::agent::engine::llm::LlmProtocol::default(),
-        )
+        // 没有模型就没有端点：CLI 智能体（§3.3 定 llmId 置空）与未选模型的角色都走这里，
+        // 落 empty_llm_fields() 而不是就地字面量——理由见该函数注释（单测钉住的一处定义）。
+        empty_llm_fields()
     } else {
         match sqlx::query("SELECT base_url, api_key, model_name, config, api_protocol FROM models WHERE id = ?")
             .bind(&llm_id)
@@ -153,15 +238,20 @@ pub async fn load_config(
                 let merged = overlay_json(&get_str(&m, "config"), &get_str(&row, "llm_config"));
                 (base, key, name, merged, protocol)
             }
-            _ => (
-                String::new(),
-                String::new(),
-                String::new(),
-                serde_json::Value::Null,
-                crate::agent::engine::llm::LlmProtocol::default(),
-            ),
+            _ => empty_llm_fields(),
         }
     };
+
+    // v54 / B18-A（方案 §4.6）：运行时形态与 CLI 配置。接在 llm 那段之后是有意的——
+    // CLI 智能体的 llm_* 上面已经落成 empty_llm_fields()，这里只决定"谁来跑"。
+    // SELECT 用的是 `SELECT * FROM agent_info`，新列无需改语句；老库缺列时 get_str
+    // 回空串 → RuntimeKind::Llm，与迁移尚未重放到那一版的行为逐字相同。
+    // 旁路本体（runtime.rs 的 `Cli` 分支）与 translator / session_runner 归 B18-B。
+    let (runtime_kind, cli_config) = read_runtime_shape(
+        agent_id,
+        &get_str(&row, "runtime_kind"),
+        &get_str(&row, "cli_config"),
+    );
 
     // M2：本次绑定工程。真源只有一个——会话行的 `project_id`（前端选目录时写的）。
     // 刻意不去查角色的授权清单（那是 1:N 集合，答的是"能进哪几个"，不是"这次在哪个"）。
@@ -915,6 +1005,9 @@ category 取值：decision（决策）/ code_pattern（代码模式）/ user_pre
         // M1-2 判据主输入。老库缺列时 get_str 回空串 → parse 落 Controlled（默认档），
         // 不会因升级顺序把某个角色意外放到最宽档。
         run_mode: crate::agent::hitl::gate::RunMode::parse(&get_str(&row, "run_mode")),
+        // v54 / B18-A：形态与 CLI 配置，判定与 warn 集中在 read_runtime_shape（便于单测）。
+        runtime_kind,
+        cli_config,
         allow_sandbox: get_i64(&row, "allow_sandbox") == 1,
         memory_mode,
         plan_auto_approve_mode,
@@ -977,5 +1070,82 @@ mod tests {
         assert_eq!(overlay_json("", r#"{"temperature":0.2}"#)["temperature"], serde_json::json!(0.2));
         // 两边都坏 → Null，llm.rs 拿不到对象，请求体不带任何参数
         assert!(overlay_json("", "").is_null());
+    }
+
+    use super::{empty_llm_fields, read_runtime_shape, RuntimeKind};
+
+    /// 🔒 方案 §4.6（v3 补的第 ② 条）点名要钉的那条：`llm_id` 为空的 CLI agent
+    /// 落 `LlmProtocol::default()`，并且**一个请求都发不出去**。
+    /// 断言刻意对着字面量 `OpenAi` 写（与 `llm/protocol.rs` 的用例同口径），而不是只比
+    /// `== default()`——后者改默认档也不会红，等于没钉。
+    #[test]
+    fn cli_agent_without_model_cannot_issue_a_request() {
+        let (base_url, api_key, model_name, config, protocol) = empty_llm_fields();
+        assert_eq!(protocol, crate::agent::engine::llm::LlmProtocol::OpenAi, "默认档必须是 openai 兼容");
+        assert_eq!(protocol, crate::agent::engine::llm::LlmProtocol::default());
+        assert!(base_url.is_empty(), "没有模型就不该有端点");
+        assert!(api_key.is_empty(), "没有模型就不该有凭据");
+        assert!(model_name.is_empty(), "没有模型就不该有模型名");
+        assert!(config.is_null(), "参数副本不许凭空造一个对象");
+    }
+
+    /// 形态解析的落档规则 + 表列词表往返。"只有精确的 cli 才进旁路"是升级安全的前提：
+    /// 老库缺列、值写错、大小写漂移，都不该让一个既有角色忽然改走 CLI 链路。
+    #[test]
+    fn runtime_kind_parse_only_upgrades_on_exact_cli() {
+        assert_eq!(RuntimeKind::parse("cli"), RuntimeKind::Cli);
+        assert_eq!(RuntimeKind::parse(" CLI "), RuntimeKind::Cli, "空白与大小写照 api_protocol 口径");
+        assert_eq!(RuntimeKind::parse("llm"), RuntimeKind::Llm);
+        assert_eq!(RuntimeKind::parse(""), RuntimeKind::Llm, "老库缺列落默认档");
+        assert_eq!(RuntimeKind::parse("external"), RuntimeKind::Llm, "未知值不许落旁路");
+        assert_eq!(RuntimeKind::default(), RuntimeKind::Llm);
+        // 默认档的词必须与 v54 的 `DEFAULT 'llm'` 及前端 mapper 同一套字面量
+        assert_eq!(RuntimeKind::default().as_str(), "llm");
+        assert_eq!(RuntimeKind::Cli.as_str(), "cli");
+    }
+
+    /// v54 两列读侧的三档：存量行（两列皆空）/ 正常 CLI 行 / 只有形态没有握手过的条目。
+    #[test]
+    fn v54_columns_read_as_llm_for_legacy_and_cli_for_new_rows() {
+        // 迁移前的库（user_version=53）：列不存在，get_str 回空串 ⇒ 行为逐字不变
+        let (kind, cfg) = read_runtime_shape("agt-old", "", "");
+        assert_eq!(kind, RuntimeKind::Llm);
+        assert!(cfg.is_none());
+
+        let (kind, cfg) = read_runtime_shape(
+            "agt-cli",
+            "cli",
+            r#"{"entryId":"cli-1","command":"node","args":["a.js","--acp"]}"#,
+        );
+        assert_eq!(kind, RuntimeKind::Cli);
+        let cfg = cfg.expect("合法 JSON 必须解析出配置");
+        assert_eq!(cfg.entry_id, "cli-1");
+        assert_eq!(cfg.command, "node");
+        assert_eq!(cfg.args, vec!["a.js".to_string(), "--acp".to_string()]);
+        assert!(cfg.last_handshake.is_none(), "还没握手过的条目照样可读");
+    }
+
+    /// 坏值只落 None：不许 panic，也不许连带把形态判回 LLM。
+    /// 形态与配置是两件事——B18-B 的旁路要靠 `Cli + None` 这个组合显式报错，
+    /// 一旦读侧顺手降级，就变成"配了 CLI 的角色安静地去发了一次模型请求"。
+    ///
+    /// `[]` 这一档是本棒实测补的：serde 的派生实现接受序列表示，光用
+    /// `from_str::<CliAgentConfig>` 会把 `[]` 读成"字段全默认值的一份配置"，
+    /// 于是 `command` 为空的坏列被当成"配过了"。所以读侧要求必须是 JSON 对象。
+    #[test]
+    fn broken_cli_config_never_panics_and_never_downgrades_the_kind() {
+        for raw in [
+            "not-json",
+            r#"{"command":"#,
+            "[]",
+            r#"[{"command":"node"}]"#,
+            "\"a string\"",
+            "null",
+            r#"{"args":"not-an-array"}"#,
+        ] {
+            let (kind, cfg) = read_runtime_shape("agt-bad", "cli", raw);
+            assert_eq!(kind, RuntimeKind::Cli, "形态判定不受配置损坏影响：{raw}");
+            assert!(cfg.is_none(), "坏值落 None，不许落成半份配置或全默认那份：{raw}");
+        }
     }
 }
