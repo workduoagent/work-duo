@@ -1,17 +1,21 @@
 # CLI 智能体接入方案（ACP 全量设计）
 
 > - 创建日期：2026-12-04
-> - 状态：**评审订版 v3（2026-12-07）——未定稿，含 3 条待用户拍板的设计问题（见 §10）**。
+> - 状态：**评审订版 v3.1（2026-12-07 19:3x）——三条设计问题已全部拍板（用户："§10 三条都按你默认拍板"），定稿可施工**。
+>   定案内容：**D1 宿主代执行取"只开读 + 每次必问"** / **D2 MCP 控制面取"做最小面"** /
+>   **D3 checkpoint 取"本期不做，认下代价"**。三条已从"待拍板"提升为正文约束，
+>   散落在 §1.1 / §2 红线 7 / §4.3 / §4.5 / §4.7 / §6 / §8，**§10 降级为定案记录（含被放弃的选项与代价）**。
 >   **v2 自称"已固化待施工"不成立**：12-06 对 T3 `effect-acp` 源码的评审核出 6 条会改设计结论的事实错，
->   v2 一条未订（本文最后提交 = `a0971e0`，12-05 13:12）；本轮又按仓库实况核出 5 处过期断言（见 §11）。
->   v3 只落实用户 12-07 已拍板的两条（下列 A/B），其余按"改事实值"处理，**设计结论类问题一律进 §10 等点头**。
-> - **v3 已落实的两条拍板**：
+>   v2 一条未订（本文最后提交 = `a0971e0`，12-05 13:12）；本轮又核出 8 处过期断言（见 §11）。
+> - **本轮共五条拍板（A/B 在 19:1x，D1/D2/D3 在 19:3x）**：
 >   **A｜内置提供商目录全部剔除，只做"本地自定义 ACP"**——§1.3 十行、§4.1 目录常量化、§5.2 卡片网格、
 >   §6 S3 目录验收全部随之删除。理由除"10 条里 8 条未验证"外，本轮新增一条硬证据：
 >   **本机 PATH 实测只有 `qoderclicn` 存在，其余 9 个命令（claude/codex/gemini/qwen/opencode/cursor-agent/grok/codebuddy）全未安装**
 >   ——即 v2 的 S3 验收条款"Claude Code/Codex 至少各完成一次探测→登录→logged_in"在本机**物理上执行不了**。
 >   **B｜CLI 子进程不切身份**：一律继承 WorkDuo 进程自身的登录账号与 HOME，本期不做 `runAs` / 多用户切换
->   （§4.4 已写明界面如何把这件事呈现给用户，§2 红线 6 为约束，§10 第 3 条为多人部署的遗留口径）。
+>   （§4.4 写明界面怎么呈现，§2 红线 6 为约束；多人/多身份走多实例部署，**这属本方案的已知限制而非待办**，
+>   与 §10-D3 无关）。
+>   **D1/D2/D3** 见上一行与 §10 定案记录。
 > - 排期落点（**12-07 更正，原记 B09 已作废**）：B09 号位已被 12-07 单按"未确定事项不入单"移出（连注记都不留），
 >   本方案**不再占用历史批次号**，待用户发话另立新号；原写的硬前置 B07（API 直连阶段一）**已成立并收口**
 >   （B07 `35b8b6f`、B08 `2cb9126`），不再是前置。
@@ -54,16 +58,22 @@
 
 **明确不在产品范围**（避免 Coding Agent 自行加戏）：
 - **不做 checkpoint/恢复快照/会话回滚**——ACP agent 无法倒带自身对话，下一轮起新会话携带保留的历史。
-  ⚠️ **订正（12-06 核对）**：v2 写的"T3 同款"**不成立**——T3 的 ACP provider 实际开着宿主侧 git checkpoint
+  ✅ **D3 已拍板（12-07）：认下这个代价，本期不做**。
+  ⚠️ 原依据"这跟 T3 一样"是**错的**——T3 的 ACP provider 实际开着宿主侧 git checkpoint
   （`provider-acp/src/server/adapter.ts:1046-1048` `checkpointing.appCanCheckpointFilesystem: true`）。
-  **所以"不做 checkpoint"是本方案的自设范围，不是抄自谁**；代价与是否补做列在 §10 第 2 条。
+  **所以"不做 checkpoint"是本方案的自设范围**，代价是：CLI 会话造成的文件改动**没有快照、不能一键回滚**
+  （构建侧智能体有），两者行为不一致，对用户要在界面上说清（运行档案页对 CLI 会话标注"无快照"）。
+- **不做宿主侧文件写入（D1 已拍板）**：宿主只实现 `fs/read_text_file`，
+  **`fs/write_text_file` 连能力位都不广告**（`initialize` 的 `clientCapabilities` 里不给 write），
+  让 agent 从一开始就不发这个请求——比"收到再拒"更干净，且与 T3 的实际做法一致。
+  ⇒ 改文件这件事只能由 CLI 自己完成（受 CLI 自身 mode 与其审批约束），work-duo 不代手写文件。
 - **不做小分队编组**——⚠️ **订正（12-07 实测）**：小分队整个功能已被 T8/B04 删除（`updater.sql:887` v52 `DROP TABLE agent_squad_*`，
   `agent/squad/` 模块与 MCP `squad_*` 14 工具同批移除），**这条约束对象已不存在**，保留仅作历史记录。
 - **不做 ACP Registry 站内搜索**。⚠️ **订正（12-06 核对）**：v2 说"T3 不做"也**不成立**——T3 运行时会从 CDN 拉
   `registry.json`（`AcpRegistrySupport.ts:53`），它没有硬编码目录。v3 既然连内置目录都砍了，这条更不需要"同款"背书：
   **本方案连"目录"这个概念都不做**，用户自己填命令。
-- **在范围内**：agent 回报的 diff 完整渲染（§4.5，三种 patch 格式）、terminal 托管（§4.3）、
-  request_permission 的 question 型转 choice 卡。
+- **在范围内**：agent 回报的 diff 完整渲染（§4.5，三种 patch 格式）、
+  **terminal 托管（§4.3，按 D1 取"每次必问、不记住"）**、request_permission 的 question 型转 choice 卡。
 
 ### 1.2 现状盘点（结合代码的施工前提）
 
@@ -92,8 +102,8 @@
 >    施工者按上表 `agent/...` 的写法找会扑空，路径要写全；
 > ⑤ `gate.rs` 那行的结论**要加一条**：`hitl/` 现状比我 12-05 写这份表时更严——`commands.rs:1418` 起
 >    "本任务内记住"**只对 host 域生效**（写 `host_grant` 独立表），且 `:1427` 明写
->    **L3 一律不写 host_grant（仅单次批准或拒绝，禁止记住）**。§4.5 的 `allow_always` 会话级白名单
->    与此直接冲突，已列 §10 第 1 条（这是本轮最危险的一条，不是笔误）。
+>    **L3 一律不写 host_grant（仅单次批准或拒绝，禁止记住）**。§4.5 原写的 `allow_always` 会话级白名单
+>    与此正面冲突——**12-07 已按 D1 定案：白名单删除、宿主侧一律不记住**（见 §2 红线 7、§10-D1）。
 
 ### 1.3 ACP 协议与生态事实（2026-10 社区确认，实施时以 `npm view` 复核）
 
@@ -158,6 +168,17 @@ spawn（CLI 进程，stdin/stdout 双管道）
    本期**不实现** `runAs` / 独立登录目录 / 凭证托管。界面必须把这件事说明白（"当前以 `<whoami>` 运行，
    使用该账号下 `<可执行文件>` 自己的登录态"），**不许让用户误以为 WorkDuo 能替他登录**。
    多身份需求走"多实例部署"解决（每台机器/每个 OS 用户一个 WorkDuo），本方案不承诺单实例内隔离。
+7. **宿主代执行只开读、且一律每次必问（D1 已拍板，12-07）**：
+   - `clientCapabilities` **不广告 fs 写** ⇒ `fs/write_text_file` 在协议层就不存在（收到也拒，并记诊断）；
+   - `fs/read_text_file` 可实现，但**硬限在 session cwd 内**（拒绝 `..`、符号链接逃逸、绝对路径越界），读也留痕；
+   - `terminal/create` **必须先有一条获批的 permission 才可执行**（T3 同款闸门，
+     `clientPolicy.ts:357-367` + `adapter.ts:8652-8670`），且**批准只在本次 create 内生效**——
+     不给后续 create 复用、不写 `host_grant`、不建任何进程内白名单；
+   - 因此 **`gate.rs` 确实零改动**：CLI 域没有"记住"通道，就没有绕过档位的旁路。
+     这条同时闭合了 v3 在 §4.5 标记的"无档位旁路"警告。
+8. **一层为限，防 ACP↔MCP 递归（D2 连带定案）**：WorkDuo 可经 ACP 拉起外部 CLI，而同一批 CLI 常经内建 MCP
+   反向指挥 WorkDuo（本项目自测链路即如此）。**一条 run 只允许一层 CLI 子进程**——若某 CLI 会话经 MCP 回来
+   要求再 spawn 一个 CLI，直接拒并记诊断（防止一次审批被链式放大）。
 
 ---
 
@@ -316,22 +337,28 @@ ALTER TABLE agent_info ADD COLUMN cli_config TEXT;                             -
   **v1 是封闭五态**（`schema-v1.gen.ts:1188`）；对 v1 agent 期望未知串是错的，v1 解析到表外值应记诊断而非当合法态透传。
   translator 映射：end_turn→完成；cancelled→与本地取消去重后按用户取消；refusal→error 事件（文案透出 agent 原话）；
   **max_tokens / max_turn_requests → error 事件但文案区分"agent 内部上限"与"失败"**（任务没失败，是 agent 自己的多轮预算到顶——照原样透出，不吞成成功也不吓报）。
-- 反向请求（agent → client）：`session/request_permission` → 上抛 translator → 审批卡；
-  `fs/read_text_file` / `fs/write_text_file` → 原文写"直接执行"（仅 cwd 边界校验）；
-  `terminal/create` → **完整实现会话级终端**（T3 `clientTerminals.ts` 同等能力，478 行参照）：创建托管终端对象
-  （id/命令/cwd/退出状态）、`terminal/output` 流式回传输出（含 exitStatus）、
-  **`terminal/wait_for_exit`** 应答（⚠️ **v3 订正：方法名不是 `terminal/wait_for_terminal_exit`**，见 `rpc.ts:27`——
-  照原拼写会发到一个不存在的方法上，agent 侧表现为永久等待）、`terminal/kill`、`terminal/release`；
-  输出环形缓冲设上限（T3 `MAX_AGENT_TERMINAL_OUTPUT_CHARS` 同款）防内存膨胀；每会话并发终端数设上限。
-  **这关系到功能完整性**：终端类 agent 确实会把命令跑在宿主终端里并回报输出，砍掉它 = 这类 agent 的工具卡只有"启动了"没有结果。
-  🔴 **但"直接执行"这四个字是本文最危险的一句，v3 不擅自改结论、升级为 §10 第 1 条等你拍**。
-  事实依据（12-06 对 T3 核对）：**T3 根本不实现 `fs/write_text_file`**（能力位按宿主是否提供算，
-  给 clientFileSystem 的适配**只开读**），而 `terminal/create` 的硬防线是
-  **必须先有一条 `kind:"execute"` 的 permission 获批**（`clientPolicy.ts:357-367` + `adapter.ts:8652-8670`）。
-  ⇒ 原方案"抄 T3 同等能力"实际**只抄了输出上限、把 T3 关着的两道门开了**：
-  一个能任意写文件 + 任意起终端的 CLI 子进程，其执行能力**高于** work-duo 自有工具面
-  （后者要过 `gate.rs::decide` 两步判据、`allow_sandbox` 开关、L3 禁止记住授权）。
-  建议口径见 §10 第 1 条。
+- 反向请求（agent → client）——**本节按 D1 定案改写（12-07 用户拍板"只开读 + 每次必问"）**：
+  - `session/request_permission` → 上抛 translator → 审批卡（§4.5）；
+  - `fs/read_text_file` → **可实现，但硬限在 session cwd 内**：拒绝 `..` 上跳、绝对路径越界、
+    符号链接逃逸（resolve 后再判前缀，参照 `exec.rs` F009 思路）；每次读记一条诊断留痕；
+  - ❌ `fs/write_text_file` → **宿主不实现，`initialize` 的 `clientCapabilities` 里不广告写能力**。
+    原 v2 写的"直接执行（仅 cwd 边界校验）"**作废**——依据（12-06 对 T3 核对）：
+    **T3 给 clientFileSystem 的适配只开读**，能力位按宿主是否提供算；
+    一个能任意写文件的 CLI 子进程，其能力会**高于** work-duo 自有工具面
+    （后者要过 `gate.rs::decide` 两步判据、`allow_sandbox` 开关、L3 禁记住）。
+    **兜底**：agent 若仍发写请求（未按能力位收敛），一律拒并回 `method not found` 语义 + 诊断，**不许静默成功**。
+  - `terminal/create` → **完整实现会话级终端**（T3 `clientTerminals.ts` 同等能力，478 行参照）：
+    创建托管终端对象（id/命令/cwd/退出状态）、`terminal/output` 流式回传输出（含 exitStatus）、
+    **`terminal/wait_for_exit`** 应答（⚠️ **v3 订正：方法名不是 `terminal/wait_for_terminal_exit`**，见 `rpc.ts:27`——
+    照原拼写会发到一个不存在的方法上，agent 侧表现为永久等待）、`terminal/kill`、`terminal/release`；
+    输出环形缓冲设上限（T3 `MAX_AGENT_TERMINAL_OUTPUT_CHARS` 同款）防内存膨胀；每会话并发终端数设上限。
+    🔒 **闸门（D1 的核心，不是可选项）**：**每次 `terminal/create` 之前必须先有一条获批的
+    `kind:"execute"` permission**（T3 `clientPolicy.ts:357-367` + `adapter.ts:8652-8670` 同款），
+    批准**只覆盖本次 create**，不给后续 create 复用、不写 `host_grant`、不建进程内白名单；
+    未获批直接拒。并发上限/输出上限照抄 T3 的 16/32/64 与 320KB 量级（实施时以其常量为准，别记数）。
+    **这关系到功能完整性**：终端类 agent 确实会把命令跑在宿主终端里并回报输出，砍掉它 = 这类 agent 的
+    工具卡只有"启动了"没有结果——所以是**加闸门**而不是砍功能。
+    ⚠️ **代价已认**（D1 选 (b) 的已知结果）：终端型 agent 一轮可能弹好几张卡。
 - 超时沿用现有双超时思想：握手 30s 硬超时；prompt 期间"无产出静默"超时与用户取消并发（`race_cancel` 同款语义）。
 
 ### 4.3b 协议版本兼容（v1 / v2 双版本）
@@ -374,22 +401,23 @@ ALTER TABLE agent_info ADD COLUMN cli_config TEXT;                             -
 | `agent_message_chunk` | `text_chunk`（`emit_text_chunk(done=false)` 语义经 `agent-event`） | 由 session_runner 统一发送 |
 | `agent_thought_chunk` | `thinking_chunk`（`layer='exec'`） | 节流内建于 translator（80 字/150ms 合并，与现有 runtimeStore 同参数）；T3 语义参照：thought 与 message 是**同一会话流的平行通道**，但 v1 里 thought 积累进 assistant 消息（`runtimeModel.ts:2525` thought chunks 落 assistant text）——翻译时保留为独立思考流，不并入正文 |
 | `tool_call`（id/kind/title/locations/input） | `tool_started`（ToolStep：`callId=id`，`toolName=title`，args=input） | 现有工具卡直接渲染 |
-| `tool_call_update`（status/completed 内容/diff） | `tool_finished`（result=content）+ **完整 diff 渲染管线**：content[] 里 `type:"diff"` 的三种 patch 格式全支持（T3 `acpToolCallDiffPatch` 源码级）——`git_patch`（有 `@@` 头时重组 `diff --git a/… b/…` 头）、`unified`（oldText/newText 经 structuredPatch 生成 hunks，`formatPatch(FILE_HEADERS_ONLY)` 输出）、snippet/omitted（T3 判为 unpreviewable：不渲染预览） | **修一处原文表格缺陷（v2 起此行少一个分隔符，备注列被并进第二列渲染）**。内容接续：diff 变更行数计入现有工具卡的 +N/-M 显示（`agent_run_change` 对 CLI 会话不落库——work-duo 未动文件，计数直接取 diff hunks）；编辑数上限 `ACP_V1_DIFF_MAX_EDITS=1000` 防事件循环卡死。⚠️ **v3 新发现的连锁矛盾**：原文对 snippet/omitted 写的兜底是"改由 **checkpoint**/运行档案承载全文"，但 §1.1 与 §10 第 3 条把 checkpoint 定为**本期不做**——**兜底路径不存在了**。所以 unpreviewable 的文案必须自带退路（明示"该 agent 未回传完整 diff，仅列文件与行数"），否则大 diff 在这条路上会**既没预览也没原文** |
+| `tool_call_update`（status/completed 内容/diff） | `tool_finished`（result=content）+ **完整 diff 渲染管线**：content[] 里 `type:"diff"` 的三种 patch 格式全支持（T3 `acpToolCallDiffPatch` 源码级）——`git_patch`（有 `@@` 头时重组 `diff --git a/… b/…` 头）、`unified`（oldText/newText 经 structuredPatch 生成 hunks，`formatPatch(FILE_HEADERS_ONLY)` 输出）、snippet/omitted（T3 判为 unpreviewable：不渲染预览） | **修一处原文表格缺陷（v2 起此行少一个分隔符，备注列被并进第二列渲染）**。内容接续：diff 变更行数计入现有工具卡的 +N/-M 显示（`agent_run_change` 对 CLI 会话不落库——work-duo 未动文件，计数直接取 diff hunks）；编辑数上限 `ACP_V1_DIFF_MAX_EDITS=1000` 防事件循环卡死。⚠️ **v3 新发现的连锁矛盾**：原文对 snippet/omitted 写的兜底是"改由 **checkpoint**/运行档案承载全文"，但 §1.1 与 **§10-D3（已定案：本期不做 checkpoint）** 把 checkpoint 排除在外——**兜底路径不存在了**。所以 unpreviewable 的文案必须自带退路（明示"该 agent 未回传完整 diff，仅列文件与行数"），否则大 diff 在这条路上会**既没预览也没原文** |
 | `plan`（entries） | `plan_generated` / PlanStep 事件 | 复用计划面板 |
 | `usage_update`（used, size, cost?） | **新增** `agent-event` type `usage_update`（透传原字段名） | 唯一前端增补；轮次表 tokens 置 0，不做 session 累计（CLI 自有计费）；⚠️ **v3 订正：v1 也有 usage_update**（`schema-v1.gen.ts:6586`），原"v1 无此通知 → 用量条隐藏"判据作废；隐藏条件改成**"本次会话没收到 usage_update 通知"** |
 | `available_commands_update` / `session_info_update` / `current_mode_update` | `status` 文本事件 | 会话标题/斜杠命令数等轻提示；`current_mode_update` 仅 v1（v2 已移除会话级 mode） |
-| `session/request_permission`（options） | `EVT_APPROVAL` → 现有审批卡（kind `'other'`，args 含工具名与摘要）；**options 原样透传**（T3 纪律：native option id 不改写，每个请求必须可拒）；`kind:'question'` 型 permission（T3 `extractPermissionQuestion`）映射为现有 choice 卡而不是审批卡 | 决策回传映射 ACP 响应；兜底=拒绝（沿 approval.rs 纪律）；**permission 到达时对应 tool_call 已在前置流里**——把 toolCall 信息并进审批卡（T3 `withTrackedPermissionToolCall`）。🔴 **v3 删除原句"`allow_always` 选中时记入本次 run 会话级白名单，后续同目标同操作直接回 allow"**——它与仓库现行审批模型正面冲突：`commands.rs:1418` 起"本任务内记住"**只对 host 域生效**（写 `host_grant` 独立表），`:1427` 明写 **L3 一律不写 host_grant（仅单次批准或拒绝，禁止记住）**，而 12-04 审批链梳理已经**撤掉两套记住授权只留 host_grant**；再开一条进程内白名单 = 把删掉的东西换个名字装回来，且"同目标同操作"的匹配口径没有任何机检。**是否给 CLI 域开记住、开多大范围，见 §10 第 1 条**，未拍板前按**不记住（每次必问）**施工 |
+| `session/request_permission`（options） | `EVT_APPROVAL` → 现有审批卡（kind `'other'`，args 含工具名与摘要）；**options 原样透传**（T3 纪律：native option id 不改写，每个请求必须可拒）；`kind:'question'` 型 permission（T3 `extractPermissionQuestion`）映射为现有 choice 卡而不是审批卡 | 决策回传映射 ACP 响应；兜底=拒绝（沿 approval.rs 纪律）；**permission 到达时对应 tool_call 已在前置流里**——把 toolCall 信息并进审批卡（T3 `withTrackedPermissionToolCall`）。🔴 **v3 删除原句"`allow_always` 选中时记入本次 run 会话级白名单，后续同目标同操作直接回 allow"**——它与仓库现行审批模型正面冲突：`commands.rs:1418` 起"本任务内记住"**只对 host 域生效**（写 `host_grant` 独立表），`:1427` 明写 **L3 一律不写 host_grant（仅单次批准或拒绝，禁止记住）**，而 12-04 审批链梳理已经**撤掉两套记住授权只留 host_grant**；再开一条进程内白名单 = 把删掉的东西换个名字装回来，且"同目标同操作"的匹配口径没有任何机检。**🔒 D1 已拍板（12-07）并升为正文约束**：① options **仍原样透传**（native option id 不改写，每个请求必须可拒）；② 用户即便点 `allow_always`，**WorkDuo 侧不建白名单、不写 `host_grant`、不做任何持久化**——下一次 `terminal/create` 照样弹卡；③ 审批卡在该选项旁固定显示「此选择只对该 CLI 自身生效，WorkDuo 的宿主动作仍每次询问」，**防止用户误以为点一次就全放行**。见 §2 红线 7、§10 D1。 |
 | `stopReason`（**v3 分版本**，见 §4.3：v1 封闭五态 / v2 开放 string） | end_turn→完成；cancelled→用户取消（去重）；refusal→error；**max_tokens / max_turn_requests→error 但文案注明"agent 内部上限"**；v2 表外串→error 透传原文，**v1 表外值→记诊断事件不当合法态** | cancelled 需与本地取消信号去重；**终态到达后先排空在途 update（2-3s 窗口）再杀进程**——agent 的收尾输出在 stopReason 之后仍会到达（T3 "work outliving a turn"） |
 | transcript（全文回传序列） | `raw_messages_json` = ChatMessage 数组：user 文本→`role:user`；agent_message 聚合→`role:assistant`；tool_call/result→`role:assistant(tool_calls)` + `role:tool` 标准格式 | **保证 context.rs/round_compactor 链路兼容**；无法表达的块（thinking）不入 raw，进 `segments_json` |
 
 **runMode 与 gate.rs 的映射决策**：CLI 智能体**不消费** `runMode`（UI 对 CLI 条目隐藏该开关）。理由：权限模型两套语义（work-duo 判"动作档位"，CLI 判"自身 mode"），硬映射会语义错配。CLI 内部权限 = CLI 自己的 mode（用户在向导④选定默认 mode，经 `session/set_config_option` 生效）+ 宿主审批卡（request_permission）。`gate.rs` 零改动。
 
-> ⚠️ **v3 给这段加一条限定，别把它读成"CLI 侧不需要门禁"**：`gate.rs` 零改动的前提是
-> **CLI 子进程做的事情不经过 work-duo 工具面**。但 §4.3 让宿主**代 agent 执行** `fs/write_text_file`
-> 与 `terminal/create` ——这两件事一旦执行，就是 **work-duo 亲自动的手**（文件写在你的盘上、命令跑在你的账号里），
-> 却绕开了 `decide(mode, effect, tool)` 的两步判据、`allow_sandbox` 开关和 L3 禁记住规则。
-> 换句话说：**"不消费 runMode" 与 "宿主代为执行" 合起来，等于给 CLI 会话造了一条无档位的旁路**。
-> 这是 §10 第 1 条要解决的真问题，不是文档措辞问题。
+> ✅ **D1 已拍板（12-07），这条旁路已闭合**。原先的矛盾是：本段写"CLI 不消费 runMode、`gate.rs` 零改动"，
+> 而 §4.3 又让宿主**代 agent 执行** `fs/write_text_file` 与 `terminal/create`——那两件事一旦执行就是
+> **work-duo 亲自动的手**（文件写在你的盘上、命令跑在你的账号里），却绕开了 `decide(mode, effect, tool)`
+> 的两步判据、`allow_sandbox` 开关和 L3 禁记住规则。定案后的口径：
+> **fs 写不实现（能力位都不广告）+ terminal 每次必问且不记住 ⇒ 宿主代执行面里不存在"可放行的写动作"，
+> 所以 `gate.rs` 保持零改动是真话了**。`gate.rs` 零改动的前提请连带读 §2 红线 7——
+> **它依赖 D1，不是独立成立的结论**；将来若有人把 fs 写或"记住批准"加回来，这条前提立刻失效。
 
 ### 4.6 `session_runner.rs` 与旁路接入
 
@@ -424,19 +452,17 @@ cli_entry_duplicate         → 复制现有条目为新条目（替代原"从�
 
 对话复用既有 `run_agent_task`（config_loader 分流）；审批复用 `submit_approval_decision`；停止复用既有取消通道（translator 收尾时补发 `session/cancel`）。
 
-> 🔴 **v3 补一节缺失的面：MCP 控制面（原方案完全没写）**。本产品的既定立场是"MCP 就是对外控制面"
-> （现注册 **89 个工具**，其中 `agent_*` 43 个，含 `agent_ui_create/update/delete/list`、`agent_run_task`、
-> `agent_submit_approval`），而本方案只加了 7 个 Tauri 命令。后果是**UI 与 MCP 两侧不对称**：
-> 外部 Agent 能用 `agent_ui_create` 建"构建型"智能体，却**建不出、也看不见"接入型"智能体**
-> （`runtime_kind`/`cli_config` 无 MCP 入口，`agent_list` 回显里没有该字段，外部也就不知道该不该跑它）。
-> 至少要落三件（具体取舍见 §10 第 2 条）：
-> ① `agent_ui_*` 的 schema 支持 `runtimeKind` + `cliConfig` 读写；
-> ② `agent_list`/`agent_get` 回显 `runtimeKind` 与握手状态；
-> ③ 新增 `cli_*` 对应的 MCP 工具（探测/握手/条目复制），并**重跑 `mcp-contract-check.mjs --dump` 刷新基线**
-> ——改工具面属于契约变更，不刷基线就是让下一次机检假红/假绿。
-> 另有一条必须写进文档的**防环声明**：WorkDuo 经 ACP 拉起外部 CLI，而同一批外部 CLI 又常经 MCP 反向指挥 WorkDuo
-> （本项目自己的自测链路就是这么用的）——**方案要显式禁止"被 CLI 反向接入后再次 spawn CLI"的递归**
-> （一条 run 只允许一层 CLI 子进程，第二层请求直接拒），否则一次审批可以链式放大。
+> ✅ **D2 已拍板（12-07，取"做最小面"）——本期落这三件**：
+> ① `agent_ui_create/update/get` 的 schema 支持 `runtimeKind` + `cliConfig` 读写（**外部建得出、改得了**）；
+> ② `agent_list`/`agent_get` 回显 `runtimeKind` 与 `lastHandshake` 摘要（**外部看得见是哪种引擎、握没握手**）；
+> ③ 改完**必须重跑 `mcp-contract-check.mjs --dump` 刷新基线**——工具 schema 变更属契约变更，
+>    不刷基线就是让下一次机检假红/假绿（现基线 89 工具，跑它要先 `cd .workspace/.sys_tool/workduo-mcp/scripts/`）。
+> **明确留后批（不进本期）**：新增 `cli_*` 对应的 MCP 工具（探测/握手/条目复制）——它要单独定权限与审批语义，
+> 塞进本期会把 S 阶段拖长。后批开工时另立批次号；**本期把"外部暂不能建条目、只能选已建条目"写进已知限制**，
+> 不许让 `agent_ui_create` 对 `runtimeKind='cli'` 静默失败。
+> 🔒 **防环（已升为 §2 红线 8）**：WorkDuo 经 ACP 拉起外部 CLI，而同一批外部 CLI 又常经 MCP 反向指挥 WorkDuo
+> （本项目自测链路就是这么用的）——**一条 run 只允许一层 CLI 子进程，第二层请求直接拒并记诊断**，
+> 否则一次审批可以被链式放大。
 
 ---
 
@@ -506,6 +532,10 @@ cli_entry_duplicate         → 复制现有条目为新条目（替代原"从�
 **S1 协议与进程层（测试先行，纯 Rust，无前端）**
 1. `agent/cli/` 目录骨架 + `process.rs`（双管道/分帧/杀树/取消）+ `acp.rs`（报文层/反向请求上抛）。
 2. **fake ACP agent fixture**（`src-tauri/tests/fixtures/fake_acp_agent.mjs`：node 脚本模拟 agent——initialize 应答、流式 update、tool_call、request_permission、usage_update、stopReason 全覆盖）驱动集成测试：握手/流式/权限 allow-deny/取消/崩溃恢复。
+   **S1 就要把 D1 闸门做成断言**（越早在协议层锁住，越不容易在 S2/S5 被"功能跑通"冲掉）：
+   ① 我方 `initialize` 发出的 `clientCapabilities` **不含 fs 写**；② fixture 硬发 `fs/write_text_file` → 被拒且
+   不静默成功；③ fixture 发 `terminal/create` **不带已获批 permission** → 被拒；④ fs 读越出 session cwd（`..` 与
+   绝对路径两种）→ 被拒。
 3. 验收（**v3 改**）：`cargo test acp` 全绿 + **真实握手对象从 `npx -y @zed-industries/claude-agent-acp` 换成
    本机唯一实测可握手的 `qoderclicn --acp`**（12-07 实测本机 PATH 无 claude/codex/其余 8 项，
    原验收条款在这台机器上执行不了）；**且 fake fixture 必须同时覆盖 v1 与 v2 两种应答形状**
@@ -529,9 +559,14 @@ cli_entry_duplicate         → 复制现有条目为新条目（替代原"从�
 3. **S3 必须先于 S4**（原方案允许 S3 与 S2 并行）：向导①②③的每一个控件都要吃握手回显，
    握手没落地就开前端，等于对着假数据调 UI。
 
-**S4 前端接入面**
-1. 列表页双按钮 + 徽标；`cli-wizard.tsx` 五步向导；编辑路由分支；mapper/types。
-2. 验收：从「接入智能体」到列表出现 CLI 智能体全程可用；构建向导对 CLI 条目不可达。
+**S4 前端接入面 + MCP 最小面（D2 已拍板，并入本阶段）**
+1. 列表页双按钮 + 徽标；`cli-wizard.tsx` 五步向导；编辑路由分支；mapper/types；
+   **另加 D2 三件**：`agent_ui_create/update/get` 的 schema 吃 `runtimeKind`+`cliConfig`、
+   `agent_list`/`agent_get` 回显 `runtimeKind` 与 `lastHandshake`、重跑 `mcp-contract-check.mjs --dump` 刷基线。
+2. 验收：从「接入智能体」到列表出现 CLI 智能体全程可用；构建向导对 CLI 条目不可达；
+   **外部经 MCP 用 `agent_ui_create` 建一个 `runtimeKind='cli'` 的智能体能成功**（这是 D2 的判据，
+   建成不了就是 schema 没吃到字段，别用 UI 建好再拿 MCP 读一遍冒充通过），
+   且 `agent_ui_create` 对 cli 条目**不静默失败**（做不到的路径要显式报错，如"条目须先在 UI 建好"）。
 
 **S5 对话融合收尾**
 1. `usage_update` 事件 + store + 用量条渲染；`status` 轻提示；崩溃/断流错误文案。
@@ -546,7 +581,8 @@ cli_entry_duplicate         → 复制现有条目为新条目（替代原"从�
 ### 7.1 集成测试（fake agent fixture 驱动，S1 建、S2/S5 持续用）
 
 覆盖场景：initialize 握手与 authMethods、authenticate 流、session/new 与 configOptions、流式 text/thought 增量、
-tool_call 全生命周期、request_permission allow/deny/always（**always 在未拍板前按"不记住"断言**，见 §10 第 1 条）、
+tool_call 全生命周期、request_permission allow/deny/always（**按 D1 定案断言：选 always 之后下一次 create 仍出卡，
+且数据库里 `host_grant` 无新增行**）、
 usage_update、**stopReason 按 v1 五态 / v2 开放串分别断言**（⚠️ 原写"三态"，与 §4.3 的枚举自相矛盾）、
 session/cancel、进程崩溃后错误路径、fs 请求越界拒绝、**探测会话收尾 close→delete**（v3 补：没有 delete 断言，
 "探测会话用完即删"就是句空话）。**fixture 必须能按参数切换 v1/v2 两种应答**，否则 §4.3b 分支无覆盖。
@@ -586,8 +622,11 @@ session/cancel、进程崩溃后错误路径、fs 请求越界拒绝、**探测�
   v1 走 session/load、全无走摘要首帧），**不许只验一条就勾过**
 - [ ] 停止后无残留进程（任务管理器核对 CLI 子进程树；孙进程重点）
 - [ ] diff 渲染：agent 回报 git_patch / unified / snippet 三种格式各自显示正确；>1000 编辑的大 diff 不卡界面（显示为 unpreviewable 提示）
-- [ ] terminal/create：终端型 agent 的命令在 work-duo 内可见输出与退出状态；kill 后终端对象清理；
-  **以及 §10 第 1 条拍定的那道审批闸门确实拦得住**（未拍板前按"每次必问"验）
+- [ ] terminal/create：**未获批时直接被拒**（D1 闸门，断言方式是 fake fixture 发 create 但不给 permission）；
+      获批后命令在 work-duo 内可见输出与退出状态；kill 后终端对象清理；
+      **连发两次 create 必须弹两次卡**（验"批准只覆盖本次"，一次放行不应复用）
+- [ ] **fs 能力位（D1）**：`initialize` 应答里**不含 fs 写**；fixture 硬发 `fs/write_text_file` 时被拒且**不静默成功**；
+      `fs/read_text_file` 读 cwd 外路径被拒（`..` 上跳与绝对路径越界各试一次）
 - [ ] 回归：LLM 智能体对话/工具任务/取消/usage 环全不受影响
       （⚠️ 原列"小分队"已无对象——T8/B04 把 squad 整个删了，`updater.sql:887` v52 掉表）
 - [ ] **MCP 面（v3 新增）**：外部 agent 经 `agent_ui_create` 能建出 CLI 智能体、`agent_list` 能回显
@@ -610,9 +649,9 @@ session/cancel、进程崩溃后错误路径、fs 请求越界拒绝、**探测�
 | v1/v2 版本漂移（method 名与 usage/stopReason 差异） | §4.3b 订正后的差异表 + `lastHandshake.protocolVersion` 分支 | 未知版本按 v1 解析 + 未知字段透传不崩。⚠️ **撤回原句"向导按版本隐藏失效控件"**——§5.2④ 已订正为**按 configOptions 广告内容渲染**，按版本一刀切会误杀 v2 的 mode 下拉 |
 | Early Stop（prompt 注册前取消被吞） | 取消 gate 在首条 update/应答到达（§7.2） | 超时（握手 30s 同款硬超时）后强制杀树 |
 | stopReason 后输出截断（work outliving a turn） | 终态排空在途 update 2-3s 再杀树（§4.5） | 排空窗口内未到齐的 update 丢弃并记诊断 |
-| 🔴 **宿主代执行的越权面**（v3 新增，最重一条）：`fs/write_text_file` + `terminal/create` 让 agent 借 work-duo 的手写盘/跑命令，绕开 gate/档位/allow_sandbox | **等 §10 第 1 条拍板**；未拍板前按"每次必问 + 不记住 + 写死 cwd 根 + 全程留痕"施工 | 分发点回退到只读 fs（`fs/read_text_file`），terminal 暂不实现 |
+| ~~🔴 宿主代执行的越权面~~ **已按 D1 定案关闭（12-07）** | `clientCapabilities` 不广告 fs 写 + fs 读写死 cwd 根并留痕 + terminal 每次必问不记住（§2 红线 7、§4.3） | 残余风险只在"CLI 自己内部怎么执行"——那是 CLI 的 mode 与其自身审批的事，work-duo 不代做（§2 红线 3） |
 | **不切身份带来的账号混淆**（v3 新增，红线 6 的代价） | 列表卡、向导③、审批卡三处都显示运行账号；`cli_auth_status` 返回值带 `whoami` | 多人/多身份走多实例部署，本方案不承诺单实例隔离 |
-| **MCP 面与 UI 面不对称**（v3 新增） | §4.7 注记的三件事 + 刷契约基线 | 若本期不做 MCP 面，**必须在 §10 记为已知限制**，别让外部 agent 静默建不出 CLI 智能体 |
+| **MCP 面与 UI 面不对称** | **已按 D2 定案（12-07）**：本期做最小面三件（`agent_ui_*` schema 吃 `runtimeKind`/`cliConfig`、`agent_list`/`agent_get` 回显、刷契约基线） | `cli_*` 的 MCP 工具留后批另立号，**已知限制要写界面/文档**：外部暂不能新建条目，只能选已建条目——不许 `agent_ui_create` 对 `runtimeKind='cli'` 静默失败 |
 
 ---
 
@@ -635,19 +674,24 @@ API 直连 B14 会改 `modelTest.ts` / `ModelFormModal.tsx` / 向量表，本方
 
 ---
 
-## 10. 待用户拍板（三条设计问题 + 各自默认值）
+## 10. 定案记录（D1 / D2 / D3，12-07 已拍板，结论已写进正文）
 
-> 未拍板前施工一律按"默认处置"列执行，**不许施工者自选**。三条都会改代码结构，不是措辞问题。
+> **12-07 用户拍板："§10 三条都按默认拍板"** ⇒ 本节由"待拍板"**降级为定案记录**：结论列已生效并写进正文
+> （落点见每行末列），放弃的选项与代价留在这里，**是为了防止下一棒把被拒的方案当遗漏补回来**。
 
-| # | 问题 | 选项与代价 | **未拍板时的默认** |
-|---|---|---|---|
-| **1** 🔴 | **宿主代执行（`fs/write_text_file` + `terminal/create`）走不走 work-duo 现有审批模型？** | **(a) 接进 gate/host_grant 同源**：把 fs 写与 terminal 当作两类 ToolEffect 过 `decide()`，L3 禁记住——最一致，代价是要给 `gate.rs` 加"cli 域"输入，原"gate.rs 零改动"作废；**(b) 只开读 + 每次必问**：`fs/write_text_file` 一律拒（T3 就是这么做的），terminal 每次单独批准、不记住——改动最小、最安全，代价是终端型 agent 一轮要弹好几张卡；**(c) 照 v2 原样**（写直接执行 + allow_always 进程内白名单）——体验最顺，代价是凭空多一条**没有机检、没有档位、匹配口径未定义**的授权旁路，且与"12-04 撤两套记住授权只留 host_grant"的既有裁决打架 | **(b)** |
-| **2** | **MCP 控制面本期做不做？**（§4.7 注记的三件事 + 防环声明） | **做**：外部 agent 能建/列/跑 CLI 智能体，符合"MCP 就是产品本身"的立场，代价是 +3~5 个工具与一次契约基线刷新；**不做**：S 阶段少一周，但**UI 能建、MCP 建不出**这种反向状态缺失要写进已知限制 | **做最小面**：`agent_ui_*` schema 支持 `runtimeKind`/`cliConfig` + `agent_list` 回显；新增 `cli_*` MCP 工具留后批 |
-| **3** | **不做 checkpoint 的代价认不认？** | v3 已确认这**不是 T3 同款**而是自设范围（T3 开着 `appCanCheckpointFilesystem`）。**认**：CLI 会话的文件改动无快照、不能一键回滚，与构建侧智能体行为不一致；**不认**：复用现有 checkpoint 机制给 CLI run 也打快照，代价是 checkpoint 的写入观测点要覆盖"agent 自己写的文件"（现在只覆盖 work-duo 工具面），这是另一份方案的工作量 | **认**（本期不做），并在 §1.1 明写这是自设范围 |
+| # | 问题 | **定案（生效）** | 放弃的选项与为什么 | 已写进正文的落点 |
+|---|---|---|---|---|
+| **D1** 🔒 | 宿主代执行（`fs/write_text_file` + `terminal/create`）走不走 work-duo 现有审批模型？ | **只开读 + 每次必问**：`clientCapabilities` 不广告 fs 写（协议层就不存在）；fs 读硬限 session cwd 内并留痕；`terminal/create` **每次**都必须先有一条获批的 `kind:"execute"` permission，批准只覆盖本次 create，**不写 host_grant、不建白名单**。已认代价：终端型 agent 一轮弹多张卡 | **(a) 接进 gate/host_grant 同源**——最一致，但要给 `gate.rs` 加"cli 域"输入、把"零改动"推翻，工作量与回归面都超出本期；**(c) 照 v2 原样**（写直接执行 + `allow_always` 进程内白名单）——**被拒的原因不是体验，是它和 12-04 撤两套记住授权只留 host_grant 的既有裁决打架**，且"同目标同操作"没有任何机检口径 | §1.1（不做宿主侧写入）· §2 红线 7 · §4.3 反向请求全条 · §4.5 permission 行③点 + runMode 段 · §8 风险表 |
+| **D2** | MCP 控制面本期做不做？ | **做最小面**：① `agent_ui_create/update/get` 的 schema 支持 `runtimeKind`+`cliConfig`；② `agent_list`/`agent_get` 回显 `runtimeKind` 与 `lastHandshake`；③ **重跑 `mcp-contract-check.mjs --dump` 刷基线**。`cli_*` 的 MCP 工具**留后批另立号**，本期把"外部暂不能建条目"写进已知限制 | **全做**——`cli_*` 工具要单独定权限与审批语义，塞进来拖长 S 阶段；**全不做**——会造成"UI 能建、MCP 建不出"的反向状态缺失，与你"MCP 就是产品本身"的立场冲突 | §4.7 注记三件 + 防环升 §2 红线 8 · §6 S4 验收 · §7.4 清单 |
+| **D3** | 不做 checkpoint 的代价认不认？ | **认，本期不做**；并在 §1.1 明写这是**自设范围**（不是 T3 同款），运行档案页对 CLI 会话标注"无快照" | **补做 checkpoint**——要给 checkpoint 的写入观测点覆盖"agent 自己写的文件"（现只覆盖 work-duo 工具面），那是另一份方案的工作量 | §1.1 排除项 · §10 本行 · 连锁项见下 |
 
-另外三条 12-06 就挂过、至今仍未拍的范围项一并保留：**MCP-over-ACP 桥**（把 work-duo 的 MCP 工具反向暴露给
+> **D1 + D3 的一条连锁（施工必须处理，别漏）**：v2 对 unpreviewable 大 diff 写的兜底是
+> "改由 **checkpoint**/运行档案承载全文"。D3 决定不做 checkpoint、D1 又否掉了宿主代写文件，
+> **这条兜底路径两头都断了**——所以 §4.5 已要求 unpreviewable 文案自带退路（"该 agent 未回传完整 diff，仅列文件与行数"）。
+
+另外三条 12-06 就挂过、**至今仍未拍**的范围项一并保留：**MCP-over-ACP 桥**（把 work-duo 的 MCP 工具反向暴露给
 ACP agent）、**图片附件映射**（`promptCapabilities.image`）、**斜杠命令补全**（`available_commands_update`
-目前只映射成 status 轻提示）。
+目前只映射成 status 轻提示）。这三条不阻塞开工，但**动手前先问一句再做**，别当默认能力实现。
 
 ---
 
