@@ -14,6 +14,11 @@
 //   node mcp-contract-check.mjs --dump       # 刷新 baseline/tools-schema.json
 //   node mcp-contract-check.mjs --json       # 机器可读结论（供发布门禁消费）
 // 退出码：0 = 无违例；1 = 有违例；2 = 仅 WARN；3 = 环境/前置错误
+//
+// ⚠️ 路径纪律（12-07 B13 固化）：本脚本只存在于 `.workspace/.sys_tool/workduo-mcp/scripts/`，
+// 可从**任意 cwd** 以完整路径运行（ESM 相对导入基于模块位置，不依赖 cwd）。
+// 台账旧记法 `node scripts/mcp-contract-check.mjs` 是不存在的路径，报 MODULE_NOT_FOUND
+// 时先核对路径是否写错，不要去"修 cwd"。
 import fs from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
