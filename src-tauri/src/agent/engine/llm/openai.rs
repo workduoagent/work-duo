@@ -299,8 +299,36 @@ pub(super) fn parse_response_message(data: &Value) -> Result<Value, String> {
 // ───────────────────────── 单测（随迁自原 llm.rs tests，§4.2 验收口径）─────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// §7.1 单一事实源的读取口（B14 步 6 起真接线，此前两侧各抄一份字面量）。
+    ///
+    /// 路径写法照方案给的：`CARGO_MANIFEST_DIR` = `src-tauri/`，回一级进 `src/assets/test/`。
+    /// `pub(super)` 是为了让同级的 `anthropic.rs` 测试模块也走这**同一个**读点，
+    /// 不复制一份 `fs::read_to_string`——复制的那份会先烂。
+    /// 函数本身要 `pub`（不是 `pub(super)`）：`pub(super)` 只到 `openai`，同级模块够不着。
+    pub fn endpoint_vectors(protocol: &str) -> Vec<(String, String)> {
+        const FILE: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../src/assets/test/endpoint-vectors.json"
+        );
+        let raw = std::fs::read_to_string(FILE)
+            .unwrap_or_else(|e| panic!("读不到 §7.1 端点向量表 {FILE}：{e}"));
+        let parsed: serde_json::Value =
+            serde_json::from_str(&raw).expect("endpoint-vectors.json 不是合法 JSON");
+        let arr = parsed
+            .get(protocol)
+            .and_then(|v| v.as_array())
+            .unwrap_or_else(|| panic!("endpoint-vectors.json 缺 {protocol} 数组"));
+        arr.iter()
+            .map(|e| {
+                let input = e["in"].as_str().expect("向量条目缺 in").to_string();
+                let out = e["out"].as_str().expect("向量条目缺 out").to_string();
+                (input, out)
+            })
+            .collect()
+    }
 
     /// M2-5：参数副本必须按线协议名投递。入参取自真库里角色 llm_config 的实际形状
     /// （camelCase 九个键）。修前这条挂在 max_tokens 上——旧实现发出去的是 maxTokens，网关不认。
@@ -339,18 +367,21 @@ mod tests {
         assert_eq!(body["stop"], serde_json::json!(["END", "STOP"]));
     }
 
-    /// 端点规整向量表（§7.1，OpenAI 侧）。Anthropic 版（B08）须对
-    /// `src/assets/test/endpoint-vectors.json` 断言同一批输入。
+    /// §7.1 端点规整向量表（OpenAI 侧）——断言对象是 `src/assets/test/endpoint-vectors.json`
+    /// 这个文件本身。另两个读点：本文件往下的 anthropic 侧同名测试（在 `anthropic.rs`）
+    /// 与 vitest 的 `src/utils/modelTest.test.ts`（TS 侧 `resolveEndpoint`）。
+    /// 改表 → 三处一起红，这才叫防漂移；抄两份字面量 + 一句注释只防得住眼睛。
     #[test]
     fn normalize_endpoint_vectors() {
-        assert_eq!(normalize_endpoint("https://gw.example.com"), "https://gw.example.com/chat/completions");
-        assert_eq!(normalize_endpoint("https://gw.example.com/"), "https://gw.example.com/chat/completions");
-        assert_eq!(normalize_endpoint("https://gw.example.com/v1"), "https://gw.example.com/v1/chat/completions");
-        assert_eq!(normalize_endpoint("https://gw.example.com/v1/"), "https://gw.example.com/v1/chat/completions");
-        assert_eq!(
-            normalize_endpoint("https://gw.example.com/v1/chat/completions"),
-            "https://gw.example.com/v1/chat/completions"
+        let vectors = endpoint_vectors("openai");
+        assert!(
+            vectors.len() >= 10,
+            "向量表 openai 侧应 ≥10 条（§7.1），实读 {} 条",
+            vectors.len()
         );
+        for (input, expected) in &vectors {
+            assert_eq!(&normalize_endpoint(input), expected, "openai 端点规整不符：{input}");
+        }
     }
 
     /// T4-b：缓存键必须是 agent 粒度，且**不能**含 session/workspace。

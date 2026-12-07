@@ -467,24 +467,21 @@ mod tests {
         c
     }
 
-    /// §7.1 端点向量（与 openai::normalize_endpoint 共用同一批输入形状）。
+    /// §7.1 端点向量（Anthropic 侧）——断言对象是 `src/assets/test/endpoint-vectors.json`。
+    /// 读点走 `openai::tests::endpoint_vectors`（同一个函数、同一个文件，不复制第二份 fs 读取），
+    /// TS 侧的对应读点在 `src/utils/modelTest.test.ts`。三处任一改动不匹配即红。
     #[test]
     fn anthropic_endpoint_vectors() {
-        assert_eq!(normalize_endpoint("https://api.anthropic.com"), "https://api.anthropic.com/v1/messages");
-        assert_eq!(normalize_endpoint("https://api.anthropic.com/"), "https://api.anthropic.com/v1/messages");
-        assert_eq!(normalize_endpoint("https://api.anthropic.com/v1"), "https://api.anthropic.com/v1/messages");
-        assert_eq!(
-            normalize_endpoint("https://api.anthropic.com/v1/messages"),
-            "https://api.anthropic.com/v1/messages"
+        use super::super::openai::tests::endpoint_vectors;
+        let vectors = endpoint_vectors("anthropic");
+        assert!(
+            vectors.len() >= 10,
+            "向量表 anthropic 侧应 ≥10 条（§7.1），实读 {} 条",
+            vectors.len()
         );
-        assert_eq!(
-            normalize_endpoint("https://api.deepseek.com/anthropic"),
-            "https://api.deepseek.com/anthropic/v1/messages"
-        );
-        assert_eq!(
-            normalize_endpoint("https://api.deepseek.com/anthropic/v1"),
-            "https://api.deepseek.com/anthropic/v1/messages"
-        );
+        for (input, expected) in &vectors {
+            assert_eq!(&normalize_endpoint(input), expected, "anthropic 端点规整不符：{input}");
+        }
     }
 
     /// §7.1 ①：system 提取合并（多条按序 \n\n 合并、空则不发该字段）。
