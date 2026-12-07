@@ -13,10 +13,16 @@
  *     onChange={(key, v) => setParam(key, v)}
  *     className="xxx__param-grid"
  *     fullWidthClassName="xxx__span-2"
+ *     protocol="anthropic"        // 有协议语义的分类才传（§5.4 置灰判据）
+ *     thinkingEnabled={false}     // 开深度推理时温度类字段保持默认
  *   />
+ *
+ * 置灰判据不在本组件里写协议分支，统一走 paramFields.ts::paramDisabledReason（数据驱动，
+ * 两处消费方共用同一个判定函数）。
  */
 import { Field, FieldLabel, Input, InputNumber, Select, Slider, Switch } from '@/components/ui'
-import { getParamFields } from './paramFields'
+import { getParamFields, paramDisabledReason } from './paramFields'
+import type { ApiProtocol } from '@/core/file/model-file'
 import './ParamFieldsForm.scss'
 
 export interface ParamFieldsFormProps {
@@ -30,6 +36,13 @@ export interface ParamFieldsFormProps {
   className?: string
   /** 跨整行字段（textarea）附加类名 */
   fullWidthClassName?: string
+  /**
+   * 该模型走的接口协议（方案 §5.4）。不传 = 该分类没有协议语义（向量/重排/语音等），
+   * 此时不做任何协议置灰。
+   */
+  protocol?: ApiProtocol
+  /** 深度推理（thinking / reasoning）是否开启——开启后温度类字段必须保持默认。 */
+  thinkingEnabled?: boolean
 }
 
 function cx(...parts: Array<string | undefined | false>): string {
@@ -42,6 +55,8 @@ export function ParamFieldsForm({
   onChange,
   className,
   fullWidthClassName,
+  protocol,
+  thinkingEnabled,
 }: ParamFieldsFormProps) {
   const fields = getParamFields(category)
   if (fields.length === 0) return null
@@ -50,16 +65,12 @@ export function ParamFieldsForm({
     <div className={cx('param-fields', className)}>
       {fields.map((def) => {
         const value = values[def.key]
-        return (
-          <Field
-            key={def.key}
-            className={def.control === 'textarea' ? fullWidthClassName : undefined}
-          >
-            <FieldLabel>
-              {def.label}
-              {def.hint && <span className="param-fields__hint">（{def.hint}）</span>}
-            </FieldLabel>
+        const reason = paramDisabledReason(def, protocol, thinkingEnabled)
+        const label = (protocol && def.labelFor?.[protocol]) || def.label
+        const hint = (protocol && def.hintFor?.[protocol]) || def.hint
 
+        const control = (
+          <>
             {def.control === 'slider' && typeof value === 'number' && (
               <div className="param-fields__slider">
                 <Slider
@@ -67,6 +78,7 @@ export function ParamFieldsForm({
                   min={def.min}
                   max={def.max}
                   step={def.step ?? 0.01}
+                  disabled={!!reason}
                   onChange={(v) => onChange(def.key, v)}
                 />
                 <span className="param-fields__slider-value">{value}</span>
@@ -80,13 +92,14 @@ export function ParamFieldsForm({
                 min={def.min}
                 max={def.max}
                 step={def.step ?? 1}
+                disabled={!!reason}
                 onChange={(v) => onChange(def.key, v ?? 0)}
               />
             )}
 
             {def.control === 'switch' && (
               <div className="param-fields__control-wrapper">
-                <Switch checked={value === true} onChange={(v) => onChange(def.key, v)} />
+                <Switch checked={value === true} disabled={!!reason} onChange={(v) => onChange(def.key, v)} />
               </div>
             )}
 
@@ -94,6 +107,7 @@ export function ParamFieldsForm({
               <Select
                 value={value as string}
                 options={def.options as never}
+                disabled={!!reason}
                 onChange={(v) => onChange(def.key, v)}
               />
             )}
@@ -104,6 +118,7 @@ export function ParamFieldsForm({
                 value={(value as string[]) ?? []}
                 options={def.options as never}
                 placeholder="选择支持的输入模态"
+                disabled={!!reason}
                 onChange={(v) => onChange(def.key, v)}
               />
             )}
@@ -113,6 +128,7 @@ export function ParamFieldsForm({
                 value={(value as string) ?? ''}
                 placeholder={def.hint}
                 autoComplete="off"
+                disabled={!!reason}
                 onChange={(e) => onChange(def.key, e.target.value)}
               />
             )}
@@ -122,8 +138,30 @@ export function ParamFieldsForm({
                 rows={2}
                 value={(value as string) ?? ''}
                 autoComplete="off"
+                disabled={!!reason}
                 onChange={(e) => onChange(def.key, e.target.value)}
               />
+            )}
+          </>
+        )
+
+        return (
+          <Field
+            key={def.key}
+            className={def.control === 'textarea' ? fullWidthClassName : undefined}
+          >
+            <FieldLabel>
+              {label}
+              {hint && <span className="param-fields__hint">（{hint}）</span>}
+            </FieldLabel>
+            {reason ? (
+              <div className="param-fields__with-note">
+                {control}
+                {/* 置灰必须点名原因，否则用户以为是控件坏了（§5.4 右侧文案） */}
+                <span className="param-fields__note">{reason}</span>
+              </div>
+            ) : (
+              control
             )}
           </Field>
         )

@@ -164,6 +164,24 @@ export function isChatCategory(category: string): boolean {
   return (CHAT_CATEGORIES as readonly string[]).includes(category)
 }
 
+/**
+ * 这条模型记录**实际生效**的接口协议（方案 §5.2 规则 1/3 的落点）。
+ *
+ * 为什么需要一个函数而不是各处自己写条件：`api_protocol` 列对非对话分类无语义，
+ * 讯飞分支走签名 WebSocket 同样无语义。表单里用户完全可以"先选 Anthropic、再把分类改成向量"，
+ * 那时屏面上还留着 anthropic 这个值——不在保存口归一，库里就存进一条
+ * `category=embedding + api_protocol=anthropic` 的脏行，将来谁读到都没有正确行为可言。
+ * 探测、保存、回显三处都从这里取值，避免同一判断写三遍写歪。
+ */
+export function normalizeApiProtocol(part: {
+  category: string
+  provider?: string
+  apiProtocol?: ApiProtocol
+}): ApiProtocol {
+  if (part.provider === 'iflytek' || !isChatCategory(part.category)) return 'openai'
+  return part.apiProtocol ?? 'openai'
+}
+
 export const PROVIDER_OPTIONS: ReadonlyArray<{
   value: ModelProvider
   label: string

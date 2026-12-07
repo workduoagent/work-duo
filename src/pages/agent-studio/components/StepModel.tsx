@@ -13,7 +13,7 @@ import type { ReactNode } from 'react'
 import { Cpu, Ear, Mic, RotateCcw } from 'lucide-react'
 import { Button, Card, Field, FieldLabel, Select } from '@/components/ui'
 import { ParamFieldsForm } from '@/components/model/ParamFieldsForm'
-import type { ModelConfig } from '@/core/file/model-file'
+import { isChatCategory, type ModelConfig } from '@/core/file/model-file'
 import type { AgentDraft } from '../draft'
 
 export interface StepModelProps {
@@ -194,6 +194,8 @@ export function StepModel({ draft, patch, models, errors, clearError }: StepMode
                   onChange={(key, v) => setParam(slot.key, key, v)}
                   className="agent-wizard__param-grid"
                   fullWidthClassName="agent-wizard__span-2"
+                  protocol={slot.key === 'llm' && isChatCategory(model.category) ? (model.apiProtocol ?? 'openai') : undefined}
+                  thinkingEnabled={(config as Record<string, unknown> | undefined)?.reasoning === true}
                 />
               </Card>
             )}

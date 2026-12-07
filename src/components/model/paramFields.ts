@@ -8,6 +8,8 @@
  * 注：本文件原位于 src/pages/model-settings/components/paramFields.ts，
  * 因智能体向导需要复用而上移到公共目录（旧文件 agent 无法删除，需用户在 IDE 中手动删除）。
  */
+import type { ApiProtocol } from '@/core/file/model-file'
+
 export type ParamControl =
   | 'number'
   | 'slider'
@@ -27,6 +29,46 @@ export interface ParamFieldDef {
   max?: number
   step?: number
   options?: ReadonlyArray<{ label: string; value: string }>
+  /**
+   * 该协议下**服务端不收这个参数**（方案 §5.4）。命中即置灰 + 右侧点名原因，
+   * 别再重演 M2-5 那次"向导里给角色调的温度等于没调"。
+   */
+  unsupportedProtocols?: ApiProtocol[]
+  /**
+   * 开了深度推理就必须保持默认（方案 §5.4 / §4.3D：**Anthropic** 带 thinking 时
+   * temperature / top_p / top_k 不得改，官方端点会 400）。命中即置灰 + 说明。
+   *
+   * 只对 Anthropic 生效是刻意的：OpenAI 兼容侧的 `reasoning` 是另一回事（DeepSeek R1 那类），
+   * 引擎照样把 temperature 发出去。若在 openai 下也置灰，就是"设了等于没设"的反向版本——
+   * 对一个真的生效的参数说它不生效，同样是骗人。
+   */
+  disabledWithThinking?: boolean
+  /** 协议特化标签（如 reasoning 在 Anthropic 侧就叫 thinking）。 */
+  labelFor?: Partial<Record<ApiProtocol, string>>
+  /** 协议特化提示（如 Anthropic thinking 的"带工具轮不启用"硬约束）。 */
+  hintFor?: Partial<Record<ApiProtocol, string>>
+}
+
+/**
+ * 一个字段在当前协议 / 深度推理状态下是否置灰，以及给用户看的那句原因。
+ *
+ * 判定只在这一处（数据驱动，不在表单组件里加 `if (protocol==='anthropic')` 分支）：
+ * 模型表单与智能体向导共用同一个函数，两处不会读出不一致的说法。
+ * 返回 null = 不置灰。
+ */
+export function paramDisabledReason(
+  def: ParamFieldDef,
+  protocol?: ApiProtocol,
+  thinkingEnabled?: boolean,
+): string | null {
+  if (protocol && def.unsupportedProtocols?.includes(protocol)) {
+    const name = protocol === 'anthropic' ? 'Anthropic' : protocol
+    return `${name} 协议不支持`
+  }
+  if (protocol === 'anthropic' && thinkingEnabled && def.disabledWithThinking) {
+    return '深度推理开启时不生效'
+  }
+  return null
 }
 
 const YES_NO = [
@@ -90,25 +132,38 @@ export function getParamFields(category: string): ParamFieldDef[] {
   switch (category) {
     case 'text':
       return [
-        { key: 'temperature', label: '温度', hint: '0~2，越高越随机', control: 'slider', min: 0, max: 2, step: 0.01 },
-        { key: 'topP', label: 'Top P', hint: '0~1，核采样', control: 'slider', min: 0, max: 1, step: 0.01 },
-        { key: 'topK', label: 'Top K', control: 'number', min: 0, max: 200, step: 1 },
-        { key: 'frequencyPenalty', label: '频率惩罚', hint: '-2~2', control: 'slider', min: -2, max: 2, step: 0.01 },
-        { key: 'presencePenalty', label: '存在惩罚', hint: '-2~2', control: 'slider', min: -2, max: 2, step: 0.01 },
+        { key: 'temperature', label: '温度', hint: '0~2，越高越随机', control: 'slider', min: 0, max: 2, step: 0.01, disabledWithThinking: true },
+        { key: 'topP', label: 'Top P', hint: '0~1，核采样', control: 'slider', min: 0, max: 1, step: 0.01, disabledWithThinking: true },
+        { key: 'topK', label: 'Top K', control: 'number', min: 0, max: 200, step: 1, disabledWithThinking: true },
+        { key: 'frequencyPenalty', label: '频率惩罚', hint: '-2~2', control: 'slider', min: -2, max: 2, step: 0.01, unsupportedProtocols: ['anthropic'] },
+        { key: 'presencePenalty', label: '存在惩罚', hint: '-2~2', control: 'slider', min: -2, max: 2, step: 0.01, unsupportedProtocols: ['anthropic'] },
         { key: 'contextLength', label: '上下文大小', hint: '最大上下文 token 数', control: 'number', min: 1, step: 1 },
         { key: 'maxTokens', label: '最大输出', control: 'number', min: 1, step: 1 },
-        { key: 'reasoning', label: '支持深度推理', hint: '启用推理模型思考模式', control: 'switch' },
+        {
+          key: 'reasoning',
+          label: '支持深度推理',
+          hint: '启用推理模型思考模式',
+          control: 'switch',
+          labelFor: { anthropic: '深度推理（thinking）' },
+          hintFor: { anthropic: '带工具的任务轮不启用（思考块签名回传未实现，官方端点会拒）' },
+        },
         { key: 'stream', label: '流式输出', control: 'switch' },
         { key: 'stop', label: '停止序列', hint: '多个用逗号分隔', control: 'text' },
         { key: 'systemPrompt', label: '系统提示词', control: 'textarea' },
       ]
     case 'multimodal':
       return [
-        { key: 'temperature', label: '温度', control: 'slider', min: 0, max: 2, step: 0.01 },
-        { key: 'topP', label: 'Top P', control: 'slider', min: 0, max: 1, step: 0.01 },
+        { key: 'temperature', label: '温度', control: 'slider', min: 0, max: 2, step: 0.01, disabledWithThinking: true },
+        { key: 'topP', label: 'Top P', control: 'slider', min: 0, max: 1, step: 0.01, disabledWithThinking: true },
         { key: 'maxTokens', label: '最大输出', control: 'number', min: 1, step: 1 },
         { key: 'contextLength', label: '上下文大小', control: 'number', min: 1, step: 1 },
-        { key: 'reasoning', label: '支持深度推理', control: 'switch' },
+        {
+          key: 'reasoning',
+          label: '支持深度推理',
+          control: 'switch',
+          labelFor: { anthropic: '深度推理（thinking）' },
+          hintFor: { anthropic: '带工具的任务轮不启用（思考块签名回传未实现，官方端点会拒）' },
+        },
         { key: 'visionDetail', label: '视觉细节', control: 'select', options: YES_NO },
         { key: 'supportedInputs', label: '支持的输入模态', control: 'checkbox', options: MODALITY_OPTIONS },
         { key: 'maxImages', label: '单次最大图片数', control: 'number', min: 1, step: 1 },

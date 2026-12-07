@@ -45,4 +45,24 @@
     align-items: center;
     min-height: 36px;
   }
+
+  /* 置灰行（方案 §5.4）：控件占剩余宽度，右侧一句中性文案点名"为什么不能调" */
+  &__with-note {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+
+    > *:first-child {
+      flex: 1 1 0;
+      min-width: 0;
+    }
+  }
+
+  &__note {
+    flex: 0 0 auto;
+    font-size: 0.75rem;
+    font-weight: 400;
+    color: var(--color-foreground-muted);
+    white-space: nowrap;
+  }
 }

@@ -24,6 +24,7 @@ import {
     MODEL_CATEGORY_OPTIONS,
     API_PROTOCOL_OPTIONS,
     isChatCategory,
+    normalizeApiProtocol,
     type ApiProtocol,
     type ModelConfig,
 } from '@/core/file/model-file'
@@ -76,6 +77,13 @@ export function ModelFormModal({
     const [testing, setTesting] = useState(false)
     const [testResult, setTestResult] = useState<ModelTestResult | null>(null)
     const [copied, setCopied] = useState(false)
+    /**
+     * 用户是否**手动**改过接口协议（方案 §5.2 规则 2）。
+     * 没手动改过时，服务商选 anthropic 会把协议带成 anthropic（省一次操作）；
+     * 手动改过就再也不联动——中转站场景（provider=custom + Anthropic 方言）靠手动选，
+     * 反过来"切一下服务商就把我选的协议冲掉"是用户没法接受的。
+     */
+    const [protocolTouched, setProtocolTouched] = useState(false)
 
     // 复制完整报错到剪贴板（摘要只显示状态码，详情由用户自行粘贴查看）
     async function copyTestResult(text: string) {
@@ -100,6 +108,7 @@ export function ModelFormModal({
         setErrors(new Set())
         setTestResult(null)
         setCopied(false)
+        setProtocolTouched(false)
     }, [open, model, category])
 
     const activeCategory = draft.category
@@ -108,17 +117,18 @@ export function ModelFormModal({
     // Tool/Function Calling 仅对 LLM 类（纯文本 / 多模态）有意义，故仅这两类展示开关
     const showToolCalls = activeCategory === 'text' || activeCategory === 'multimodal'
     /**
-     * 端点回显（方案 §5.3）：只有对话类才有"补全端点路径"语义——
-     * 非对话类（向量/重排/图片/语音）探针与引擎都不拼路径，回显会撒谎，故不显示。
+     * 协议控件的显示口径（方案 §5.2 规则 1/3）：讯飞走签名 WebSocket、非对话分类没有
+     * "对话协议"语义，两种情况都不出现协议下拉与端点回显——判据与 normalizeApiProtocol 同源，
+     * 免得"屏面藏了、库里还留着 anthropic"两处各写一套条件写歪。
      */
-    const resolvedProtocol: ApiProtocol = draft.apiProtocol ?? 'openai'
-    const showEndpointEcho = !isXfyun && isChatCategory(activeCategory)
-    const resolvedEndpoint = showEndpointEcho
+    const showProtocolControls = !isXfyun && isChatCategory(activeCategory)
+    const resolvedProtocol = normalizeApiProtocol(draft)
+    const resolvedEndpoint = showProtocolControls
         ? resolveEndpoint(draft.baseUrl, resolvedProtocol)
         : ''
     const baseUrlPlaceholder = activeCategory === 'image'
         ? '完整 Images API 地址，如 https://api.openai.com/v1/images/generations（须以 /images/generations 结尾）'
-        : showEndpointEcho && resolvedProtocol === 'anthropic'
+        : showProtocolControls && resolvedProtocol === 'anthropic'
           ? 'https://api.anthropic.com/v1/messages'
           : '完整接口地址，如 https://api.openai.com/v1/chat/completions'
 
@@ -152,13 +162,26 @@ export function ModelFormModal({
         }))
     }
 
+    /**
+     * 落库/探测用的最终草稿（方案 §5.2 规则 1 + 规则 3）。
+     *
+     * 接口协议这一列只对对话类（`isChatCategory`）有意义，讯飞走签名 WebSocket 同样无语义。
+     * 这些行若不归一，用户先选过 Anthropic、再把分类改成向量，库里就留下一条
+     * `category=embedding, api_protocol=anthropic` 的脏值——引擎将来读到它没有任何正确行为可言。
+     * 所以保存与探测都走这一份，而不是走屏面上的 draft。
+     */
+    function effectiveDraft(): ModelConfig {
+        const next = normalizeApiProtocol(draft)
+        return draft.apiProtocol === next ? draft : {...draft, apiProtocol: next}
+    }
+
     async function handleSave() {
         const errs = validate(draft)
         setErrors(errs)
         if (errs.size > 0) return
         setSaving(true)
         try {
-            await onSave(draft)
+            await onSave(effectiveDraft())
             onOpenChange(false)
         } finally {
             setSaving(false)
@@ -169,7 +192,7 @@ export function ModelFormModal({
         if (testing) return
         setTesting(true)
         setTestResult(null)
-        const r = await testModelConnection(draft)
+        const r = await testModelConnection(effectiveDraft())
         setTestResult(r)
         setTesting(false)
     }
@@ -261,7 +284,15 @@ export function ModelFormModal({
                             <Select
                                 value={draft.provider}
                                 options={PROVIDER_OPTIONS as never}
-                                onChange={(v) => patch({provider: v})}
+                                onChange={(v) => {
+                                    // §5.2 规则 2：选到 anthropic 服务商时把协议带过去（仅对话类、
+                                    // 且用户没手动改过协议）；除此之外一律只改服务商，不冲用户的值。
+                                    const next: Partial<ModelConfig> = {provider: v}
+                                    if (v === 'anthropic' && !protocolTouched && isChatCategory(draft.category)) {
+                                        next.apiProtocol = 'anthropic'
+                                    }
+                                    patch(next)
+                                }}
                             />
                         </Field>
 
@@ -318,7 +349,7 @@ export function ModelFormModal({
                                         placeholder={baseUrlPlaceholder}
                                         onChange={(e) => patch({baseUrl: e.target.value})}
                                     />
-                                    {showEndpointEcho ? (
+                                    {showProtocolControls ? (
                                         <>
                                             <span className="mfm__hint">
                                                 {resolvedProtocol === 'anthropic'
@@ -366,16 +397,19 @@ export function ModelFormModal({
                         </Field>
 
                         {/* 接口协议（B08）：讯飞走签名 WebSocket 不适用；仅对话类分类有协议语义（方案 §5.1 CHAT_CATEGORIES） */}
-                        {!isXfyun && isChatCategory(draft.category) && (
+                        {showProtocolControls && (
                             <Field>
                                 <FieldLabel>接口协议</FieldLabel>
                                 <Select
-                                    value={draft.apiProtocol ?? 'openai'}
+                                    value={resolvedProtocol}
                                     options={API_PROTOCOL_OPTIONS as never}
-                                    onChange={(v) => patch({apiProtocol: v as ApiProtocol})}
+                                    onChange={(v) => {
+                                        patch({apiProtocol: v as ApiProtocol})
+                                        setProtocolTouched(true)
+                                    }}
                                 />
                                 <span className="mfm__hint">
-                                    {(draft.apiProtocol ?? 'openai') === 'anthropic'
+                                    {resolvedProtocol === 'anthropic'
                                         ? 'Anthropic Messages：服务端自动补 /v1/messages（如 https://api.deepseek.com/anthropic），x-api-key 认证'
                                         : 'OpenAI 兼容：完整 /chat/completions 地址，Bearer 认证'}
                                 </span>
@@ -422,6 +456,8 @@ export function ModelFormModal({
                         onChange={setParam}
                         className="mfm__param-grid"
                         fullWidthClassName="mfm__span-2"
+                        protocol={showProtocolControls ? resolvedProtocol : undefined}
+                        thinkingEnabled={paramValues.reasoning === true}
                     />
                 </section>
             </div>
