@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { aggregateRunCost, type RunCost, type TraceEvent } from './run-cost'
+import { aggregateRunCost, cacheVerdictText, type RunCost, type TraceEvent } from './run-cost'
 
 /**
  * T3-c 成本归因的口径测试。
@@ -216,4 +216,71 @@ describe('运行成本归因（T3-c）', () => {
     })
   })
 
+})
+
+/**
+ * §5.8 缓存格判据（B14 步 4）。
+ *
+ * 三条输入必须给出三句不同的话——原方案只写了两个状态，因为当时假设
+ * "Anthropic 分支没有 cache_control → 天然落『网关未报』"。网关实测回了
+ * `cache_read_input_tokens: 0`（按 Option 纪律是 Some(0)，不是 None），
+ * 那个假设当场不成立：不补"报 0"这一态，UI 会把"我们没申请缓存"说成"网关没透传"。
+ */
+describe('缓存格三态判据 cacheVerdictText（§5.8 订正）', () => {
+  const shape = { recordedCalls: 5, totalPromptTokens: 1000 }
+
+  const none = cacheVerdictText({ ...shape, cachedPromptTotal: undefined, cachedReportedCalls: 0, cachedHitCalls: 0 })
+  const zero = cacheVerdictText({ ...shape, cachedPromptTotal: 0, cachedReportedCalls: 5, cachedHitCalls: 0 })
+  const hit = cacheVerdictText({ ...shape, cachedPromptTotal: 400, cachedReportedCalls: 5, cachedHitCalls: 3 })
+
+  it('三态两两不同（反例必须能给出不同答案）', () => {
+    expect(none).not.toBe(zero)
+    expect(none).not.toBe(hit)
+    expect(zero).not.toBe(hit)
+  })
+
+  it('没报字段 → 说"无法证明"，且不出现任何"命中 0"的说法', () => {
+    expect(none).toContain('网关未在响应里报缓存命中')
+    expect(none).toContain('无法证明')
+    expect(none).not.toContain('命中 0 token')
+    expect(none).not.toContain('%')
+  })
+
+  it('报了但全 0 → 说"机制存在、没吃到、可修"，且不说"未报"', () => {
+    expect(zero).toContain('整轮命中 0 token')
+    expect(zero).toContain('属可修一侧')
+    expect(zero).not.toContain('网关未在响应里报缓存命中')
+  })
+
+  it('有命中 → 给百分比与真命中次数，并把"报了但没吃到"的差额单独点出', () => {
+    expect(hit).toContain('缓存命中 400 token')
+    expect(hit).toContain('40%')
+    expect(hit).toContain('其中 3 次真命中')
+    expect(hit).toContain('2 次报了 0')
+  })
+
+  it('"报了几次"用报出字段的调用数，不是 usage 事件总数（旧文案把两者混为一谈）', () => {
+    const partial = cacheVerdictText({
+      ...shape,
+      cachedPromptTotal: 400,
+      cachedReportedCalls: 2,
+      cachedHitCalls: 2,
+    })
+    expect(partial).toContain('2 次调用报了这个字段')
+    expect(partial).not.toContain('5 次调用报了这个字段')
+  })
+
+  it('Anthropic 归因句只加在 anthropic 运行上，且加完三态仍可分辨', () => {
+    const noneA = cacheVerdictText({ ...shape, cachedPromptTotal: undefined, cachedReportedCalls: 0, cachedHitCalls: 0 }, 'anthropic')
+    const zeroA = cacheVerdictText({ ...shape, cachedPromptTotal: 0, cachedReportedCalls: 5, cachedHitCalls: 0 }, 'anthropic')
+    expect(noneA).toContain('Anthropic 协议')
+    expect(zeroA).toContain('cache_control')
+    expect(none).not.toContain('Anthropic')
+    expect(zero).not.toContain('Anthropic')
+    expect(noneA).not.toBe(zeroA)
+  })
+
+  it('协议未知（旧数据 / 模型已删）时不写归因句，只陈述本轮事实', () => {
+    expect(cacheVerdictText({ ...shape, cachedPromptTotal: 0, cachedReportedCalls: 5, cachedHitCalls: 0 }, undefined)).toBe(zero)
+  })
 })

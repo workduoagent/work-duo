@@ -29,7 +29,9 @@ import {
 } from '@/core/mapper/agent-run-trace-mapper'
 import { getDefinitionRevision, listAgents } from '@/core/mapper/agent-mapper'
 import { listRunHealth, type RunHealthCheck } from '@/core/mapper/agent-health-mapper'
-import { getRunCost, type RunCost } from '@/core/mapper/run-cost'
+import { getRunCost, cacheVerdictText, type RunCost } from '@/core/mapper/run-cost'
+import { listModels } from '@/core/mapper/model-mapper'
+import { pickProtocolByModelName, type ModelConfig } from '@/core/file/model-file'
 import {
   groupChangesByFile,
   hunkLineText,
@@ -102,6 +104,11 @@ export default function RunRecordsPage() {
    */
   const [cost, setCost] = useState<RunCost | null>(null)
   /**
+   * §5.8 的成本归因要知道这条运行说的是哪种方言，而 `agent_run` 只留了模型名（没有协议列），
+   * 所以拿模型表回查。模型表整页共用一份、进页面读一次即可——每开一个抽屉查一遍库是白烧。
+   */
+  const [modelRows, setModelRows] = useState<ModelConfig[]>([])
+  /**
    * 撤销一块 / 恢复整个文件的二次确认。
    * 被拒的原因要留在框里而不是闪一条 toast：拦住的是「这个文件后面还有 3 处改动」
    * 这种用户读完才能决定下一步的信息，一闪而过等于没告知。
@@ -173,6 +180,18 @@ export default function RunRecordsPage() {
    * 不做轮询——轮询会在无人查看时也持续打库，而事件本身就代表"有变化"。
    * 少了 `agent-run-status`，"等你点头"这一档就只能靠手动刷新才看得见（T5-a 修一半）。
    */
+  useEffect(() => {
+    void listModels()
+      .then(setModelRows)
+      .catch(() => setModelRows([]))
+  }, [])
+
+  /** 抽屉里这条运行的生效协议；查不到（模型已删 / 同名多条不一致）就是 undefined，归因句随之不写。 */
+  const runProtocol = useMemo(
+    () => pickProtocolByModelName(modelRows, detail?.llmModel),
+    [modelRows, detail],
+  )
+
   useEffect(() => {
     if (!isTauri) return
     const events = ['agent-run-started', 'agent-run-status', 'agent-task-done', 'agent-task-error']
@@ -784,20 +803,13 @@ export default function RunRecordsPage() {
                         .join('；')}——说明事件流里有这套口径没建模的东西，别把差额凑进某一步。`}
                 </p>
                 {/*
-                  T4-a 的判定行：聚合网关到底有没有把缓存命中报回来。
-                  "报了但全是 0" 与 "一次都没报" 必须分开说——前者的意思是
-                  缓存机制存在、我们的前缀还没吃到它（可修）；后者的意思是
-                  这个网关不透传该字段，光看客户端无法证明任何事（要换手段）。
+                  T4-a 的判定行 + §5.8 的三态订正（B14 步 4）：
+                  "没报这个字段" / "报了但全是 0" / "报了且命中" 是三个不同结论，
+                  原方案只写了两个——因为当时假设 Anthropic 分支永远落"没报"，
+                  而网关实测（CLI 方案 §1.3b）回了 cache_read_input_tokens: 0。
+                  文案出口在 run-cost.ts::cacheVerdictText，判据有单测，这里只负责渲染。
                 */}
-                <p className="runs__cost-cache">
-                  {cost.cachedPromptTotal === undefined
-                    ? `网关未在响应里报缓存命中（${cost.recordedCalls} 次逐次用量事件都没有 prompt_tokens_details 字段）——本轮无法证明前缀有没有被复用。`
-                    : `网关报出缓存命中 ${cost.cachedPromptTotal.toLocaleString()} token，占整轮输入的 ${((cost.cachedPromptTotal / cost.totalPromptTokens) * 100).toFixed(0)}%` +
-                      `——${cost.recordedCalls} 次调用都报了这个字段，其中 ${cost.cachedHitCalls} 次真命中` +
-                      (cost.cachedHitCalls < cost.cachedReportedCalls
-                        ? `（${cost.cachedReportedCalls - cost.cachedHitCalls} 次报了 0：那次没吃到缓存）`
-                        : '')}
-                </p>
+                <p className="runs__cost-cache">{cacheVerdictText(cost, runProtocol)}</p>
                 {cost.unrecordedPromptTokens > 0 && (
                   <p className="runs__cost-note">
                     记账比逐次用量事件多 {cost.unrecordedPromptTokens.toLocaleString()} token：

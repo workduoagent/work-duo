@@ -37,6 +37,7 @@
  */
 import { isTauri } from '@/core/config'
 import { getDb } from '@/core/db/SqlService'
+import type { ApiProtocol } from '@/core/file/model-file'
 
 /** 轨迹里的一条事件（`agent_run_trace.events_json` 的元素形状）。导出给单测构造事件用。 */
 export interface TraceEvent {
@@ -406,4 +407,47 @@ export async function getRunCost(runId: string): Promise<RunCost | null> {
     // 用旧 finished_at 会把还在跑的运行算成超支。
     wallMs: Math.max(0, (row.finished_at ?? Date.now()) - row.started_at),
   })
+}
+
+/* ─────────────── 缓存格判据（API 直连方案 §5.8 · B14 步 4）─────────────── */
+
+/** 缓存格"报没报 / 报了几"三态判据所需字段（不依赖整张 RunCost，便于单测）。 */
+export type CacheVerdictInput = Pick<
+  RunCost,
+  | 'cachedPromptTotal'
+  | 'cachedReportedCalls'
+  | 'cachedHitCalls'
+  | 'recordedCalls'
+  | 'totalPromptTokens'
+>
+
+/**
+ * 运行成本页那一行缓存判据文案的**唯一出口**（§5.8）。
+ *
+ * 为什么从 JSX 里搬出来做成纯函数：网关实测（12-07 19:4x，CLI 方案 §1.3b）回了
+ * `usage.cache_read_input_tokens: 0`。按 `read_usage` 的 Option 纪律那是 `Some(0)`，
+ * 于是原方案那句"Anthropic 分支无 cache_control → 天然落『网关未报』一格、判据不改"**不成立**：
+ * UI 会显示 0，而用户会读成"网关坏了"。判据因此改成三态，每态一句不同的话——
+ * 三态要真可分辨，所以三种输入给出的文案两两不同（单测钉住，反例必须能给不同答案）。
+ *
+ * @param protocol 该运行实际生效的接口协议；未知（旧数据 / 模型已删 / 同名多条对不上）时
+ *                 不加归因句，只陈述这一轮自己的事实，不替厂商行为背书。
+ */
+export function cacheVerdictText(cost: CacheVerdictInput, protocol?: ApiProtocol): string {
+  const base =
+    cost.cachedPromptTotal === undefined
+      ? `网关未在响应里报缓存命中（${cost.recordedCalls} 次逐次用量事件都没有 prompt_tokens_details 字段）——本轮无法证明前缀有没有被复用。`
+      : cost.cachedPromptTotal === 0
+        ? `网关报了缓存字段但整轮命中 0 token（${cost.cachedReportedCalls} 次调用都报 0）——缓存机制存在、前缀还没吃到它，属可修一侧。`
+        : `网关报出缓存命中 ${cost.cachedPromptTotal.toLocaleString()} token，占整轮输入的 ${(
+            (cost.cachedPromptTotal / cost.totalPromptTokens) *
+            100
+          ).toFixed(0)}%` +
+          `——${cost.cachedReportedCalls} 次调用报了这个字段，其中 ${cost.cachedHitCalls} 次真命中` +
+          (cost.cachedHitCalls < cost.cachedReportedCalls
+            ? `（${cost.cachedReportedCalls - cost.cachedHitCalls} 次报了 0：那次没吃到缓存）`
+            : '')
+  if (protocol !== 'anthropic') return base
+  // 归因句（§5.8 点名要的那句）：Anthropic 不写显式断点就不计入缓存，本期未启用 cache_control。
+  return `${base}该运行走 Anthropic 协议：需显式 cache_control 断点才计入缓存，本期未启用——所以这里的"未报 / 报 0"是客户端没申请，不是网关坏了。`
 }

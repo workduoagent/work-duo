@@ -182,6 +182,25 @@ export function normalizeApiProtocol(part: {
   return part.apiProtocol ?? 'openai'
 }
 
+/**
+ * 按"模型标识"回查一次运行实际生效的接口协议（方案 §5.8 的归因句要用：
+ * `agent_run` 只存了 `llm_model` 这个名字，没有协议列）。
+ *
+ * **唯一匹配才给值**：同名模型有多条且协议不一致、或那条模型已被删 → 返回 undefined，
+ * UI 就不写归因句。宁可少说一句话，也不给一条说不清来源的运行安上"走 Anthropic 协议"的结论。
+ */
+export function pickProtocolByModelName(
+  models: ReadonlyArray<Pick<ModelConfig, 'modelName' | 'category' | 'provider' | 'apiProtocol'>>,
+  modelName?: string | null,
+): ApiProtocol | undefined {
+  const name = modelName?.trim()
+  if (!name) return undefined
+  const hit = models.filter((m) => m.modelName?.trim() === name)
+  if (!hit.length) return undefined
+  const protocols = new Set(hit.map((m) => normalizeApiProtocol(m)))
+  return protocols.size === 1 ? Array.from(protocols)[0] : undefined
+}
+
 export const PROVIDER_OPTIONS: ReadonlyArray<{
   value: ModelProvider
   label: string

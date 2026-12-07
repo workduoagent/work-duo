@@ -7,7 +7,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import { getParamFields, paramDisabledReason } from './paramFields'
-import { normalizeApiProtocol } from '@/core/file/model-file'
+import { normalizeApiProtocol, pickProtocolByModelName, type ModelConfig } from '@/core/file/model-file'
 
 function field(key: string, category = 'text') {
   const def = getParamFields(category).find((f) => f.key === key)
@@ -91,5 +91,40 @@ describe('normalizeApiProtocol（§5.2 规则 1/3，保存口的脏值归一）'
 
   it('缺省协议显式化为 openai（旧库无该字段时的读法）', () => {
     expect(normalizeApiProtocol({ category: 'text', provider: 'deepseek' })).toBe('openai')
+  })
+})
+
+/** §5.8 归因句的数据来源：runs 页只有 agent_run.llm_model 这个名字，得回查模型表。 */
+describe('pickProtocolByModelName（runs 页的协议回查）', () => {
+  const models: Array<Pick<ModelConfig, 'modelName' | 'category' | 'provider' | 'apiProtocol'>> = [
+    { modelName: 'claude-x', category: 'text', provider: 'custom', apiProtocol: 'anthropic' as const },
+    { modelName: 'gpt-x', category: 'text', provider: 'openai', apiProtocol: 'openai' as const },
+    { modelName: '同名不同协议 A', category: 'text', provider: 'custom', apiProtocol: 'anthropic' as const },
+    { modelName: '同名不同协议 B', category: 'embedding', provider: 'custom', apiProtocol: 'anthropic' as const },
+  ]
+
+  it('唯一命中才给协议', () => {
+    expect(pickProtocolByModelName(models, 'claude-x')).toBe('anthropic')
+    expect(pickProtocolByModelName(models, 'gpt-x')).toBe('openai')
+  })
+
+  it('同名多条协议不一致 / 查无此模型 / 名字为空 → undefined（宁可不写归因句）', () => {
+    expect(pickProtocolByModelName(models, '没有这个模型')).toBeUndefined()
+    expect(pickProtocolByModelName(models, '')).toBeUndefined()
+    expect(pickProtocolByModelName(models, null)).toBeUndefined()
+    // 一条 text + anthropic、一条 embedding（协议列无语义 → 归一后是 openai）：对不上，不给结论
+    expect(
+      pickProtocolByModelName(
+        [
+          { ...models[0], modelName: 'dup' },
+          { ...models[0], modelName: 'dup', apiProtocol: 'openai' },
+        ],
+        'dup',
+      ),
+    ).toBeUndefined()
+  })
+
+  it('非对话分类的同名行不掺混：embedding 那条永远算 openai', () => {
+    expect(pickProtocolByModelName([models[3]], '同名不同协议 B')).toBe('openai')
   })
 })
