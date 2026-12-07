@@ -392,6 +392,8 @@ API Base URL [ ... ]                ← mfm__span-2，下方新增"最终请求�
 
 ### 5.3 Base URL 语义与"最终请求端点"回显（v2 关键决策）
 
+> **〔12-07 22:4x B14 步 1 已落〕** `src/utils/modelTest.ts:51` 新增导出 `resolveEndpoint(base, protocol)`（§4.3A 五条算法的 TS 版）；`ModelFormModal.tsx:352-372` 的「最终请求端点」回显行与探针共用同一个函数 ⇒ 表单回显 = 探针请求 = 引擎请求三处同形；Base URL 校验补 scheme + 主机名（`ModelFormModal.tsx:49-55`，讯飞分支不查）。逐条 file:line 见任务单「M1 落点覆盖表」§5.3 行。
+
 **现状不一致**（实测）：UI hint 写"填写可直接调用的完整地址（含端点路径），不做拼接"（`:299`），探针确实不拼（`modelTest.ts:50`），但 Rust 的 `normalize_chat_url` 会补 `/chat/completions`。同一个 URL，探针失败而引擎能跑。
 
 本方案统一口径为**两协议都可填根地址或完整地址，由代码补全端点路径**，并把差异变成用户看得见、可亲手点验的东西：
@@ -409,6 +411,8 @@ API Base URL [ ... ]                ← mfm__span-2，下方新增"最终请求�
 
 ### 5.4 分类参数按协议置灰（防"设了等于没设"重演）
 
+> **〔12-07 22:4x B14 步 2 已落〕** `src/components/model/paramFields.ts:36/:45` 两个元数据 + `:59` 唯一判据出口 `paramDisabledReason`（组件内零协议分支）；`ParamFieldsForm.tsx` 新增 `protocol` / `thinkingEnabled` 与右侧原因文案，`ModelFormModal.tsx:459`、`StepModel.tsx:202` 都传。**一条判据按实况收窄**：`disabledWithThinking` 只在 `protocol==='anthropic'` 生效（依据就是 §4.3D 的官方端点硬约束；OpenAI 兼容侧 `reasoning` 不影响温度，一并置灰就成了"对真生效的参数说不生效"）——见任务单改口㉔，有单测钉住。
+
 Anthropic 不支持 `frequencyPenalty` / `presencePenalty`，且开 thinking 时 `temperature` / `topP` / `topK` 必须保持默认。做法：给字段描述加元数据，**不动表单组件逻辑分支**（同类落点全覆盖，靠数据驱动）：
 
 ```ts
@@ -425,6 +429,8 @@ disabledWithThinking?: boolean              // 开深度推理时置灰
 
 ### 5.5 模型卡片与智能体向导
 
+> **〔12-07 22:4x B14 步 3 已落〕** `StepModel.tsx:135-145` 选项标签追加 `· Anthropic`（禁用行同样带）；卡片 chip 一侧（§5.5 前半）判据同步换成 `ModelList.tsx:208` 的 `normalizeApiProtocol(m)`，与保存口/向导同源。
+
 - **模型列表卡片**（`ModelList.tsx:202-207` 现有 chip 区）：仅当 `apiProtocol === 'anthropic'` 时追加一枚中性 chip `Anthropic`（与 `provider` / `category` / 工具 chip 同款 `.model-card__chip`）。**默认 openai 不显示**——每张卡多挂一个"OpenAI 兼容"是无效信息。
 - **智能体向导步骤 2 选模型**（`StepModel.tsx:139`）：选项标签在 Anthropic 模型后追加 `· Anthropic`，即 `名称 · model_name · Anthropic`。角色绑定的是"哪套方言"，不标注就等于让用户盲选。
 
@@ -436,6 +442,8 @@ disabledWithThinking?: boolean              // 开深度推理时置灰
 
 ### 5.7 探针（`utils/modelTest.ts`）
 
+> **〔12-07 22:4x B14 步 1 已落〕** `resolveProbe` 现签名 `(url, modelName, config, protocol, category)` 并已 export（供单测复用）；对话类**先按协议分发**（anthropic 分支排在所有 URL 关键字判断之前），URL 由 `resolveEndpoint` 补全；非对话类保持"按末尾关键字、不拼路径"。404 归因句点名「接口协议」下拉（`:287`）；文件头那句"不做任何路径拼接"的注释与实现一起改。
+
 - 新增 `resolveEndpoint(base, protocol)`：算法即 §4.3A 那五条规则（TS 版），**并被 §5.3 的表单回显复用**；与 Rust 侧靠 §7.1 的共享向量表防漂移。
 - `resolveProbe`（`:51`）签名加 `protocol` 参数；分支优先级：**`protocol === 'anthropic'` 且分类属 `CHAT_CATEGORIES` 时最先命中**（必须排在所有 URL 关键字判断之前，否则 `api.deepseek.com/anthropic` 这类地址会一路穿过 `/embed`、`/rerank`、`/images` 各分支，最终落到 `:98` 的默认对话分支——用 OpenAI 报文打 Anthropic 端点，探针结果与真实链路双向失真）。
 - 请求：`POST`，headers `x-api-key` + `anthropic-version: 2023-06-01`（`buildHeaders` `:147` 现只拼 Bearer，需按协议分派），body `{model, max_tokens: 1, messages:[{role:"user",content:"ping"}]}`。
@@ -443,6 +451,8 @@ disabledWithThinking?: boolean              // 开深度推理时置灰
 - `net.rs:90` 的 `http_probe` 保持协议无关（只转发 url/method/headers/body），**不改**。
 
 ### 5.8 运行成本展示（`pages/agent-studio/runs.tsx:770-775`）
+
+> **〔12-07 22:4x B14 步 4 已落；本节原判据被实测推翻〕** 网关实测回 `usage.cache_read_input_tokens: 0`，按 `read_usage` 的 Option 纪律是 `Some(0)` ⇒ UI 显示 0 而不是"网关未报"，**"判据不改"这句不成立**。现判据三态（未报 / 报 0 / 报 >0），出口是纯函数 `src/core/mapper/run-cost.ts:436 cacheVerdictText(cost, protocol?)`，渲染在 `runs.tsx:812`；归因句只在能唯一回查到协议时追加（`model-file.ts:192 pickProtocolByModelName`）。**标题里的 `:770-775` 是 B02 之前的位置**，实测原缓存格在 `:792-800`（任务单改口㉑）。
 
 现有逻辑已把 `cachedPromptTotal === undefined` 显示为"网关未报"，Anthropic 分支（无 cache_control）天然落这一格、不会误报 0，**无需改判据**。只补一句归因，避免误读成"网关坏了"：该文案在有 `api_protocol='anthropic'` 的 run 上追加 `（Anthropic 协议需显式 cache_control 才计入缓存，本期未启用）`。
 
@@ -471,6 +481,7 @@ disabledWithThinking?: boolean              // 开深度推理时置灰
 > **排期与实况回填（12-07 19:0x，取代上面 `待排期`）**：本方案是一条主线 **M1**，四批一号段连续——
 > **B07 阶段一**（已完成 `35b8b6f`，重放 9/9）、**B08 阶段二/三代码面**（已完成 `2cb9126`，fixture 档）、
 > **B14 §5/§7.1 未落点补齐**（待执行）、**B16 §5.9 点验 + 冒烟 + 交付说明**（待执行）；§7.3 真机清单待用户给 key，按"未确定不入单"另立号。
+> **12-07 22:47 值守棒回填**：**B14 已完成（代码面收口，七笔 `5fd6889`…`9e2f2f3`）**——下面点名的 §5.3 回显行、§5.4 置灰、§5.5 向导标注、§5.8 三态与归因句、§5.7 探针按 `protocol` 分发、§7.1 三处读点**全部转 ✅**（逐条 file:line 见任务单覆盖表）。本方案仍**未收口**：只剩 **B16**（§5.9 十条真机点验 + 网关真 key 对话 + 交付说明）与 §7.3 第 1/2 条（Anthropic 官方端点、DeepSeek 兼容层真机）。
 > **B08 的"已完成"不等于本方案收口**：19:0x 逐条 grep 实测，§5.3 端点回显行、§5.4 参数按协议置灰、
 > §5.5 向导标注、§5.8 成本文案**四处未落**，§5.7 探针只落了认证头（`resolveProbe` 无 `protocol` 入参，仍按 URL 后缀嗅探，
 > 故根地址形态 `https://api.anthropic.com` 的探针会用 OpenAI 报文打 Anthropic 端点），§7.1 的
@@ -510,6 +521,8 @@ disabledWithThinking?: boolean              // 开深度推理时置灰
 ## 7. 测试方案
 
 ### 7.1 单元测试（`#[cfg(test)]`，随模块放置）
+
+> **〔12-07 22:4x B14 步 5+6 已接线〕** `src/assets/test/endpoint-vectors.json` 入库并补到 openai / anthropic 各 10 条；三个读点：vitest `src/utils/modelTest.test.ts`（it.each 读文件）、`openai.rs:311 endpoint_vectors()`（`concat!(env!("CARGO_MANIFEST_DIR"), "/../src/assets/test/endpoint-vectors.json")` + serde_json，零新增 crate）、`anthropic.rs:474` 复用同一函数。两侧原先抄的字面量已删；有效性用变异自证（改错一条期望 → vitest 与 cargo 同时红）。
 
 | 测试组 | 文件 | 覆盖点 |
 |---|---|---|
@@ -559,6 +572,7 @@ disabledWithThinking?: boolean              // 开深度推理时置灰
 | 迁移没生效（封版库缺列） | §3.3 三步 + `ddl-contract` v52 用例（两路同形 + 默认值） | 列有 `DEFAULT 'openai'`，读侧 parse 回退；回退只需不再读该列 |
 | Anthropic 协议细节坑（input_json_delta 聚合、tool_result 合并） | fixture 驱动 + 真机双端点 | 分发点回退到仅 OpenAi，`anthropic.rs` 隔离存在但不启用 |
 | **聚合网关不认 `x-api-key`**（现有 key 走 api.apiget.store，provider 只是路由标签） | §5.3 端点回显 + §7.3 真机项先探；若网关只透 Bearer，则 Anthropic 分支仅用于直连厂商 | 该模型改回 OpenAI 兼容协议，不动代码 |
+| 〔12-07 19:4x **本行已被实测推翻，留原文不删〕**该网关**认** `x-api-key` 并回标准 Anthropic 报文（200 / 15.8s，证据见 CLI 方案 §1.3b）⇒ 上行的"仅用于直连厂商"这个退路实际用不上；B16 的真机档也因此从"假 key 冒烟"升为网关真机对话。**Anthropic 官方端点仍待验**。 |
 | 缓存口径被误读为"Anthropic 缓存无效" | `cached_tokens` 保持 Option 语义 + §5.8 文案点名协议 | — |
 | SSE 心跳超时对 Anthropic 过严/过松 | 台子 chunk_timeout 语义不变；Anthropic 有 ping 天然保活 | env 可调超时 |
 | 探针与引擎端点规则漂移 | 共享向量表 `endpoint-vectors.json`（§7.1）双语言断言 | — |
