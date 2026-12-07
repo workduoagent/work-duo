@@ -2,7 +2,7 @@
 -- Work Duo 本地数据库初始化脚本（DDL 单一事实源）
 -- 当前 schema 版本（台账 S11）：每次 DDL 变更时同步递增（与 updater.sql 末段版本号一致），
 -- SqlService.updateTables 读取此标记作为 user_version 封存目标。
--- SCHEMA_VERSION: 53
+-- SCHEMA_VERSION: 54
 -- 由 InitContext 在「每次启动」时幂等执行：
 --   - CREATE TABLE IF NOT EXISTS：表已存在则跳过，不会重建/丢数据；
 --   - INSERT OR IGNORE：种子已存在则跳过，不会重复插入。
@@ -256,6 +256,15 @@ CREATE TABLE IF NOT EXISTS agent_info
     -- 取代 auto_tool_exec_mode 那个布尔：一个开关同时管"要不要审批"和"审批什么范围"，
     -- 结果是默认朝着不打断走。旧布尔保留一版，M1-3 删。
     run_mode        TEXT    NOT NULL DEFAULT 'controlled',
+    -- 运行时形态（CLI 智能体接入方案 §3.3 · v54 / B18-A）：
+    --   llm = 现有网关与 API 直连链（默认，存量行迁移后原样落这一档）；
+    --   cli = 外部 ACP CLI 子进程，由 agent/cli/session_runner 整体接管，
+    --         意图分流 / DAG 规划 / ReAct 都不进入（方案 §4.6 旁路）。
+    -- 同表两形态而非新表（方案 §2 红线 1）：列表、对话入口、删除、会话表全部自然复用。
+    -- cli_config 可空且 LLM 形态恒为 NULL——CLI 明细收进一个 JSON 列是为了不碎列，
+    -- 不是给 agent_info 加半张表；llm_id 对 CLI 智能体置空，七类 *_ref 关联表不写入。
+    runtime_kind    TEXT    NOT NULL DEFAULT 'llm',
+    cli_config      TEXT,   -- CLI 配置 JSON 原文（entryId / command / args / env / lastHandshake …）
     created_at          INTEGER NOT NULL,
     updated_at          INTEGER NOT NULL,
     CONSTRAINT uk_agent_identifier UNIQUE (identifier)

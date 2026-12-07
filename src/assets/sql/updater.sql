@@ -910,3 +910,17 @@ DROP INDEX IF EXISTS idx_squad_memories_ref;
 
 -- ---------- v53：模型新增接口协议字段（API 直连改造 B08） ----------
 ALTER TABLE models ADD COLUMN api_protocol TEXT NOT NULL DEFAULT 'openai';
+
+-- ---------- v54：智能体新增运行时形态与 CLI 配置列（CLI 智能体接入 B18-A） ----------
+-- 同表两形态（方案 §2 红线 1）：CLI 智能体是 agent_info 的一行，不是新实体，
+-- 列表 / 对话入口 / 删除 / agent_conversation_session|round 全部自然复用。
+-- runtime_kind 必须带 NOT NULL DEFAULT 'llm'：存量角色迁移后要读到 'llm' 而不是空串——
+-- 空串会让读侧 RuntimeKind::parse 无法区分「老库没这列」与「明确配了空值」，
+-- config_loader 那句 warn 点名就无从谈起（与 v53 的 api_protocol 同款理由）。
+-- 不建 runtime_kind 索引：CLI 条目量级是个位数角色；且依赖新列的索引若留在 init.sql，
+-- 存量库重放会报 no such column 并卡死整个迁移（见 ddl-contract 的「升级路径闸门」用例）。
+ALTER TABLE agent_info ADD COLUMN runtime_kind TEXT NOT NULL DEFAULT 'llm';
+-- 可空：LLM 形态恒为 NULL。CLI 明细（entryId/command/args/env/lastHandshake…）
+-- 收进这一个 JSON 列，免得每加一个握手字段就动一次 DDL。
+ALTER TABLE agent_info ADD COLUMN cli_config TEXT;
+

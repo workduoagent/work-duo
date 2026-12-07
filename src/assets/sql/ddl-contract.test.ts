@@ -323,7 +323,7 @@ describe('DDL 单一事实源（F019 / F020）', () => {
     const version = /SCHEMA_VERSION:\s*(\d+)/.exec(init)?.[1]
     const updater = readFileSync(join(HERE, 'updater.sql'), 'utf8')
     const sections = [...updater.matchAll(/-{5,}\s*v(\d+)/g)].map((m) => Number(m[1]))
-    expect(version, 'init.sql 没有 SCHEMA_VERSION 标记').toBe('53')
+    expect(version, 'init.sql 没有 SCHEMA_VERSION 标记').toBe('54')
     expect(Math.max(...sections), 'updater.sql 末段版本号与 SCHEMA_VERSION 不一致').toBe(
       Number(version),
     )
@@ -925,6 +925,58 @@ describe('DDL 升级路径（存量库重放 init.sql）', () => {
     expect(rows).toEqual([
       { model_name: 'gpt-x', api_protocol: 'openai' },
       { model_name: 'ds-x', api_protocol: 'anthropic' },
+    ])
+  })
+
+  /**
+   * v54（CLI 智能体接入 B18-A）：agent_info 的 runtime_kind / cli_config 两列写读闭环。
+   * 机制与判据照 v53 那条（存量库模拟沿"升级前那一刻"的路子：按 init.sql 建全表 →
+   * DROP 新列 → 重放 updater.sql 的 v54 段 → 列集与 init.sql 全表一致、默认值显式）。
+   * 为什么这两列值得钉：读侧是 config_loader 的 `get_str(&row, "runtime_kind")`，
+   * 列名拼错**不会报错**——get_str 对不存在的列回空串 → parse 落默认档，
+   * 结果是"接了 CLI 智能体但永远按 LLM 跑"，tsc 与 cargo 都查不出来，只有真建表能钉住。
+   * （不能对 buildUpdaterDb 比对：它从空库起跑，agent_info 只有 ALTER 段、表根本建不出来。）
+   */
+  it('v54：agent_info 的 runtime_kind / cli_config 存量库重放补列，两路同形，默认 llm 非空串', () => {
+    const initCols = colsByName(buildDb(), 'agent_info')
+    const kind = initCols.find((c) => c.name === 'runtime_kind')
+    const cfg = initCols.find((c) => c.name === 'cli_config')
+    expect(kind, 'init.sql 的 agent_info 缺 runtime_kind 列').toBeTruthy()
+    expect(cfg, 'init.sql 的 agent_info 缺 cli_config 列').toBeTruthy()
+    // 默认值必须是 'llm' 而不是 ''：空串让 RuntimeKind::parse 落默认档时
+    // 无法区分"老库缺列"与"明确配了空值"，config_loader 的 warn 点名也就无从谈起（v53 同款理由）。
+    expect(kind!.dflt_value, "runtime_kind 默认值应为 'llm'（缺省档必须显式）").toBe("'llm'")
+    // cli_config 必须可空：LLM 形态的智能体压根没有 CLI 配置，NOT NULL 会让存量 INSERT 全线报错。
+    expect(cfg!.notnull, 'cli_config 不许带 NOT NULL（LLM 形态恒为 NULL）').toBe(0)
+
+    // 存量库重放：建全表 → 删两列 → 跑 updater.sql 的 v54 段 → 与 init.sql 同形
+    const legacy = buildDb()
+    legacy.exec('ALTER TABLE agent_info DROP COLUMN runtime_kind')
+    legacy.exec('ALTER TABLE agent_info DROP COLUMN cli_config')
+    const v54Stmts = splitStatements(readFileSync(join(HERE, 'updater.sql'), 'utf8')).filter((s) =>
+      /ADD COLUMN runtime_kind/.test(s) || /ADD COLUMN cli_config/.test(s),
+    )
+    expect(v54Stmts.length, 'updater.sql 缺 v54 的 agent_info ADD COLUMN 段（两列各一条）').toBe(2)
+    for (const s of v54Stmts) legacy.exec(s)
+    expect(
+      colsByName(legacy, 'agent_info'),
+      '存量库重放后 agent_info 列集与 init.sql 不一致',
+    ).toEqual(initCols)
+
+    // 写读闭环：省略两列的旧式 INSERT（存量角色）与显式 cli 各一行
+    legacy.exec(
+      `INSERT INTO agent_info (id, name, identifier, created_at, updated_at) VALUES ('a1','n1','i1',1,1)`,
+    )
+    legacy.exec(
+      `INSERT INTO agent_info (id, name, identifier, created_at, updated_at, runtime_kind, cli_config)
+       VALUES ('a2','n2','i2',1,1,'cli','{"entryId":"cli-1","command":"node"}')`,
+    )
+    const rows = legacy
+      .prepare('SELECT id, runtime_kind, cli_config FROM agent_info ORDER BY id')
+      .all() as Array<{ id: string; runtime_kind: string; cli_config: string | null }>
+    expect(rows).toEqual([
+      { id: 'a1', runtime_kind: 'llm', cli_config: null },
+      { id: 'a2', runtime_kind: 'cli', cli_config: '{"entryId":"cli-1","command":"node"}' },
     ])
   })
 })
