@@ -27,7 +27,7 @@ import {
     type ApiProtocol,
     type ModelConfig,
 } from '@/core/file/model-file'
-import {testModelConnection, shortTestMessage, type ModelTestResult} from '@/utils/modelTest'
+import {resolveEndpoint, testModelConnection, shortTestMessage, type ModelTestResult} from '@/utils/modelTest'
 import './ModelFormModal.scss'
 
 export interface ModelFormModalProps {
@@ -46,6 +46,12 @@ function validate(draft: ModelConfig): Set<string> {
     if (!draft.name.trim()) errors.add('name')
     if (!draft.modelName.trim()) errors.add('modelName')
     if (!draft.baseUrl.trim()) errors.add('baseUrl')
+    else if (draft.provider !== 'iflytek' && !/^https?:\/\/[^/\s]/i.test(draft.baseUrl.trim())) {
+        // 方案 §5.3：Base URL 要能解析出 http(s) 主机名。端点补全（resolveEndpoint）与探针/引擎
+        // 都建立在"绝对地址"上——少了 scheme 的请求两边都发不出去，不该等到点保存才发现问题。
+        // 讯飞分支不查：它走签名 WebSocket，地址形态由现有 hint 约束。
+        errors.add('baseUrl')
+    }
     if (!draft.apiKey.trim()) errors.add('apiKey')
     // 讯飞（iflytek）三件套：AppId + APISecret 同样必填
     if (draft.provider === 'iflytek') {
@@ -101,6 +107,21 @@ export function ModelFormModal({
     const isXfyun = draft.provider === 'iflytek'
     // Tool/Function Calling 仅对 LLM 类（纯文本 / 多模态）有意义，故仅这两类展示开关
     const showToolCalls = activeCategory === 'text' || activeCategory === 'multimodal'
+    /**
+     * 端点回显（方案 §5.3）：只有对话类才有"补全端点路径"语义——
+     * 非对话类（向量/重排/图片/语音）探针与引擎都不拼路径，回显会撒谎，故不显示。
+     */
+    const resolvedProtocol: ApiProtocol = draft.apiProtocol ?? 'openai'
+    const showEndpointEcho = !isXfyun && isChatCategory(activeCategory)
+    const resolvedEndpoint = showEndpointEcho
+        ? resolveEndpoint(draft.baseUrl, resolvedProtocol)
+        : ''
+    const baseUrlPlaceholder = activeCategory === 'image'
+        ? '完整 Images API 地址，如 https://api.openai.com/v1/images/generations（须以 /images/generations 结尾）'
+        : showEndpointEcho && resolvedProtocol === 'anthropic'
+          ? 'https://api.anthropic.com/v1/messages'
+          : '完整接口地址，如 https://api.openai.com/v1/chat/completions'
+
     // 分类参数挂在 draft[category] 上；类型上为按需可选，这里统一当记录用
     const paramValues = ((draft as unknown as Record<string, unknown>)[activeCategory] ?? {}) as unknown as Record<string, unknown>
 
@@ -294,12 +315,32 @@ export function ModelFormModal({
                                     <Input
                                         value={draft.baseUrl}
                                         status={errStatus('baseUrl')}
-                                        placeholder={draft.category === 'image'
-                                            ? '完整 Images API 地址，如 https://api.openai.com/v1/images/generations（须以 /images/generations 结尾）'
-                                            : '完整接口地址，如 https://api.openai.com/v1/chat/completions'}
+                                        placeholder={baseUrlPlaceholder}
                                         onChange={(e) => patch({baseUrl: e.target.value})}
                                     />
-                                    <span className="mfm__hint">填写可直接调用的完整地址（含端点路径），不做拼接</span>
+                                    {showEndpointEcho ? (
+                                        <>
+                                            <span className="mfm__hint">
+                                                {resolvedProtocol === 'anthropic'
+                                                    ? '可填站点根地址或完整端点地址，系统自动补全 /v1/messages'
+                                                    : '可填站点根地址或完整端点地址，系统自动补全 /chat/completions'}
+                                            </span>
+                                            {/*
+                                              方案 §5.3「最终请求端点」回显行：用的就是探针与引擎共用的
+                                              resolveEndpoint，所以这一行不是文案，是**实测口径**——
+                                              用户照着它判断协议下拉对不对，不必猜系统拼成了什么。
+                                            */}
+                                            {draft.baseUrl.trim() && (
+                                                <span className="mfm__hint mfm__hint--endpoint">
+                                                    最终请求端点 <code>{resolvedEndpoint}</code>
+                                                </span>
+                                            )}
+                                        </>
+                                    ) : (
+                                        <span className="mfm__hint">
+                                            填写可直接调用的完整地址（含端点路径），不做拼接
+                                        </span>
+                                    )}
                                 </Field>
 
                                 <Field className="mfm__span-2">

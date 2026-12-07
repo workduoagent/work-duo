@@ -63,6 +63,20 @@
   margin-left: 6px;
 }
 
+/* 「最终请求端点」回显行（方案 §5.3）：独占一行、地址等宽、长 URL 折行不撑宽弹窗 */
+.mfm__hint--endpoint {
+  display: block;
+  margin-left: 0;
+  margin-top: 2px;
+  word-break: break-all;
+
+  code {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 0.75rem;
+    color: var(--color-foreground, #333);
+  }
+}
+
 /* Tool / Function Calling 开关行 */
 .mfm__inline-icon {
   vertical-align: text-bottom;

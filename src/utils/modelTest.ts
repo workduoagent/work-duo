@@ -1,9 +1,18 @@
 /**
  * 模型连通性探测。
  *
- * 探测方式：直接使用用户填写的完整 URL（**不做任何路径拼接**，因为各家 OpenAI 兼容
- * 服务的 URL 形态不固定），仅按 URL 末尾关键字选择请求体与方法是 POST 还是 GET，发
- * 「真实可用的小请求」以验证「网络可达 + 鉴权正确 + 模型可用」：
+ * 探测方式分两档（API 直连方案 §5.3 / §5.7 收口后的口径）：
+ *
+ * **对话类分类（text / multimodal，即 `isChatCategory`）**：先用 `resolveEndpoint(baseUrl, protocol)`
+ * 把用户填的根地址或半截地址补成完整端点，再按**协议**决定请求体——
+ *  - `anthropic` → POST `{model, max_tokens, messages}` + `x-api-key` 头（**此分支排在所有 URL
+ *    关键字判断之前**，否则 `api.deepseek.com/anthropic` 这类地址会一路穿过 `/embed`、`/rerank`
+ *    各分支落到默认对话分支，用 OpenAI 报文打 Anthropic 端点）；
+ *  - `openai` → POST 最小对话请求 + Bearer 头。
+ *  这一档与引擎侧（`llm/mod.rs` 按 `llm_protocol` 分发）**同形**：同一个 URL 不再出现"探针红、引擎能跑"。
+ *
+ * **非对话类分类（向量 / 重排序 / 图片 / 语音）**：无"对话协议"语义，`api_protocol` 列不参与，
+ * 仍按 URL 末尾关键字选请求体与方法（保持 B08 之前的现状，不做路径拼接）：
  *  - 以 /embed 结尾（TEI 原生）→ POST { inputs:'hi' }；
  *  - 以 /embeddings 结尾（OpenAI 兼容）→ POST { model, input:'hi' }；
  *  - 以 /chat/completions 或 /completions 结尾 → POST 最小对话请求；
@@ -23,7 +32,33 @@
 import { isTauri } from '@/core/config'
 import { invoke } from '@tauri-apps/api/core'
 import { testXfyun } from '@/core/model/iflytek'
-import type { ModelConfig } from '@/core/file/model-file'
+import { isChatCategory, type ApiProtocol, type ModelConfig } from '@/core/file/model-file'
+
+/**
+ * 端点规整（API 直连方案 §5.7 / §4.3A 的 TS 版）——**表单回显、探针请求、引擎请求三处同形**
+ * 的那"一个函数"（§5.3 :401 要求）。算法照 §4.3A 五条，不靠举例：
+ *
+ * - anthropic：去尾斜杠；已以 `/v1/messages` 结尾 → 原样；以 `/v1` 结尾 → 补 `/messages`；
+ *   其余 → 补 `/v1/messages`。
+ * - openai：去尾斜杠；已以 `/chat/completions` 结尾 → 原样；其余（含 `/v1`）→ 补
+ *   `/chat/completions`。
+ *
+ * Rust 侧同名实现是 `llm/openai.rs::normalize_endpoint` 与 `llm/anthropic.rs::normalize_endpoint`；
+ * 两侧与本函数都对 `src/assets/test/endpoint-vectors.json` 同一批向量断言（§7.1），防漂移。
+ *
+ * 导出给两处复用：`resolveProbe`（本文件）与 `ModelFormModal` 的「最终请求端点」回显行。
+ */
+export function resolveEndpoint(base: string, protocol: ApiProtocol): string {
+  const trimmed = base.trim().replace(/\/+$/, '')
+  if (protocol === 'anthropic') {
+    if (trimmed.endsWith('/v1/messages')) return trimmed
+    if (trimmed.endsWith('/v1')) return `${trimmed}/messages`
+    return `${trimmed}/v1/messages`
+  }
+  if (trimmed.endsWith('/chat/completions')) return trimmed
+  return `${trimmed}/chat/completions`
+}
+
 
 /** 卡片摘要：只显示级别 + 状态码（长报错经复制图标获取，避免撑爆卡片）。 */
 export function shortTestMessage(r: ModelTestResult): string {
@@ -47,11 +82,19 @@ export interface ModelTestResult {
  */
 const PROBE_TIMEOUT_MS = 30000
 
-/** 直接使用用户填写的完整 URL，仅按末尾关键字选请求体与方法（不做路径拼接） */
-function resolveProbe(
+/**
+ * 选探测请求的 URL / 方法 / 请求体。
+ *
+ * `protocol` 与 `category` 自 B14 步 1 起是**必传入参**（方案 §5.7）：对话类先看协议，
+ * 不再靠 URL 后缀嗅探——嗅探只在地址写成完整端点时才对，最自然的"填根地址"形态会漏。
+ * 非对话类没有协议语义，继续走末尾关键字分派。
+ */
+export function resolveProbe(
   url: string,
-  modelName?: string,
-  config?: Record<string, unknown>,
+  modelName: string | undefined,
+  config: Record<string, unknown> | undefined,
+  protocol: ApiProtocol,
+  category: string,
 ): {
   url: string
   method: 'POST' | 'GET'
@@ -60,23 +103,28 @@ function resolveProbe(
   const target = url.trim()
   const model = modelName?.trim() || 'gpt-4o'
 
-  // Anthropic Messages 端点（B08）：/v1/messages 或 DeepSeek 兼容层 /anthropic 结尾。
-  // max_tokens 是官方必填，最小体必须带；system 可选不发。
-  if (/\/v1\/messages$|\/anthropic(\/v1)?$/i.test(target)) {
-    const body: Record<string, unknown> = {
-      model,
-      messages: [{ role: 'user', content: [{ type: 'text', text: '模型测试，请回复 OK' }] }],
-      max_tokens: 10,
+  // ── 对话类：按协议分发，URL 用 resolveEndpoint 补全（与引擎同形）──
+  if (isChatCategory(category)) {
+    // Anthropic Messages（§4.3A）：max_tokens 官方必填，最小体必须带；system 可选不发。
+    if (protocol === 'anthropic') {
+      const body: Record<string, unknown> = {
+        model,
+        messages: [{ role: 'user', content: [{ type: 'text', text: '模型测试，请回复 OK' }] }],
+        max_tokens: 10,
+      }
+      if (config && typeof config.stop === 'string') {
+        const stops = (config.stop as string)
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+        if (stops.length) body['stop_sequences'] = stops
+      }
+      return { url: resolveEndpoint(target, 'anthropic'), method: 'POST', body: JSON.stringify(body) }
     }
-    if (config && typeof config.stop === 'string') {
-      const stops = (config.stop as string)
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean)
-      if (stops.length) body['stop_sequences'] = stops
-    }
-    return { url: target, method: 'POST', body: JSON.stringify(body) }
+    return { url: resolveEndpoint(target, 'openai'), method: 'POST', body: chatBody(model, config) }
   }
+
+  // ── 非对话类：无协议语义，按 URL 末尾关键字分派（不做路径拼接）──
   // TEI 原生向量端点 /embed（HuggingFace Text Embeddings Inference）：请求体 {inputs}
   if (/\/embed$/i.test(target)) {
     return { url: target, method: 'POST', body: JSON.stringify({ inputs: 'hi' }) }
@@ -124,7 +172,8 @@ function resolveProbe(
  *    stream_options 的不兼容（部分 Ollama 版本/网关对 stream_options 返回 502/400）。
  *  - 额外注入模型选中分类的参数对象（DB 的 config 列，camelCase 如 maxTokens/
  *    temperature），与智能体从 llm_config 注入一致，仅跳过基础体已固定的键
- *    （model/messages/stream/stream_options/max_tokens/maxTokens），reasoning 归一化同 runtime.rs。
+ *    （model/messages/stream/stream_options/max_tokens/maxTokens），reasoning 归一化同 runtime.rs、
+ *    stop 逗号串归一为数组同 openai.rs::wire_value。
  */
 function chatBody(model: string, config?: Record<string, unknown>): string {
   const body: Record<string, unknown> = {
@@ -149,6 +198,16 @@ function chatBody(model: string, config?: Record<string, unknown>): string {
         if (v === true) body['reasoning'] = {}
         else if (v !== false) body['reasoning'] = v
         continue
+      }
+      // stop 归一化：表单存的是逗号分隔字符串，引擎侧（openai.rs::wire_value）发数组。
+      // 探针若原样发字符串，OpenAI 会把它当成**一整条**停止序列——同一个参数两种语义，
+      // 正是 §5.3 要消灭的"探针与引擎不同形"在参数面的同类落点（B14 步 1 顺带钉住，有单测）。
+      if (k === 'stop' && typeof v === 'string') {
+        const parts = v.split(',').map((s) => s.trim()).filter(Boolean)
+        if (parts.length) {
+          body['stop'] = parts
+          continue
+        }
       }
       body[k] = v
     }
@@ -192,7 +251,12 @@ function parseOpenAIError(body?: string): string | undefined {
   return undefined
 }
 
-function classify(code: number, elapsedMs: number, body?: string): ModelTestResult {
+function classify(
+  code: number,
+  elapsedMs: number,
+  body?: string,
+  ctx?: { protocol: ApiProtocol; category: string },
+): ModelTestResult {
   // 从响应体抽取服务端真实报错，拼接到提示里（Java 侧同样会把 error.message 透出）
   const detail = parseOpenAIError(body)
   const withDetail = (msg: string) => (detail ? `${msg}（服务端：${detail}）` : msg)
@@ -209,8 +273,23 @@ function classify(code: number, elapsedMs: number, body?: string): ModelTestResu
   if (code === 401 || code === 403) {
     return { ok: false, level: 'warn', message: withDetail(`网络可达，但鉴权失败（HTTP ${code}），请检查 API Key`), status: code, elapsedMs }
   }
-  // 404：接口路径不存在（URL 可能填错）
+  // 404：接口路径不存在（URL 可能填错）。对话类还要点名"协议与端点不符"这一因——
+  // 探针与引擎现已共用 resolveEndpoint（§5.3/§5.7），所以 404 在对话类下几乎只剩一种解释：
+  // 接口协议下拉选错了方言（Anthropic 站选成 OpenAI 兼容，或反之）。
   if (code === 404) {
+    if (ctx && isChatCategory(ctx.category)) {
+      const want = ctx.protocol === 'anthropic' ? '/v1/messages' : '/chat/completions'
+      const other = ctx.protocol === 'anthropic' ? '/chat/completions' : '/v1/messages'
+      return {
+        ok: false,
+        level: 'warn',
+        message: withDetail(
+          `网络可达，但接口路径不存在（HTTP 404）：当前协议「${ctx.protocol}」打的是 ${want}，该站点可能需要 ${other}——请检查「接口协议」下拉与 Base URL`,
+        ),
+        status: code,
+        elapsedMs,
+      }
+    }
     return { ok: false, level: 'warn', message: withDetail(`网络可达，但接口路径不存在（HTTP 404），请检查 Base URL`), status: code, elapsedMs }
   }
   // 405：方法不被允许（探测方式与服务端要求不符，网络仍可达）
@@ -312,13 +391,22 @@ export async function testModelConnection(
   const configObj =
     params && typeof params === 'object' ? (params as Record<string, unknown>) : undefined
 
-  const { url, method, body } = resolveProbe(raw, model.modelName, configObj)
+  const { url, method, body } = resolveProbe(
+    raw,
+    model.modelName,
+    configObj,
+    model.apiProtocol ?? 'openai',
+    model.category,
+  )
   const headers = buildHeaders(model.apiKey, model.apiProtocol ?? 'openai')
   const start = performance.now()
 
   try {
     const { status, body: respBody } = await probe(url, method, headers, body)
-    return classify(status, Math.round(performance.now() - start), respBody)
+    return classify(status, Math.round(performance.now() - start), respBody, {
+      protocol: model.apiProtocol ?? 'openai',
+      category: model.category,
+    })
   } catch (err) {
     return handleErr(err, Math.round(performance.now() - start))
   }
