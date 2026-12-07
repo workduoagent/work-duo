@@ -60,6 +60,23 @@ function resolveProbe(
   const target = url.trim()
   const model = modelName?.trim() || 'gpt-4o'
 
+  // Anthropic Messages 端点（B08）：/v1/messages 或 DeepSeek 兼容层 /anthropic 结尾。
+  // max_tokens 是官方必填，最小体必须带；system 可选不发。
+  if (/\/v1\/messages$|\/anthropic(\/v1)?$/i.test(target)) {
+    const body: Record<string, unknown> = {
+      model,
+      messages: [{ role: 'user', content: [{ type: 'text', text: '模型测试，请回复 OK' }] }],
+      max_tokens: 10,
+    }
+    if (config && typeof config.stop === 'string') {
+      const stops = (config.stop as string)
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+      if (stops.length) body['stop_sequences'] = stops
+    }
+    return { url: target, method: 'POST', body: JSON.stringify(body) }
+  }
   // TEI 原生向量端点 /embed（HuggingFace Text Embeddings Inference）：请求体 {inputs}
   if (/\/embed$/i.test(target)) {
     return { url: target, method: 'POST', body: JSON.stringify({ inputs: 'hi' }) }
@@ -139,12 +156,20 @@ function chatBody(model: string, config?: Record<string, unknown>): string {
   return JSON.stringify(body)
 }
 
-/** 构造请求头——连通性探测为非流式，仅 Content-Type + 可选鉴权（与 Java ChatTestClient 对齐） */
-function buildHeaders(apiKey?: string): Record<string, string> {
+/** 构造请求头——连通性探测为非流式，仅 Content-Type + 可选鉴权（与 Java ChatTestClient 对齐）。
+ *  Anthropic 协议（B08）：x-api-key + anthropic-version 替代 Bearer。 */
+function buildHeaders(apiKey?: string, protocol?: 'openai' | 'anthropic'): Record<string, string> {
   const h: Record<string, string> = {
     'Content-Type': 'application/json',
   }
-  if (apiKey) h['Authorization'] = `Bearer ${apiKey}`
+  if (apiKey) {
+    if (protocol === 'anthropic') {
+      h['x-api-key'] = apiKey
+      h['anthropic-version'] = '2023-06-01'
+    } else {
+      h['Authorization'] = `Bearer ${apiKey}`
+    }
+  }
   return h
 }
 
@@ -288,7 +313,7 @@ export async function testModelConnection(
     params && typeof params === 'object' ? (params as Record<string, unknown>) : undefined
 
   const { url, method, body } = resolveProbe(raw, model.modelName, configObj)
-  const headers = buildHeaders(model.apiKey)
+  const headers = buildHeaders(model.apiKey, model.apiProtocol ?? 'openai')
   const start = performance.now()
 
   try {

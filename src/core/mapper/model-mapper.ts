@@ -48,6 +48,7 @@ const MODEL_COLUMNS: Array<keyof ModelConfigRow & string> = [
   'category',
   'enabled',
   'tool_calls',
+  'api_protocol',
   'config',
   'description',
   'tags',
@@ -70,6 +71,8 @@ function modelToRow(m: ModelConfig): ModelConfigRow {
     category: m.category,
     enabled: m.enabled ? 1 : 0,
     tool_calls: m.toolCalls ? 1 : 0,
+    // 缺省 'openai'：旧 localStorage/旧行无此字段按 openai 处理（方案 §3.3）
+    api_protocol: m.apiProtocol ?? 'openai',
     config: params ? JSON.stringify(params) : '{}',
     description: m.description || null,
     tags: m.tags && m.tags.length ? JSON.stringify(m.tags) : null,
@@ -93,6 +96,8 @@ function rowToModel(r: ModelConfigRow): ModelConfig {
     modelName: r.model_name,
     enabled: r.enabled === 1,
     toolCalls: r.tool_calls === 1,
+    // 空串/NULL（老库缺列兜底）都按 openai——与 Rust 侧 LlmProtocol::parse 同款回退
+    apiProtocol: (r.api_protocol as ModelConfig['apiProtocol']) || 'openai',
     description: r.description ?? undefined,
     tags: safeParse<string[] | null>(r.tags, null) ?? undefined,
     createdAt: safeIso(r.created_at),

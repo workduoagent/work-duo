@@ -99,6 +99,9 @@ export interface ModelConfig {
   /** 讯飞（iflytek）等三件套鉴权厂商的 APISecret；通用厂商为空 */
   apiSecret?: string
   modelName: string // 服务商侧的模型标识
+  /** 接口协议（API 直连 B08）：openai（/chat/completions，缺省）| anthropic（Messages）。
+   *  缺省 'openai'；localStorage 旧数据无此字段按 openai 处理 */
+  apiProtocol?: 'openai' | 'anthropic'
   enabled: boolean
   /** Tool/Function Calling 能力标记：默认 false（不支持），由用户接入时显式开启；对 Agent 集成至关重要 */
   toolCalls: boolean
@@ -142,6 +145,12 @@ export function getModelCategoryLabel(s?: string | null): string {
 export const MODEL_CATEGORY_OPTIONS: ReadonlyArray<{ value: string; label: string }> = Object.entries(
   MODEL_CATEGORY_LABELS,
 ).map(([value, label]) => ({ value, label }))
+
+/** 接口协议选项（API 直连 B08）。anthropic = Anthropic Messages / DeepSeek `/anthropic` 兼容层。 */
+export const MODEL_API_PROTOCOL_OPTIONS: ReadonlyArray<{ value: 'openai' | 'anthropic'; label: string }> = [
+  { value: 'openai', label: 'OpenAI 兼容（/chat/completions）' },
+  { value: 'anthropic', label: 'Anthropic Messages（/v1/messages）' },
+]
 
 export const PROVIDER_OPTIONS: ReadonlyArray<{
   value: ModelProvider

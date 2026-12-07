@@ -215,6 +215,9 @@ pub struct AgentRuntimeConfig {
     pub llm_api_key: String,
     pub llm_model_name: String,
     pub llm_config: serde_json::Value, // 智能体私有参数副本（temperature / max_tokens ...）
+    /// 模型接口协议（B08 API 直连）：OpenAi 兼容 `/chat/completions`（现状唯一路径，
+    /// Default 兜住旧模型行与所有既有构造点）或 Anthropic Messages。回退在读侧完成。
+    pub llm_protocol: crate::agent::engine::llm::LlmProtocol,
     /// 运行模式（M1-2 判据主输入）：与工具副作用档位组成判定矩阵，见 `hitl::gate`。
     /// 默认 `Controlled`——无法识别的落库值也回这一档，不回最宽档。
     pub run_mode: crate::agent::hitl::gate::RunMode,

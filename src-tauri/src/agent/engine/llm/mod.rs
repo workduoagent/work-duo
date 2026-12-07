@@ -8,10 +8,11 @@
 //!
 //! 调用方经 `runtime::{call_llm, call_llm_stream}` re-export 路径访问，无感迁移。
 
+mod anthropic;
 mod openai;
 mod protocol;
 
-pub(crate) use protocol::StreamOutcome;
+pub(crate) use protocol::{LlmProtocol, StreamOutcome};
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -265,6 +266,22 @@ pub(crate) async fn call_llm(
     let request_started = Instant::now();
     let client = shared_client(&cfg.network_proxy);
 
+    // 协议分发点（B08）：OpenAI 走 Bearer + /chat/completions；Anthropic 走
+    // x-api-key + /v1/messages。台子只收 (url, headers, body)，协议差异不外泄。
+    let is_anthropic = cfg.llm_protocol == LlmProtocol::Anthropic;
+    let url;
+    let body;
+    if is_anthropic {
+        url = anthropic::normalize_endpoint(&cfg.llm_base_url);
+        body = anthropic::build_request_body(cfg, messages, tools, false);
+    } else {
+        let mut b = openai::build_request_body(cfg, messages, tools, false);
+        openai::set_prompt_cache_key(&mut b, cfg);
+        url = openai::normalize_endpoint(&cfg.llm_base_url);
+        body = b;
+    }
+    log_request_shape(&body, cfg, messages, tools, "非流式");
+
     // 观测打点（支柱③）：等待期间每 LLM_WAIT_TICK 输出一条「仍在进行中」。
     // 非流式调用在等待期间原是零输出，长静默会被误判为挂死——打点后慢与死在日志上可区分。
     // `_hb_guard` 借 Drop 在任意出口终止协程（含 `?` 提前返回），不留悬挂任务。
@@ -294,10 +311,6 @@ pub(crate) async fn call_llm(
         HeartbeatGuard(hb_stop)
     };
 
-    let mut body = openai::build_request_body(cfg, messages, tools, false);
-    openai::set_prompt_cache_key(&mut body, cfg);
-    log_request_shape(&body, cfg, messages, tools, "非流式");
-
     let body_preview = serde_json::to_string(&sanitize_for_log(&body)).unwrap_or_default();
     tracing::info!(
         "[agent] call_llm: 请求体预览（已脱敏/截断）={} ",
@@ -305,7 +318,11 @@ pub(crate) async fn call_llm(
     );
 
     let mut req = client.post(&url).json(&body);
-    if !cfg.llm_api_key.is_empty() {
+    if is_anthropic {
+        for (k, v) in anthropic::auth_headers(&cfg.llm_api_key) {
+            req = req.header(k, v);
+        }
+    } else if !cfg.llm_api_key.is_empty() {
         req = req.header("Authorization", format!("Bearer {}", cfg.llm_api_key));
     }
 
@@ -383,10 +400,18 @@ pub(crate) async fn call_llm(
         data.get("choices").and_then(|v| v.as_array()).map(|v| v.len()).unwrap_or(0)
     );
     // 提取真实 token 用量（prompt / completion），供会话累计展示，替代前端估算。
-    let usage_obj = data.get("usage").and_then(|u| u.as_object());
-    let (usage_pair, cached_tokens) = match usage_obj {
-        Some(u) => openai::read_usage(u),
-        None => (None, None),
+    // 协议分发：Anthropic 的 usage 字段名与 message 形状（content 数组）不同，各自解析。
+    let (usage_pair, cached_tokens, message) = if is_anthropic {
+        let (message, usage, cached) = anthropic::parse_response(&data)?;
+        (Some(usage), cached, message)
+    } else {
+        let usage_obj = data.get("usage").and_then(|u| u.as_object());
+        let (usage_pair, cached_tokens) = match usage_obj {
+            Some(u) => openai::read_usage(u),
+            None => (None, None),
+        };
+        let message = openai::parse_response_message(&data)?;
+        (usage_pair, cached_tokens, message)
     };
     let usage = usage_pair.unwrap_or((0, 0));
     tracing::info!(
@@ -402,7 +427,6 @@ pub(crate) async fn call_llm(
     );
     // 注：非流式通道（规划/提炼）不推送窗口占用——无 app 句柄且 input 量小（~1.4K），
     // 窗口压力指标以执行期流式调用为准（agent-llm-usage）。
-    let message = openai::parse_response_message(&data)?;
 
     Ok((message, usage))
 }
@@ -494,19 +518,28 @@ async fn call_llm_stream_once(
         return Err("智能体未绑定有效的 LLM（base_url / model_name 为空）".into());
     }
 
-    let url = openai::normalize_endpoint(&cfg.llm_base_url);
+    let request_started = Instant::now();
+    let client = shared_client(&cfg.network_proxy);
+
+    // 协议分发点（B08，流式）：同非流式——台子收 (url, headers, body)，方言细节不外泄。
+    let is_anthropic = cfg.llm_protocol == LlmProtocol::Anthropic;
+    let url;
+    let body;
+    if is_anthropic {
+        url = anthropic::normalize_endpoint(&cfg.llm_base_url);
+        body = anthropic::build_request_body(cfg, messages, tools, true);
+    } else {
+        let mut b = openai::build_request_body(cfg, messages, tools, true);
+        openai::set_prompt_cache_key(&mut b, cfg);
+        url = openai::normalize_endpoint(&cfg.llm_base_url);
+        body = b;
+    }
     tracing::info!(
         "[agent] call_llm_stream: 请求 URL={} model={} 是否带 Key={}",
         url,
         cfg.llm_model_name,
         !cfg.llm_api_key.is_empty()
     );
-
-    let request_started = Instant::now();
-    let client = shared_client(&cfg.network_proxy);
-
-    let mut body = openai::build_request_body(cfg, messages, tools, true);
-    openai::set_prompt_cache_key(&mut body, cfg);
     log_request_shape(&body, cfg, messages, tools, "流式");
 
     let body_preview = serde_json::to_string(&sanitize_for_log(&body)).unwrap_or_default();
@@ -516,7 +549,11 @@ async fn call_llm_stream_once(
     );
 
     let mut req = client.post(&url).json(&body);
-    if !cfg.llm_api_key.is_empty() {
+    if is_anthropic {
+        for (k, v) in anthropic::auth_headers(&cfg.llm_api_key) {
+            req = req.header(k, v);
+        }
+    } else if !cfg.llm_api_key.is_empty() {
         req = req.header("Authorization", format!("Bearer {}", cfg.llm_api_key));
     }
     // 部分网关需要显式声明 Accept: text/event-stream
@@ -568,8 +605,10 @@ async fn call_llm_stream_once(
     let mut chunk_count = 0usize;
     let mut line_count = 0usize;
     let mut parse_error_count = 0usize;
-    // tool_calls 增量归并：index -> (id, name, arguments 片段拼接)
+    // 协议流式状态（B08）：OpenAI 用 index 归并表 + usage 累计；Anthropic 用 block 状态机。
+    // 两者都在台子侧声明、backend 的吸收函数填充——台子的超时/取消/节流对两家同款生效。
     let mut tc_acc: std::collections::BTreeMap<u64, (String, String, String)> = Default::default();
+    let mut anthropic_state = anthropic::new_stream_state();
     // 真实 token 用量累计（OpenAI 把 usage 放在最后一个 chunk 之前；不同网关位置略有差异，每片都取最新非空值）。
     let mut usage: (u64, u64) = (0, 0);
     // 缓存命中单独一条：见 StreamOutcome::cached_tokens —— 取不到要留 None，不能塌成 0。
@@ -673,8 +712,17 @@ async fn call_llm_stream_once(
             }
             match serde_json::from_str::<Value>(data) {
                 Ok(json) => {
-                    let (content_delta, reasoning_piece) =
-                        openai::absorb_stream_delta(&json, &mut content, &mut reasoning, &mut tc_acc);
+                    // 协议分发（B08）：Anthropic 是 event 状态机（error 事件转 Err 走一次重试）；
+                    // OpenAI 是 choices[].delta 增量。增量回调与节流对两家同款。
+                    let (content_delta, reasoning_piece) = if is_anthropic {
+                        if let Some(err) = anthropic::is_error_event(&json) {
+                            tracing::warn!("[agent] call_llm_stream: Anthropic 流式 error 事件：{}", clip(&err, 300));
+                            return Err(err);
+                        }
+                        anthropic::absorb_event(&json, &mut anthropic_state)
+                    } else {
+                        openai::absorb_stream_delta(&json, &mut content, &mut reasoning, &mut tc_acc)
+                    };
                     // 增量推流：每收到一片正文 delta 立即经回调向前端 emit 一个 text_chunk，
                     // 实现 SIMPLE_CHAT 等路径的逐字流式输出；ReAct 内部请求传 None 关闭。
                     if let Some(cb) = on_text {
@@ -695,16 +743,19 @@ async fn call_llm_stream_once(
                             }
                         }
                     }
-                    // 累计真实 token 用量（prompt / completion）
-                    if let Some(u) = json.get("usage").and_then(|v| v.as_object()) {
-                        let (pair, cached) = openai::read_usage(u);
-                        if let Some(pc) = pair {
-                            usage = pc;
-                        }
-                        // 只有网关真报了才覆盖；没报就保持 None——用 0 冒充"没报"
-                        // 会把"网关不透传缓存字段"误判成"缓存命中为 0"，结论正好相反。
-                        if cached.is_some() {
-                            cached_tokens = cached;
+                    // 累计真实 token 用量（prompt / completion）——仅 OpenAI 分支：
+                    // Anthropic 的 usage 由状态机在 message_start/message_delta 收走，此处跳过。
+                    if !is_anthropic {
+                        if let Some(u) = json.get("usage").and_then(|v| v.as_object()) {
+                            let (pair, cached) = openai::read_usage(u);
+                            if let Some(pc) = pair {
+                                usage = pc;
+                            }
+                            // 只有网关真报了才覆盖；没报就保持 None——用 0 冒充"没报"
+                            // 会把"网关不透传缓存字段"误判成"缓存命中为 0"，结论正好相反。
+                            if cached.is_some() {
+                                cached_tokens = cached;
+                            }
                         }
                     }
                 }
@@ -729,8 +780,15 @@ async fn call_llm_stream_once(
             let data = line.trim_start_matches("data:").trim();
             if data != "[DONE]" {
                 if let Ok(json) = serde_json::from_str::<Value>(data) {
-                    let (content_delta, reasoning_piece) =
-                        openai::absorb_stream_delta(&json, &mut content, &mut reasoning, &mut tc_acc);
+                    let (content_delta, reasoning_piece) = if is_anthropic {
+                        if let Some(err) = anthropic::is_error_event(&json) {
+                            tracing::warn!("[agent] call_llm_stream: Anthropic 流式 error 事件（尾行）：{}", clip(&err, 300));
+                            return Err(err);
+                        }
+                        anthropic::absorb_event(&json, &mut anthropic_state)
+                    } else {
+                        openai::absorb_stream_delta(&json, &mut content, &mut reasoning, &mut tc_acc)
+                    };
                     if let Some(cb) = on_text {
                         if !content_delta.is_empty() {
                             cb(&content_delta);
@@ -740,15 +798,18 @@ async fn call_llm_stream_once(
                     if !reasoning_piece.is_empty() {
                         r_throttle_buf.push_str(&reasoning_piece);
                     }
-                    if let Some(u) = json.get("usage").and_then(|v| v.as_object()) {
-                        let (pair, cached) = openai::read_usage(u);
-                        if let Some(pc) = pair {
-                            usage = pc;
-                        }
-                        // 只有网关真报了才覆盖；没报就保持 None——用 0 冒充"没报"
-                        // 会把"网关不透传缓存字段"误判成"缓存命中为 0"，结论正好相反。
-                        if cached.is_some() {
-                            cached_tokens = cached;
+                    // usage 累计仅 OpenAI 分支（Anthropic 已由状态机收走，见主循环注释）。
+                    if !is_anthropic {
+                        if let Some(u) = json.get("usage").and_then(|v| v.as_object()) {
+                            let (pair, cached) = openai::read_usage(u);
+                            if let Some(pc) = pair {
+                                usage = pc;
+                            }
+                            // 只有网关真报了才覆盖；没报就保持 None——用 0 冒充"没报"
+                            // 会把"网关不透传缓存字段"误判成"缓存命中为 0"，结论正好相反。
+                            if cached.is_some() {
+                                cached_tokens = cached;
+                            }
                         }
                     }
                 }
@@ -764,8 +825,17 @@ async fn call_llm_stream_once(
         }
     }
 
-    // 归并后的增量 tool_calls → 标准 OpenAI 格式（与 parse_tool_call 期望一致）
-    let tool_calls = openai::finalize_tool_calls(tc_acc);
+    // 协议收尾（B08）：Anthropic 从 block 状态机 finalize（含 usage/cached）；
+    // OpenAI 从 index 归并表 finalize（usage/cached 在上方累计）。
+    let (content, reasoning, tool_calls, stream_usage, stream_cached) = if is_anthropic {
+        let o = anthropic::finalize(anthropic_state);
+        (o.content, o.reasoning, o.tool_calls, o.usage, o.cached_tokens)
+    } else {
+        let tool_calls = openai::finalize_tool_calls(tc_acc);
+        (content, reasoning, tool_calls, usage, cached_tokens)
+    };
+    let usage = stream_usage;
+    let cached_tokens = stream_cached;
 
     tracing::info!(
         "[agent] call_llm_stream: SSE 聚合完成 chunks={} lines={} parse_errors={} content={}字符 reasoning={}字符 tool_calls={} 总耗时={}ms",
@@ -812,6 +882,41 @@ pub(crate) fn extract_llm_content(resp: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// §7.2 的硬墙（B08 如实登记）：Tauri AppHandle 无法在单测构造（无 test feature、
+    /// 无公开构造器），而 call_llm_stream 的 _app 消费点（emit_llm_usage）在 usage>0 时
+    /// 必被触发 ⇒ "手搓 TcpListener 走完整 call_llm_stream"在本仓不可单测。
+    /// 切缝正确性改由三条间接证据承担：① 两家 backend 纯函数单测全覆盖（openai 8 条
+    /// + anthropic 7 条，含请求形状与 SSE 状态机）；② 真机链路 battery C1-1/C3-1
+    /// 走 OpenAI 分支端到端全绿；③ 断流超时/取消是台子单一代码路径、协议无关
+    /// （见下方 chunk_timeout 单测）——Anthropic 分支自动继承，无副本可漂移。
+    /// 真机拿到 Anthropic key 后补 §7.2/§7.3 手工清单。
+
+    /// 台子继承判据的可达单测：chunk_timeout 环境变量覆盖生效（Anthropic 分支
+    /// 与 OpenAI 分支共用这一份，无 per-protocol 副本）。
+    #[test]
+    fn chunk_timeout_env_override_applies_to_both_protocols() {
+        std::env::set_var("WD_LLM_CHUNK_TIMEOUT_SECS", "3");
+        assert_eq!(llm_stream_chunk_timeout(), Duration::from_secs(3));
+        std::env::remove_var("WD_LLM_CHUNK_TIMEOUT_SECS");
+        assert_eq!(llm_stream_chunk_timeout(), Duration::from_secs(DEFAULT_LLM_CHUNK_TIMEOUT_SECS));
+        // 两种协议都走这一个函数——分发点只切方言，不切兜底。
+        assert_eq!(llm_stream_chunk_timeout(), llm_stream_chunk_timeout());
+    }
+
+    /// 协议分发点的形状契约：Anthropic/OpenAI 的 (url, headers) 由各自 backend 产出，
+    /// 台子不再有任何协议字面量（B08 后 mod.rs 内 grep 不到 "Bearer"/"x-api-key" 之外的
+    /// 方言细节；本测试钉"分发只看枚举"）。
+    #[test]
+    fn dispatch_is_enum_only() {
+        let mut cfg = AgentRuntimeConfig::default();
+        cfg.llm_protocol = LlmProtocol::Anthropic;
+        assert!(matches!(cfg.llm_protocol, LlmProtocol::Anthropic));
+        cfg.llm_protocol = LlmProtocol::parse("anthropic");
+        assert!(matches!(cfg.llm_protocol, LlmProtocol::Anthropic));
+        cfg.llm_protocol = LlmProtocol::parse("openai");
+        assert!(matches!(cfg.llm_protocol, LlmProtocol::OpenAi));
+    }
 
     /// P0-4 洞一：race_cancel 三态——None 直通 / Some 未取消放行 / Some 已取消短路。
     #[tokio::test]

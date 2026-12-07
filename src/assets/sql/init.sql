@@ -2,7 +2,7 @@
 -- Work Duo 本地数据库初始化脚本（DDL 单一事实源）
 -- 当前 schema 版本（台账 S11）：每次 DDL 变更时同步递增（与 updater.sql 末段版本号一致），
 -- SqlService.updateTables 读取此标记作为 user_version 封存目标。
--- SCHEMA_VERSION: 52
+-- SCHEMA_VERSION: 53
 -- 由 InitContext 在「每次启动」时幂等执行：
 --   - CREATE TABLE IF NOT EXISTS：表已存在则跳过，不会重建/丢数据；
 --   - INSERT OR IGNORE：种子已存在则跳过，不会重复插入。
@@ -40,6 +40,8 @@ CREATE TABLE IF NOT EXISTS models
     category    TEXT    NOT NULL,
     enabled     INTEGER NOT NULL DEFAULT 1,
     tool_calls  INTEGER NOT NULL DEFAULT 0,
+    -- 接口协议（API 直连 B08）：openai（兼容 /chat/completions，缺省）| anthropic（Messages）
+    api_protocol TEXT NOT NULL DEFAULT 'openai',
     config      TEXT    NOT NULL DEFAULT '{}',
     description TEXT,
     tags        TEXT,

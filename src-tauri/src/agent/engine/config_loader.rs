@@ -114,10 +114,16 @@ pub async fn load_config(
     };
 
     let llm_id = get_str(&row, "llm_id");
-    let (llm_base_url, llm_api_key, llm_model_name, llm_config) = if llm_id.is_empty() {
-        (String::new(), String::new(), String::new(), serde_json::Value::Null)
+    let (llm_base_url, llm_api_key, llm_model_name, llm_config, llm_protocol) = if llm_id.is_empty() {
+        (
+            String::new(),
+            String::new(),
+            String::new(),
+            serde_json::Value::Null,
+            crate::agent::engine::llm::LlmProtocol::default(),
+        )
     } else {
-        match sqlx::query("SELECT base_url, api_key, model_name, config FROM models WHERE id = ?")
+        match sqlx::query("SELECT base_url, api_key, model_name, config, api_protocol FROM models WHERE id = ?")
             .bind(&llm_id)
             .fetch_optional(&pool)
             .await
@@ -126,6 +132,18 @@ pub async fn load_config(
                 let base = get_str(&m, "base_url");
                 let key = get_str(&m, "api_key");
                 let name = get_str(&m, "model_name");
+                // B08：接口协议随模型行走。容错范式照 run_mode（老库缺列 get_str 回空串
+                // → parse 落默认档，不因升级顺序把既有模型意外换方言）；非空未知值同样
+                // 落默认档但 warn 点名——静默吞配置比落回已知安全档更危险的是前者无声。
+                let raw_protocol = get_str(&m, "api_protocol");
+                let protocol = crate::agent::engine::llm::LlmProtocol::parse(&raw_protocol);
+                if !raw_protocol.trim().is_empty() && protocol.as_str() != raw_protocol.trim().to_ascii_lowercase() {
+                    tracing::warn!(
+                        "[agent] config_loader: models.api_protocol 值 \"{}\" 无法识别，按 {} 处理",
+                        raw_protocol,
+                        protocol.as_str()
+                    );
+                }
                 // M2-5（方案 §2 #10 的正面修法）：`agent_info.llm_config` 是模型参数的
                 // 「智能体私有副本」（口径见 database.d.ts:89 的注释）。旧实现只取 models.config，
                 // 角色那份从来没进过请求——向导里给某个角色调的温度等于没调。
@@ -133,9 +151,15 @@ pub async fn load_config(
                 //  - 角色显式设过的键跟着角色走（含被改成 0 / false 这种"假值"，不能按真值判断）；
                 //  - 角色没设过的键仍随模型表变化（模型页改了立刻对所有未覆盖的角色生效）。
                 let merged = overlay_json(&get_str(&m, "config"), &get_str(&row, "llm_config"));
-                (base, key, name, merged)
+                (base, key, name, merged, protocol)
             }
-            _ => (String::new(), String::new(), String::new(), serde_json::Value::Null),
+            _ => (
+                String::new(),
+                String::new(),
+                String::new(),
+                serde_json::Value::Null,
+                crate::agent::engine::llm::LlmProtocol::default(),
+            ),
         }
     };
 
@@ -887,6 +911,7 @@ category 取值：decision（决策）/ code_pattern（代码模式）/ user_pre
         llm_api_key,
         llm_model_name,
         llm_config,
+        llm_protocol,
         // M1-2 判据主输入。老库缺列时 get_str 回空串 → parse 落 Controlled（默认档），
         // 不会因升级顺序把某个角色意外放到最宽档。
         run_mode: crate::agent::hitl::gate::RunMode::parse(&get_str(&row, "run_mode")),

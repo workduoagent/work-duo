@@ -22,6 +22,7 @@ import {
     PROVIDER_OPTIONS,
     createEmptyModel,
     MODEL_CATEGORY_OPTIONS,
+    MODEL_API_PROTOCOL_OPTIONS,
     type ModelConfig,
 } from '@/core/file/model-file'
 import {testModelConnection, shortTestMessage, type ModelTestResult} from '@/utils/modelTest'
@@ -320,6 +321,23 @@ export function ModelFormModal({
                                 onChange={(e) => patch({modelName: e.target.value})}
                             />
                         </Field>
+
+                        {/* 接口协议（B08）：讯飞走签名 WebSocket 不适用；缺省 openai 零感 */}
+                        {!isXfyun && draft.category !== 'image' && draft.category !== 'embedding' && draft.category !== 'rerank' && draft.category !== 'stt' && draft.category !== 'tts' && (
+                            <Field>
+                                <FieldLabel>接口协议</FieldLabel>
+                                <Select
+                                    value={draft.apiProtocol ?? 'openai'}
+                                    options={MODEL_API_PROTOCOL_OPTIONS as never}
+                                    onChange={(v) => patch({apiProtocol: v as ModelConfig['apiProtocol']})}
+                                />
+                                <span className="mfm__hint">
+                                    {(draft.apiProtocol ?? 'openai') === 'anthropic'
+                                        ? 'Anthropic Messages：服务端自动补 /v1/messages（如 https://api.deepseek.com/anthropic），x-api-key 认证'
+                                        : 'OpenAI 兼容：完整 /chat/completions 地址，Bearer 认证'}
+                                </span>
+                            </Field>
+                        )}
 
                         <Field>
                             <FieldLabel>备注</FieldLabel>

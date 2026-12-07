@@ -204,6 +204,12 @@ export function ModelList({
                                     <span className="model-card__chip model-card__chip--muted">
                   {categoryLabel(m.category)}
                 </span>
+                                    {m.apiProtocol === 'anthropic' && (
+                                        <span className="model-card__chip model-card__chip--tool"
+                                              title="接口协议：Anthropic Messages（/v1/messages）">
+                    Anthropic
+                  </span>
+                                    )}
                                     {m.toolCalls && (
                                         <span className="model-card__chip model-card__chip--tool"
                                               title="支持 Tool / Function Calling">

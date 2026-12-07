@@ -913,7 +913,7 @@ async fn call_tool(app: &AppHandle, name: &str, args: &Value) -> Value {
         "agent_list_models" => {
             fetch_rows(
                 app,
-                "SELECT id, name, model_name, provider, category, enabled, tool_calls, description, config FROM models ORDER BY created_at DESC",
+                "SELECT id, name, model_name, provider, category, enabled, tool_calls, api_protocol, description, config FROM models ORDER BY created_at DESC",
                 &[],
             )
             .await

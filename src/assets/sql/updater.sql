@@ -907,3 +907,6 @@ DROP INDEX IF EXISTS idx_squad_decision_session;
 DROP INDEX IF EXISTS idx_squad_inject_session;
 DROP INDEX IF EXISTS idx_squad_memories_squad;
 DROP INDEX IF EXISTS idx_squad_memories_ref;
+
+-- ---------- v53：模型新增接口协议字段（API 直连改造 B08） ----------
+ALTER TABLE models ADD COLUMN api_protocol TEXT NOT NULL DEFAULT 'openai';

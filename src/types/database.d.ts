@@ -23,6 +23,7 @@ export interface ModelConfigRow {
   category: string // 对应 ModelCategory
   enabled: number // SQLite 布尔：0 / 1
   tool_calls: number // SQLite 布尔：0 / 1（是否支持 Tool/Function Calling，默认 0=不支持，由用户显式开启）
+  api_protocol: string | null // 接口协议（B08）：'openai'（缺省，兼容 /chat/completions）| 'anthropic'（Messages）；老库缺列为 null，读侧回退 openai
   config: string // 类别专属参数 JSON 字符串（对应 ModelConfig[category]）
   description: string | null
   tags: string | null // 标签数组 JSON 字符串

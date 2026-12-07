@@ -5,6 +5,38 @@
 
 use serde_json::Value;
 
+/// 模型接口协议（B08 阶段二）。**用枚举而非 String**：让"未知协议"在类型上不可表示
+/// （方案 §3.2）——回退发生在读侧（`parse`），不在用侧。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum LlmProtocol {
+    /// OpenAI 兼容（`/chat/completions`，现状唯一路径）。
+    #[default]
+    OpenAi,
+    /// Anthropic Messages（`{base}/v1/messages`，含 DeepSeek `/anthropic` 兼容层）。
+    Anthropic,
+}
+
+impl LlmProtocol {
+    /// 台账/表列值 → 协议。空串 = 老库缺列/旧模型行，落默认档**不告警**（升级顺序容错，
+    /// 与 config_loader 对 run_mode 的处理同款）；非空未知值也落默认档，但由调用方
+    /// `warn` 点名原值——"静默吞掉用户配置"比"落回已知安全档"更危险的是前者无声。
+    pub(crate) fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" => Self::default(),
+            "openai" => Self::OpenAi,
+            "anthropic" => Self::Anthropic,
+            _ => Self::default(),
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::Anthropic => "anthropic",
+        }
+    }
+}
+
 /// 流式调用的聚合结果（一轮 ReAct 的 LLM 输出）。
 pub(crate) struct StreamOutcome {
     /// 模型输出正文（终态轮为回答；工具轮多为规划/分析短文，可空）。
@@ -37,6 +69,18 @@ pub(crate) fn user_cancelled_err() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 协议解析三态：空/未知落默认（OpenAi）、大小写与空白容错、显式 anthropic 生效。
+    #[test]
+    fn llm_protocol_parse_fallback() {
+        assert_eq!(LlmProtocol::parse(""), LlmProtocol::OpenAi);
+        assert_eq!(LlmProtocol::parse("  "), LlmProtocol::OpenAi);
+        assert_eq!(LlmProtocol::parse("OpenAI"), LlmProtocol::OpenAi);
+        assert_eq!(LlmProtocol::parse("anthropic"), LlmProtocol::Anthropic);
+        assert_eq!(LlmProtocol::parse("Anthropic "), LlmProtocol::Anthropic);
+        assert_eq!(LlmProtocol::parse("deepseek-native"), LlmProtocol::OpenAi, "未知值落默认档");
+        assert_eq!(LlmProtocol::default(), LlmProtocol::OpenAi);
+    }
 
     /// 形状契约（§4.1b）：取消哨兵串必须含「取消」——重试包装层以它判"不可重试"，
     /// 调用方以它识别用户取消。这是跨层字符串契约，改名即断链。

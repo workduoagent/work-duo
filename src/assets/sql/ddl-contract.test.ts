@@ -323,7 +323,7 @@ describe('DDL 单一事实源（F019 / F020）', () => {
     const version = /SCHEMA_VERSION:\s*(\d+)/.exec(init)?.[1]
     const updater = readFileSync(join(HERE, 'updater.sql'), 'utf8')
     const sections = [...updater.matchAll(/-{5,}\s*v(\d+)/g)].map((m) => Number(m[1]))
-    expect(version, 'init.sql 没有 SCHEMA_VERSION 标记').toBe('52')
+    expect(version, 'init.sql 没有 SCHEMA_VERSION 标记').toBe('53')
     expect(Math.max(...sections), 'updater.sql 末段版本号与 SCHEMA_VERSION 不一致').toBe(
       Number(version),
     )
@@ -883,5 +883,48 @@ describe('DDL 升级路径（存量库重放 init.sql）', () => {
       `init.sql 在缺 ${added.map((a) => `${a.table}.${a.column}`).join(' / ')} 的存量库上报错——` +
         '新列相关的索引/约束必须写在 updater.sql 的 ALTER 之后，不能留在 init.sql（会让迁移永远跑不到）',
     ).toBeNull()
+  })
+
+  /**
+   * v53（API 直连改造 B08）：models.api_protocol 列写读闭环。
+   * 这类列引擎侧 sqlx 直读（config_loader 的 SELECT）、前端 mapper 直读，两边列名靠人记，
+   * 拼错就是"配了协议但永远按 openai 发"——tsc 与 cargo 都查不出来，只有真建表能钉住。
+   * 存量库模拟沿"升级前那一刻"用例的路子：按 init.sql 建全表 → DROP 新列 →
+   * 重放 updater.sql 的 v53 段 → 列集与 init.sql 全表一致、默认值显式。
+   * （不能对 buildUpdaterDb 比对：它从空库起跑，models 只有 ALTER 段、表根本建不出来。）
+   */
+  it('v53：models.api_protocol 存量库重放补列，两路同形，默认 openai 非空串', () => {
+    const initCols = colsByName(buildDb(), 'models')
+    const col = initCols.find((c) => c.name === 'api_protocol')
+    expect(col, 'init.sql 的 models 缺 api_protocol 列').toBeTruthy()
+    // 默认值必须是 'openai' 而不是 ''：空串会让 LlmProtocol::parse 落默认档时
+    // 无法区分"老库缺列"与"明确配了空值"，warn 点名也就无从谈起。
+    expect(col!.dflt_value, 'api_protocol 默认值应为 openai（缺省档必须显式）').toBe("'openai'")
+
+    // 存量库重放：建全表 → 删新列 → 跑 updater.sql 的 v53 段 → 与 init.sql 同形
+    const legacy = buildDb()
+    legacy.exec('ALTER TABLE models DROP COLUMN api_protocol')
+    const v53Stmts = splitStatements(readFileSync(join(HERE, 'updater.sql'), 'utf8')).filter((s) =>
+      /v53/.test(s) || /ADD COLUMN api_protocol/.test(s),
+    )
+    expect(v53Stmts.length, 'updater.sql 缺 v53/api_protocol ALTER 段').toBeGreaterThan(0)
+    for (const s of v53Stmts) {
+      if (/^ALTER/i.test(s)) legacy.exec(s)
+    }
+    expect(colsByName(legacy, 'models'), '存量库重放后 models 列集与 init.sql 不一致').toEqual(initCols)
+
+    // 写读闭环：两协议各插一行，读回验证
+    legacy.exec(
+      `INSERT INTO models (id, provider, name, model_name, base_url, api_key, category, created_at, updated_at, api_protocol)
+       VALUES ('m1','p','n1','gpt-x','https://a/v1','k','chat',1,1,'openai'),
+              ('m2','p','n2','ds-x','https://api.deepseek.com/anthropic','k','chat',1,1,'anthropic')`,
+    )
+    const rows = legacy
+      .prepare('SELECT model_name, api_protocol FROM models ORDER BY id')
+      .all() as Array<{ model_name: string; api_protocol: string }>
+    expect(rows).toEqual([
+      { model_name: 'gpt-x', api_protocol: 'openai' },
+      { model_name: 'ds-x', api_protocol: 'anthropic' },
+    ])
   })
 })
